@@ -131,6 +131,48 @@ pub fn relocate_keyframes(
     Ok(targets)
 }
 
+/// Materialize held exposures before a group edit. Read all poses first.
+pub fn materialize_selected_exposures(project: &mut AniProject, selected: &[CelAddress]) -> Result<(), &'static str> {
+    if selected.is_empty() { return Err("No frames selected."); }
+    if selected.len()>10_000 { return Err("Too many frames selected."); }
+    let addresses: HashSet<_> = selected.iter().copied().collect();
+    let mut additions = Vec::new();
+    for &cell in selected {
+        let layer = project.layers.get(cell.layer).ok_or("Layer is missing.")?;
+        if layer.locked { return Err("A selected layer is locked."); }
+        if cell.frame == 0 || cell.frame > project.total_frames { return Err("Frame is outside the timeline."); }
+        if !layer.keyframes.contains_key(&cell.frame) {
+            let mut pose = project.evaluate_layer_at_frame(layer, cell.frame);
+            pose.timeline_marker = FrameMarkerKind::CopiedPose;
+            additions.push((cell, pose));
+        }
+        let next = CelAddress { layer: cell.layer, frame: cell.frame + 1 };
+        if next.frame <= project.total_frames && !addresses.contains(&next)
+            && !layer.keyframes.contains_key(&next.frame) {
+            additions.push((next, project.evaluate_layer_at_frame(layer, next.frame)));
+        }
+    }
+    for (cell, data) in additions { project.layers[cell.layer].keyframes.insert(cell.frame, data); }
+    Ok(())
+}
+
+pub fn translate_selected_artwork(project: &mut AniProject, selected: &[CelAddress], dx: f32, dy: f32) -> Result<(), &'static str> {
+    if !dx.is_finite() || !dy.is_finite() { return Err("Invalid artwork movement."); }
+    materialize_selected_exposures(project, selected)?;
+    let mut seen = HashSet::new();
+    for &cell in selected {
+        if !seen.insert(cell) { continue; }
+        let data = project.layers[cell.layer].keyframes.get_mut(&cell.frame).ok_or("Frame is missing.")?;
+        for stroke in &mut data.strokes {
+            for p in &mut stroke.points { p.x += dx; p.y += dy; }
+        }
+        for item in &mut data.text_items { item.x += dx; item.y += dy; }
+        for item in &mut data.symbol_instances { item.x += dx; item.y += dy; }
+        for item in &mut data.media_items { crate::media_transform::translate(item, dx, dy); }
+    }
+    Ok(())
+}
+
 pub fn render_ruler_cell(
     painter: &egui::Painter, rect: egui::Rect, frame: usize, fps: u32,
     current: bool, show_timecodes: bool,
@@ -251,6 +293,17 @@ mod tests {
         assert!(!p.layers[0].keyframes.contains_key(&3));
         assert_eq!(p.layers[0].keyframes[&7].label,"three");
         assert_eq!(p.layers[0].keyframes[&9].label,"five");
+    }
+    #[test]
+    fn group_artwork_translation_keeps_other_layer() {
+        let mut p = project();
+        p.layers[0].keyframes.get_mut(&3).unwrap().symbol_instances.push(
+            serde_json::from_value(serde_json::json!({"symbol_name":"bird", "x":10.0})).unwrap());
+        let other = p.layers[1].clone();
+        translate_selected_artwork(&mut p, &[CelAddress{layer:0,frame:3},CelAddress{layer:0,frame:4}], 5.0, 2.0).unwrap();
+        assert_eq!(p.layers[0].keyframes[&3].symbol_instances[0].x, 15.0);
+        assert_eq!(p.layers[0].keyframes[&4].symbol_instances[0].x, 15.0);
+        assert_eq!(p.layers[1], other);
     }
     #[test]
     fn duplicate_to_other_layer_keeps_original() {
