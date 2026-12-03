@@ -41,10 +41,7 @@ pub struct CloudProfile {
 impl CloudProfile {
     pub fn from_user(p:&crate::profile::UserProfile)->Self {
         let avatar_png_base64 = p.avatar_path.as_deref().and_then(|path| {
-            let bytes = std::fs::read(path).ok()?;
-            // Reject large input files before decoding untrusted images.
-            if bytes.len() > 12 * 1024 * 1024 { return None; }
-            let image = image::load_from_memory(&bytes).ok()?.thumbnail(256, 256);
+            let image = crate::decode_bounded_avatar(path)?.thumbnail(256, 256);
             let mut png = std::io::Cursor::new(Vec::new());
             image.write_to(&mut png, image::ImageFormat::Png).ok()?;
             let png = png.into_inner();

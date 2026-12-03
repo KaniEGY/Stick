@@ -1020,6 +1020,9 @@ impl AppConfig {
                         parsed.size_gesture_key="Ctrl".to_owned();
                         parsed.opacity_gesture_key="Alt".to_owned();
                     }
+                    if parsed.ui_style_preset != 0 && parsed.ui_style_preset != 7 {
+                        apply_interface_preset(&mut parsed, 0);
+                    }
                     return parsed;
                 }
             }
@@ -1156,11 +1159,25 @@ fn setup_custom_fonts(ctx: &egui::Context) {
 
 /// Decode a locally selected avatar using the supported image codecs.
 /// Render a small circle-cropped thumbnail; original project media is untouched.
+fn decode_bounded_avatar(path: &str) -> Option<image::DynamicImage> {
+    std::panic::catch_unwind(|| {
+        if std::fs::metadata(path).ok()?.len() > 32 * 1024 * 1024 { return None; }
+        let (w,h) = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_dimensions().ok()?;
+        if w==0 || h==0 || w>8192 || h>8192 || u64::from(w)*u64::from(h)>16_777_216 { return None; }
+        let mut reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        limits.max_alloc = Some(128 * 1024 * 1024);
+        reader.limits(limits);
+        let decoded = reader.decode().ok()?;
+        if u64::from(decoded.width()) * u64::from(decoded.height()) > 16_777_216 { return None; }
+        Some(decoded)
+    }).ok().flatten()
+}
+
 fn load_artist_avatar(ctx: &egui::Context, path: Option<&str>) -> Option<egui::TextureHandle> {
-    let path = path?;
-    let reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
-    let decoded = reader.decode().ok()?;
-    let mut rgba = decoded.resize_to_fill(128, 128, image::imageops::FilterType::Lanczos3).to_rgba8();
+    let mut rgba = decode_bounded_avatar(path?)?.resize_to_fill(128, 128, image::imageops::FilterType::Triangle).to_rgba8();
     for y in 0..128 {
         for x in 0..128 {
             let dx = x as f32 - 63.5;
@@ -1175,7 +1192,7 @@ fn load_artist_avatar(ctx: &egui::Context, path: Option<&str>) -> Option<egui::T
 }
 
 fn apply_interface_preset(config: &mut AppConfig, preset: u8) {
-    config.ui_style_preset=preset.min(7);
+    config.ui_style_preset=if preset==7 {7} else {0};
     let (panel,accent,tl_bg,tl_cell,tl_head,icon_scale,right_split,timeline_style)=match config.ui_style_preset {
         1 => ([26,38,58,255],[74,200,255,255],[20,31,50,255],[36,56,80,255],
             [255,204,71,255],1.12,0.48,1), // Cartoon
@@ -4035,6 +4052,7 @@ impl StickApp {
                 let target = if self.project.pose_guide.in_front { 0 } else { self.project.layers.len() - 1 };
                 if current != target {
                     let selected = self.active_layer_idx;
+                    self.advanced_selected_cels.clear();
                     let rig = self.project.layers.remove(current);
                     let selected_after_remove = if selected == current {
                         None
@@ -4042,6 +4060,7 @@ impl StickApp {
                         Some(if current < selected { selected - 1 } else { selected })
                     };
                     let insert_at = if self.project.pose_guide.in_front { 0 } else { self.project.layers.len() };
+                    self.advanced_selected_cels.clear();
                     self.project.layers.insert(insert_at, rig);
                     self.active_layer_idx = selected_after_remove.map_or(insert_at, |idx| {
                         if insert_at <= idx { idx + 1 } else { idx }
@@ -4083,10 +4102,12 @@ impl StickApp {
                 if let Some(idx)=self.layer_effect_window {
                     if insert_at <= idx { self.layer_effect_window=Some(idx+1); }
                 }
+                self.advanced_selected_cels.clear();
                 self.project.layers.insert(insert_at, rig);
                 self.has_unsaved_changes = true;
             }
         } else if let Some(index) = existing {
+            self.advanced_selected_cels.clear();
             self.project.layers.remove(index);
             if self.layer_settings_window == Some(index) { self.layer_settings_window=None; }
             else if self.layer_settings_window.is_some_and(|idx|idx>index) {
@@ -4555,6 +4576,28 @@ impl StickApp {
     }
 
     fn edit_timeline_frame(&mut self, layer: usize, frame: usize, action: timeline_ops::FrameAction) -> bool {
+        // Delete selected cells from right to left on each layer.
+        let address = advanced_timeline::CelAddress { layer, frame };
+        if action == timeline_ops::FrameAction::DeleteLayerFrame
+            && self.advanced_selected_cels.len() > 1
+            && self.advanced_selected_cels.contains(&address) {
+            let mut selected = self.advanced_selected_cels.clone();
+            selected.sort_unstable_by_key(|c| (c.layer, std::cmp::Reverse(c.frame)));
+            selected.dedup();
+            let mut next = self.project.clone();
+            for cell in selected {
+                if let Err(reason) = timeline_ops::apply_frame_edit(&mut next, cell.layer, cell.frame, action) {
+                    self.status_message = reason.to_owned();
+                    return false;
+                }
+            }
+            self.save_undo_state();
+            self.project = next;
+            self.advanced_selected_cels.clear();
+            self.clear_cel_selection();
+            self.has_unsaved_changes = true;
+            return true;
+        }
         let snapshot = self.take_snapshot();
         if let Err(reason) = timeline_ops::apply_frame_edit(&mut self.project, layer, frame, action) {
             self.status_message = reason.to_owned();
@@ -4575,6 +4618,7 @@ impl StickApp {
             self.loop_end_frame = self.loop_end_frame.clamp(self.loop_start_frame, self.timeline_length);
         }
         self.clear_cel_selection();
+        self.advanced_selected_cels.clear();
         self.has_unsaved_changes = true;
         true
     }
@@ -4704,6 +4748,7 @@ impl StickApp {
         self.save_undo_state();
         if Self::media_layer_is_import_only(&self.project.layers[layer_index])
             && self.project.layers.len()>1 {
+            self.advanced_selected_cels.clear();
             self.project.layers.remove(layer_index);
             self.active_layer_idx=self.active_layer_idx.min(self.project.layers.len()-1);
         } else {
@@ -4729,6 +4774,7 @@ impl StickApp {
             copy.name=format!("{} Copy",copy.name);
             copy.locked=false;
             copy.xp_first_paint_rewarded=false;
+            self.advanced_selected_cels.clear();
             self.project.layers.insert(layer_index,copy);
             self.active_layer_idx=layer_index;
             self.selected_media_idx=Some(media_index);
@@ -4917,6 +4963,7 @@ impl StickApp {
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.clear_cel_selection();
+        self.advanced_selected_cels.clear();
         self.current_stroke = None;
         self.shape_drag_start = None;
         self.shape_drag_current = None;
@@ -5003,6 +5050,7 @@ impl StickApp {
                 width, height, rotation_deg: 0.0, flip_h: false, flip_v: false });
             kf.insert(self.current_frame, fd);
             self.commit_timeline_duration(self.current_frame);
+            self.advanced_selected_cels.clear();
             self.project.layers.insert(0, Layer { name: format!("Img_{}", img_name), visible: true, locked: false, is_guide: false, is_pose_rig: false, background: None, is_reference: false, xp_first_paint_rewarded: false, opacity: 1.0, effect: LayerEffectPreset::None, keyframes: kf });
             self.active_layer_idx = 0;
             self.clear_cel_selection();
@@ -5068,6 +5116,7 @@ impl StickApp {
                     fd.media_items.push(MediaItem { path: f_path.to_string_lossy().to_string(), media_type: MediaType::VideoFrame, x: 0.0, y: 0.0, width: self.project.width as f32, height: self.project.height as f32, rotation_deg: 0.0, flip_h: false, flip_v: false });
                     kf.insert(self.current_frame + i, fd);
                 }
+                self.advanced_selected_cels.clear();
                 self.project.layers.insert(0, Layer { name: "Video_Layer".to_string(), visible: true, locked: false, is_guide: false, is_pose_rig: false, background: None, is_reference: false, xp_first_paint_rewarded: false, opacity: 1.0, effect: LayerEffectPreset::None, keyframes: kf });
                 self.active_layer_idx = 0;
                 self.clear_cel_selection();
@@ -6816,7 +6865,7 @@ impl eframe::App for StickApp {
             if self.workspace_mode == WorkspaceMode::AnimationStudio {
                 let f4_delete=ctx.input(|i|i.key_pressed(egui::Key::F4));
                 if f4_delete || sc_del_frame {
-                    if self.edit_timeline_frame(self.active_layer_idx, self.current_frame, timeline_ops::FrameAction::DeleteFrame) {
+                    if self.edit_timeline_frame(self.active_layer_idx, self.current_frame, timeline_ops::FrameAction::DeleteLayerFrame) {
                         self.play_sfx(SfxType::EraserRub);
                     }
                 }
@@ -7343,6 +7392,12 @@ impl eframe::App for StickApp {
                                 }
                                 ui.horizontal(|ui| {
                                     if ui.button(tr(lang, "Choose profile picture", "اختار صورة شخصية")).clicked() {
+                                        let recovery = if self.has_unsaved_changes {
+                                            persistence::atomic_save::write_recovery_snapshot(&self.project, "before_avatar_change").map(|_| ())
+                                        } else { Ok(()) };
+                                        if let Err(err) = recovery {
+                                            self.status_message = format!("Could not protect current project: {err}");
+                                        } else {
                                         let formats = ["png", "jpg", "jpeg", "webp", "gif", "bmp",
                                             "tiff", "tif", "tga", "ico", "pnm", "qoi", "dds", "hdr", "exr"];
                                         if let Some(path) = rfd::FileDialog::new()
@@ -7355,11 +7410,12 @@ impl eframe::App for StickApp {
                                                     self.profile_sync_pending = true;
                                                     self.last_profile_cloud_sync_time = 0.0;
                                                 } else {
-                                                    self.status_message = tr(lang, "Can't decode this image format.",
+                                                    self.status_message = tr(lang, "Image is invalid or too large. Try a smaller image.",
                                                         "تعذر فتح الصورة. جرّب PNG أو JPG أو WebP.");
                                                 }
                                             }
                                         }
+                                    }
                                     }
                                     if self.artist_avatar.is_some()
                                         && ui.small_button(tr(lang, "Remove", "إزالة")).clicked() {
@@ -8252,12 +8308,6 @@ impl eframe::App for StickApp {
                             ui.separator();
                             for (id,en,ar) in [
                                 (0u8,"Main Interface","الواجهة الرئيسية"),
-                                (1,"Interface 1","واجهة 1"),
-                                (2,"Interface 2","واجهة 2"),
-                                (3,"Interface 3","واجهة 3"),
-                                (4,"Interface 4","واجهة 4"),
-                                (5,"Interface 5","واجهة 5"),
-                                (6,"Interface 6","واجهة 6"),
                                 (7,"The System","The System"),
                             ] {
                                 if ui.selectable_label(self.config.ui_style_preset==id,tr(lang,en,ar)).clicked() {
@@ -8839,6 +8889,7 @@ impl eframe::App for StickApp {
                     self.save_undo_state();
                     let mut kf = HashMap::new();
                     kf.insert(1, Default::default());
+                    self.advanced_selected_cels.clear();
                     self.project.layers.insert(0, Layer { name: format!("Layer_{}", self.project.layers.len() + 1), visible: true, locked: false, is_guide: false, is_pose_rig: false, background: None, is_reference: false, xp_first_paint_rewarded: false, opacity: 1.0, effect: LayerEffectPreset::None, keyframes: kf });
                     self.active_layer_idx = 0;
                     self.has_unsaved_changes = true;
@@ -9323,6 +9374,7 @@ impl eframe::App for StickApp {
                 cloned.name = format!("{} Copy", cloned.name);
                 cloned.xp_first_paint_rewarded = false;
                 cloned.locked = false;
+                self.advanced_selected_cels.clear();
                 self.project.layers.insert(idx.min(self.project.layers.len()), cloned);
                 self.active_layer_idx = idx.min(self.project.layers.len() - 1);
                 self.selected_stroke_indices.clear();
@@ -9390,6 +9442,7 @@ impl eframe::App for StickApp {
             match layer_ops::apply_layer_action(&mut self.project, index, action) {
                 Ok(new_index) => {
                     self.active_layer_idx = new_index;
+                    self.advanced_selected_cels.clear();
                     self.selected_stroke_indices.clear();
                     self.has_unsaved_changes = true;
                 }
@@ -9412,6 +9465,8 @@ impl eframe::App for StickApp {
         let mut image_trim_request: Option<(usize,usize,usize)> = None;
         let mut image_drag_started=false;
         let mut timeline_seek = None;
+        let mut timeline_cell_clicked = false;
+        let mut deselect_timeline = false;
         if !pointer_down {
             self.audio_drag_origin=None;
             self.audio_drag_pointer_x=None;
@@ -9495,10 +9550,10 @@ impl eframe::App for StickApp {
                     ui.toggle_value(&mut self.loop_enabled, tr(lang, "🔁 Loop Range", "🔁 تكرار جزء"));
                     ui.label(egui::RichText::new(format!("Frame {} / {}", self.current_frame, self.timeline_length))
                         .color(egui::Color32::from_rgb(255, 214, 110)).strong());
-                    if ui.add_enabled(self.timeline_length>1 && self.current_frame <= self.timeline_length,
+                    if ui.add_enabled(self.current_frame <= self.timeline_length,
                         egui::Button::new(tr(lang, "− Frame (F4)", "− حذف فريم (F4)"))).clicked() {
                         let _=self.edit_timeline_frame(self.active_layer_idx,self.current_frame,
-                            timeline_ops::FrameAction::DeleteFrame);
+                            timeline_ops::FrameAction::DeleteLayerFrame);
                     }
                     let can_extend_frame = self.project.total_frames < timeline_ops::MAX_TIMELINE_FRAMES
                         && self.current_frame < timeline_ops::MAX_TIMELINE_FRAMES
@@ -9637,7 +9692,8 @@ impl eframe::App for StickApp {
                         "Ctrl/Shift keeps multi-selection here. Alt+drag duplicates the selected keys. Audio tracks stay aligned.",
                         "Ctrl أو Shift للتحديد المتعدد هنا. Alt مع السحب يعمل نسخة. الصوت مش بيتحرك."));
                 }
-                let can_delete_global = self.timeline_length > 1 && self.project.layers.iter().all(|layer| !layer.locked);
+                ui.small(tr(lang,"Ctrl+click: select frames; drag to move them. Select tool: drag selected artwork together.",
+                    "Ctrl مع الضغط لتحديد الفريمات؛ اسحبها لنقلها. أداة التحديد: اسحب محتوى الفريمات المحددة معاً."));
                 egui::ScrollArea::both().id_salt("timeline_frame_scroller")
                     .drag_to_scroll(false).show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -9799,20 +9855,21 @@ impl eframe::App for StickApp {
                                 }
                                 if !is_b { draw_stick_timeline_cell(ui.painter(), cr, is_kf, has_d, tw, marker); }
                                 }
-                                if selected_key && !advanced && !clip_style {
+                                if selected_key {
                                     ui.painter().rect_stroke(
                                         cr.shrink(1.5),4.0,
-                                        egui::Stroke::new(2.0,egui::Color32::from_rgb(75,210,255)));
+                                        egui::Stroke::new(2.5,egui::Color32::from_rgb(65,235,115)));
                                 }
                                 if cresp.clicked() {
                                     timeline_seek = Some((l_idx, f));
-                                    let extend=advanced
-                                        && ui.input(|input|input.modifiers.shift||input.modifiers.ctrl);
-                                    if is_kf {
+                                    timeline_cell_clicked = true;
+                                    let extend=ui.input(|input|input.modifiers.shift||input.modifiers.ctrl);
+                                    if !is_b {
                                         if extend {
                                             if let Some(index)=self.advanced_selected_cels
                                                 .iter().position(|&k|k==address) {
                                                 self.advanced_selected_cels.remove(index);
+                                                if let Some(last)=self.advanced_selected_cels.last() { timeline_seek=Some((last.layer,last.frame)); }
                                             } else {
                                                 self.advanced_selected_cels.push(address);
                                             }
@@ -9823,10 +9880,10 @@ impl eframe::App for StickApp {
                                         self.advanced_selected_cels.clear();
                                     }
                                 }
-                                if is_kf && selected_key && !layer.locked && cresp.dragged() {
+                                if !is_b && selected_key && !layer.locked && cresp.dragged() {
                                     let drag=cresp.drag_delta();
                                     let dx=(drag.x/cell_w).round() as i32;
-                                    let dy=if advanced {(drag.y/row_h).round() as i32}else{0};
+                                    let dy=(drag.y/row_h).round() as i32;
                                     if dx!=0 || dy!=0 {
                                         let ghost=cr.translate(egui::vec2(
                                             dx as f32*cell_w,dy as f32*row_h));
@@ -9835,17 +9892,13 @@ impl eframe::App for StickApp {
                                             egui::Stroke::new(2.0,egui::Color32::from_rgb(255,205,63)));
                                     }
                                 }
-                                if is_kf && selected_key && !layer.locked && cresp.drag_stopped() {
+                                if !is_b && selected_key && !layer.locked && cresp.drag_stopped() {
                                     let drag=cresp.drag_delta();
                                     let dx=(drag.x/cell_w).round() as i32;
-                                    let dy=if advanced {(drag.y/row_h).round() as i32} else {0};
+                                    let dy=(drag.y/row_h).round() as i32;
                                     if dx!=0 || dy!=0 {
-                                        let selection=if advanced {
-                                            self.advanced_selected_cels.clone()
-                                        } else {
-                                            vec![address]
-                                        };
-                                        let mode=if advanced && ui.input(|input|input.modifiers.alt) {
+                                        let selection=self.advanced_selected_cels.clone();
+                                        let mode=if ui.input(|input|input.modifiers.alt) {
                                             advanced_timeline::RelocateMode::Copy
                                         } else {
                                             advanced_timeline::RelocateMode::Move
@@ -9861,7 +9914,11 @@ impl eframe::App for StickApp {
                                         ui.set_min_width(280.0);
                                         ui.strong(format!("{} — {} {}", layer.name, tr(lang, "Frame", "فريم"), f));
                                         ui.separator();
-                                        ui.small(tr(lang, "Clipboard", "نسخ ولصق"));
+                                        if selected_key && ui.button(tr(lang,"Deselect frames","إلغاء التحديد")).clicked() {
+                                             deselect_timeline = true;
+                                             ui.close_menu();
+                                         }
+                                         ui.small(tr(lang, "Clipboard", "نسخ ولصق"));
                                         if ui.button(tr(lang, "Copy frame", "نسخ الفريم")).clicked() {
                                             frame_menu_action = Some((l_idx, f, timeline_ops::FrameAction::Copy));
                                             ui.close_menu();
@@ -9906,22 +9963,17 @@ impl eframe::App for StickApp {
                                             frame_menu_action = Some((l_idx, f, timeline_ops::FrameAction::BlankKeyframe));
                                             ui.close_menu();
                                         }
-                                        if ui.add_enabled(!is_locked && layer.keyframes.contains_key(&f),
+                                        if ui.add_enabled(layer.keyframes.contains_key(&f),
                                             egui::Button::new(tr(lang, "Delete keyframe", "حذف الكي فريم"))).clicked() {
                                             frame_menu_action = Some((l_idx, f, timeline_ops::FrameAction::DeleteKeyframe));
                                             ui.close_menu();
                                         }
                                         ui.separator();
-                                        ui.small(tr(lang, "Timeline — all layers", "التايم لاين — كل الطبقات"));
-                                        if ui.add_enabled(can_delete_global, egui::Button::new(
-                                            egui::RichText::new(tr(lang, "Delete time in all layers", "حذف زمن الفريم من كل الطبقات"))
-                                                .color(egui::Color32::LIGHT_RED))).clicked() {
-                                            frame_menu_action = Some((l_idx, f, timeline_ops::FrameAction::DeleteFrame));
-                                            ui.close_menu();
-                                        }
-                                        if !can_delete_global {
-                                            ui.small(tr(lang, "Unlock layers to delete time.", "افتح قفل الطبقات لحذف الزمن."));
-                                        }
+                                        if ui.button(egui::RichText::new(tr(lang, "Delete frame — this layer only", "حذف الفريم من اللير الحالي فقط"))
+                                             .color(egui::Color32::LIGHT_RED)).clicked() {
+                                             frame_menu_action = Some((l_idx, f, timeline_ops::FrameAction::DeleteLayerFrame));
+                                             ui.close_menu();
+                                         }
                                         if ui.button(tr(lang, "Close menu", "إغلاق القائمة")).clicked() {
                                             ui.close_menu();
                                         }
@@ -10305,8 +10357,10 @@ impl eframe::App for StickApp {
             }
         }
         if let Some((layer, frame)) = timeline_seek {
-            self.seek_timeline(layer, frame);
-        }
+             if !timeline_cell_clicked { self.advanced_selected_cels.clear(); }
+             self.seek_timeline(layer, frame);
+         }
+         if deselect_timeline { self.advanced_selected_cels.clear(); }
         if let Some(idx) = timeline_visibility_toggle {
             self.save_undo_state();
             if let Some(layer) = self.project.layers.get_mut(idx) {
@@ -10337,7 +10391,8 @@ impl eframe::App for StickApp {
                 match layer_ops::apply_layer_action(&mut self.project,idx,action) {
                     Ok(selected) => {
                         self.active_layer_idx=selected;
-                        self.clear_cel_selection();
+                         self.advanced_selected_cels.clear();
+                         self.clear_cel_selection();
                         self.has_unsaved_changes=true;
                     }
                     Err(reason) => {
@@ -10456,7 +10511,9 @@ impl eframe::App for StickApp {
         if let Some((selected,layer_delta,frame_delta,mode))=advanced_relocate_request {
             // Rejected drags must not create an Undo snapshot.
             let mut next=self.project.clone();
-            let result=if mode==advanced_timeline::RelocateMode::Move
+            let prepared=advanced_timeline::materialize_selected_exposures(&mut next,&selected,false);
+             let result=if let Err(reason)=prepared { Err(reason) }
+             else if mode==advanced_timeline::RelocateMode::Move
                 && layer_delta==0 && selected.len()==1 {
                 let source=selected[0];
                 let target=(source.frame as i64+i64::from(frame_delta)) as usize;
@@ -10472,6 +10529,10 @@ impl eframe::App for StickApp {
                     self.project=next;
                     self.timeline_length=self.timeline_length.max(self.project.total_frames);
                     self.advanced_selected_cels=destination;
+                    if let Some(last)=self.advanced_selected_cels.last() {
+                        self.active_layer_idx=last.layer;
+                        self.current_frame=last.frame;
+                    }
                     self.has_unsaved_changes=true;
                     self.status_message=tr(lang,
                         "Keyframe moved; an occupied destination is pushed forward.",
@@ -11422,6 +11483,21 @@ impl eframe::App for StickApp {
                                             }
                                         }
                                     }
+                                }
+                            }
+                        }
+                        ActiveToolUI::SelectNormal | ActiveToolUI::FreeTransform if self.advanced_selected_cels.len()>1 => {
+                            if pointer_pressed {
+                                if self.advanced_selected_cels.iter().all(|c|
+                                    self.project.layers.get(c.layer).is_some_and(|l| !l.locked)
+                                        && (1..=self.project.total_frames).contains(&c.frame)) {
+                                    self.save_undo_state();
+                                }
+                            } else if pointer_down && delta.length_sq()>0.0 {
+                                match advanced_timeline::translate_selected_artwork(
+                                    &mut self.project, &self.advanced_selected_cels, delta.x, delta.y) {
+                                    Ok(()) => self.has_unsaved_changes=true,
+                                    Err(reason) => self.status_message=reason.to_owned(),
                                 }
                             }
                         }
@@ -12789,12 +12865,26 @@ mod tool_discovery_tests {
         let mut cfg=AppConfig::default();
         let base=cfg.ui_panel_color;
         apply_interface_preset(&mut cfg,3);
-        assert_eq!(cfg.ui_style_preset,3);
-        assert_ne!(cfg.ui_panel_color,base);
-        assert_eq!(cfg.ui_accent_color,[244,118,190,255]);
-        apply_interface_preset(&mut cfg,99);
+        assert_eq!(cfg.ui_style_preset,0);
+        assert_eq!(cfg.ui_panel_color,base);
+        apply_interface_preset(&mut cfg,7);
         assert_eq!(cfg.ui_style_preset,7);
         assert_eq!(cfg.ui_accent_color,[0,216,255,255]);
+    }
+
+    #[test]
+    fn avatar_decoder_handles_invalid_and_repeated_images() {
+        let dir = std::env::temp_dir().join(format!("stick-avatar-qa-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.png");
+        let bad = dir.join("bad.png");
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([50,100,150,255])).save(&good).unwrap();
+        std::fs::write(&bad, b"invalid image").unwrap();
+        for _ in 0..8 {
+            assert!(decode_bounded_avatar(good.to_str().unwrap()).is_some());
+            assert!(decode_bounded_avatar(bad.to_str().unwrap()).is_none());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

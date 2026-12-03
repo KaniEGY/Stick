@@ -13,6 +13,7 @@ pub enum FrameAction {
     Clear,
     DeleteKeyframe,
     DeleteFrame,
+    DeleteLayerFrame,
     Keyframe,
     BlankKeyframe,
     Duplicate,
@@ -61,6 +62,23 @@ fn delete_time(project: &mut AniProject, frame: usize) {
         true
     });
     project.total_frames -= 1;
+}
+
+/// Remove a cel from just this layer, preserving the shared project duration.
+fn delete_layer_frame(project: &mut AniProject, index: usize, frame: usize) {
+    let last = project.total_frames;
+    let layer = &project.layers[index];
+    let continued = (frame < last && layer.keyframes.contains_key(&frame)
+        && !layer.keyframes.contains_key(&(frame + 1)))
+        .then(|| project.evaluate_layer_at_frame(layer, frame + 1));
+    let keys = &mut project.layers[index].keyframes;
+    *keys = std::mem::take(keys).into_iter()
+        .filter(|(key, _)| *key != frame)
+        .map(|(key, data)| (if key > frame { key - 1 } else { key }, data))
+        .collect();
+    if let Some(data) = continued { keys.insert(frame, data); }
+    keys.insert(last, FrameData { timeline_marker: FrameMarkerKind::Blank, ..Default::default() });
+    keys.entry(1).or_default();
 }
 
 /// Duplicate inserts after the selected cel. InsertEmpty inserts before it.
@@ -121,6 +139,10 @@ pub fn apply_frame_edit(
         return Err("Frame is outside the timeline.");
     }
     let layer = project.layers.get(layer_index).ok_or("Layer is missing.")?;
+    if action == FrameAction::DeleteLayerFrame {
+        delete_layer_frame(project, layer_index, frame);
+        return Ok(());
+    }
     if action == FrameAction::DeleteFrame {
         if project.total_frames <= 1 {
             return Err("Cannot delete the last frame.");
@@ -131,7 +153,7 @@ pub fn apply_frame_edit(
         delete_time(project, frame);
         return Ok(());
     }
-    if layer.locked {
+    if layer.locked && action != FrameAction::DeleteKeyframe {
         return Err("This layer is locked.");
     }
     match action {
@@ -179,7 +201,7 @@ pub fn apply_frame_edit(
             }
             keys.entry(1).or_default();
         }
-        FrameAction::DeleteFrame => unreachable!(),
+        FrameAction::DeleteFrame | FrameAction::DeleteLayerFrame => unreachable!(),
         FrameAction::Copy | FrameAction::Cut | FrameAction::Paste => {
             return Err("Clipboard operations need the editor clipboard.");
         }
@@ -299,6 +321,22 @@ mod tests {
         apply_frame_edit(&mut p, 0, 5, FrameAction::Clear).unwrap();
         assert_eq!(p.layers[0].keyframes[&1].strokes.len(), 1);
         assert!(p.layers[0].keyframes[&5].strokes.is_empty());
+    }
+
+    #[test]
+    fn local_delete_on_locked_layer_preserves_other_layers_and_duration() {
+        let mut p = AniProject::default();
+        p.total_frames = 5;
+        p.layers[0].locked = true;
+        p.layers[0].keyframes.insert(3, FrameData { label: "move".into(), ..Default::default() });
+        p.layers.push(p.layers[0].clone());
+        let other = p.layers[1].clone();
+        apply_frame_edit(&mut p, 0, 2, FrameAction::DeleteLayerFrame).unwrap();
+        assert_eq!(p.total_frames, 5);
+        assert_eq!(p.layers[1], other);
+        assert!(p.layers[0].locked);
+        assert_eq!(p.layers[0].keyframes[&2].label, "move");
+        assert_eq!(p.layers[0].keyframes[&5].timeline_marker, FrameMarkerKind::Blank);
     }
 
     #[test]
