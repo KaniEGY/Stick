@@ -153,7 +153,7 @@ pub fn apply_frame_edit(
         delete_time(project, frame);
         return Ok(());
     }
-    if layer.locked {
+    if layer.locked && action != FrameAction::DeleteKeyframe {
         return Err("This layer is locked.");
     }
     match action {
