@@ -1162,6 +1162,8 @@ fn setup_custom_fonts(ctx: &egui::Context) {
 fn decode_bounded_avatar(path: &str) -> Option<image::DynamicImage> {
     std::panic::catch_unwind(|| {
         if std::fs::metadata(path).ok()?.len() > 32 * 1024 * 1024 { return None; }
+        let (w,h) = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_dimensions().ok()?;
+        if w==0 || h==0 || w>8192 || h>8192 || u64::from(w)*u64::from(h)>16_777_216 { return None; }
         let mut reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(8192);
@@ -4050,6 +4052,7 @@ impl StickApp {
                 let target = if self.project.pose_guide.in_front { 0 } else { self.project.layers.len() - 1 };
                 if current != target {
                     let selected = self.active_layer_idx;
+                    self.advanced_selected_cels.clear();
                     let rig = self.project.layers.remove(current);
                     let selected_after_remove = if selected == current {
                         None
@@ -4057,6 +4060,7 @@ impl StickApp {
                         Some(if current < selected { selected - 1 } else { selected })
                     };
                     let insert_at = if self.project.pose_guide.in_front { 0 } else { self.project.layers.len() };
+                    self.advanced_selected_cels.clear();
                     self.project.layers.insert(insert_at, rig);
                     self.active_layer_idx = selected_after_remove.map_or(insert_at, |idx| {
                         if insert_at <= idx { idx + 1 } else { idx }
@@ -4098,10 +4102,12 @@ impl StickApp {
                 if let Some(idx)=self.layer_effect_window {
                     if insert_at <= idx { self.layer_effect_window=Some(idx+1); }
                 }
+                self.advanced_selected_cels.clear();
                 self.project.layers.insert(insert_at, rig);
                 self.has_unsaved_changes = true;
             }
         } else if let Some(index) = existing {
+            self.advanced_selected_cels.clear();
             self.project.layers.remove(index);
             if self.layer_settings_window == Some(index) { self.layer_settings_window=None; }
             else if self.layer_settings_window.is_some_and(|idx|idx>index) {
@@ -4742,6 +4748,7 @@ impl StickApp {
         self.save_undo_state();
         if Self::media_layer_is_import_only(&self.project.layers[layer_index])
             && self.project.layers.len()>1 {
+            self.advanced_selected_cels.clear();
             self.project.layers.remove(layer_index);
             self.active_layer_idx=self.active_layer_idx.min(self.project.layers.len()-1);
         } else {
@@ -4767,6 +4774,7 @@ impl StickApp {
             copy.name=format!("{} Copy",copy.name);
             copy.locked=false;
             copy.xp_first_paint_rewarded=false;
+            self.advanced_selected_cels.clear();
             self.project.layers.insert(layer_index,copy);
             self.active_layer_idx=layer_index;
             self.selected_media_idx=Some(media_index);
@@ -5042,6 +5050,7 @@ impl StickApp {
                 width, height, rotation_deg: 0.0, flip_h: false, flip_v: false });
             kf.insert(self.current_frame, fd);
             self.commit_timeline_duration(self.current_frame);
+            self.advanced_selected_cels.clear();
             self.project.layers.insert(0, Layer { name: format!("Img_{}", img_name), visible: true, locked: false, is_guide: false, is_pose_rig: false, background: None, is_reference: false, xp_first_paint_rewarded: false, opacity: 1.0, effect: LayerEffectPreset::None, keyframes: kf });
             self.active_layer_idx = 0;
             self.clear_cel_selection();
@@ -5107,6 +5116,7 @@ impl StickApp {
                     fd.media_items.push(MediaItem { path: f_path.to_string_lossy().to_string(), media_type: MediaType::VideoFrame, x: 0.0, y: 0.0, width: self.project.width as f32, height: self.project.height as f32, rotation_deg: 0.0, flip_h: false, flip_v: false });
                     kf.insert(self.current_frame + i, fd);
                 }
+                self.advanced_selected_cels.clear();
                 self.project.layers.insert(0, Layer { name: "Video_Layer".to_string(), visible: true, locked: false, is_guide: false, is_pose_rig: false, background: None, is_reference: false, xp_first_paint_rewarded: false, opacity: 1.0, effect: LayerEffectPreset::None, keyframes: kf });
                 self.active_layer_idx = 0;
                 self.clear_cel_selection();
@@ -8879,6 +8889,7 @@ impl eframe::App for StickApp {
                     self.save_undo_state();
                     let mut kf = HashMap::new();
                     kf.insert(1, Default::default());
+                    self.advanced_selected_cels.clear();
                     self.project.layers.insert(0, Layer { name: format!("Layer_{}", self.project.layers.len() + 1), visible: true, locked: false, is_guide: false, is_pose_rig: false, background: None, is_reference: false, xp_first_paint_rewarded: false, opacity: 1.0, effect: LayerEffectPreset::None, keyframes: kf });
                     self.active_layer_idx = 0;
                     self.has_unsaved_changes = true;
@@ -9363,6 +9374,7 @@ impl eframe::App for StickApp {
                 cloned.name = format!("{} Copy", cloned.name);
                 cloned.xp_first_paint_rewarded = false;
                 cloned.locked = false;
+                self.advanced_selected_cels.clear();
                 self.project.layers.insert(idx.min(self.project.layers.len()), cloned);
                 self.active_layer_idx = idx.min(self.project.layers.len() - 1);
                 self.selected_stroke_indices.clear();
@@ -9857,6 +9869,7 @@ impl eframe::App for StickApp {
                                             if let Some(index)=self.advanced_selected_cels
                                                 .iter().position(|&k|k==address) {
                                                 self.advanced_selected_cels.remove(index);
+                                                if let Some(last)=self.advanced_selected_cels.last() { timeline_seek=Some((last.layer,last.frame)); }
                                             } else {
                                                 self.advanced_selected_cels.push(address);
                                             }
@@ -10516,6 +10529,10 @@ impl eframe::App for StickApp {
                     self.project=next;
                     self.timeline_length=self.timeline_length.max(self.project.total_frames);
                     self.advanced_selected_cels=destination;
+                    if let Some(last)=self.advanced_selected_cels.last() {
+                        self.active_layer_idx=last.layer;
+                        self.current_frame=last.frame;
+                    }
                     self.has_unsaved_changes=true;
                     self.status_message=tr(lang,
                         "Keyframe moved; an occupied destination is pushed forward.",
@@ -12853,6 +12870,21 @@ mod tool_discovery_tests {
         apply_interface_preset(&mut cfg,7);
         assert_eq!(cfg.ui_style_preset,7);
         assert_eq!(cfg.ui_accent_color,[0,216,255,255]);
+    }
+
+    #[test]
+    fn avatar_decoder_handles_invalid_and_repeated_images() {
+        let dir = std::env::temp_dir().join(format!("stick-avatar-qa-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.png");
+        let bad = dir.join("bad.png");
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([50,100,150,255])).save(&good).unwrap();
+        std::fs::write(&bad, b"invalid image").unwrap();
+        for _ in 0..8 {
+            assert!(decode_bounded_avatar(good.to_str().unwrap()).is_some());
+            assert!(decode_bounded_avatar(bad.to_str().unwrap()).is_none());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
