@@ -132,7 +132,7 @@ pub fn relocate_keyframes(
 }
 
 /// Materialize held exposures before a group edit. Read all poses first.
-pub fn materialize_selected_exposures(project: &mut AniProject, selected: &[CelAddress]) -> Result<(), &'static str> {
+pub fn materialize_selected_exposures(project: &mut AniProject, selected: &[CelAddress], isolate: bool) -> Result<(), &'static str> {
     if selected.is_empty() { return Err("No frames selected."); }
     if selected.len()>10_000 { return Err("Too many frames selected."); }
     let addresses: HashSet<_> = selected.iter().copied().collect();
@@ -147,7 +147,7 @@ pub fn materialize_selected_exposures(project: &mut AniProject, selected: &[CelA
             additions.push((cell, pose));
         }
         let next = CelAddress { layer: cell.layer, frame: cell.frame + 1 };
-        if next.frame <= project.total_frames && !addresses.contains(&next)
+        if isolate && next.frame <= project.total_frames && !addresses.contains(&next)
             && !layer.keyframes.contains_key(&next.frame) {
             additions.push((next, project.evaluate_layer_at_frame(layer, next.frame)));
         }
@@ -158,7 +158,7 @@ pub fn materialize_selected_exposures(project: &mut AniProject, selected: &[CelA
 
 pub fn translate_selected_artwork(project: &mut AniProject, selected: &[CelAddress], dx: f32, dy: f32) -> Result<(), &'static str> {
     if !dx.is_finite() || !dy.is_finite() { return Err("Invalid artwork movement."); }
-    materialize_selected_exposures(project, selected)?;
+    materialize_selected_exposures(project, selected, true)?;
     let mut seen = HashSet::new();
     for &cell in selected {
         if !seen.insert(cell) { continue; }
