@@ -1,3 +1,12 @@
+# Stick — Independent layers, group frame selection and artist profile safety
+
+- Delete one or several timeline frames from their own layers only, including locked layers. Other layers, audio and project duration remain unchanged. Later frames on the affected layer shift left.
+- Ctrl-click (or Shift-click) to select multiple frames across the timeline; green borders show the selection. Right-click a selected frame and choose Deselect frames to clear it.
+- Drag selected timeline frames together; with the Select or Free Transform tool, drag their artwork together on the canvas. Locked layers reject artwork moves.
+- Interface choices are now Main Interface (Default) and The System. Old retired presets migrate to Main Interface.
+- Artist profile images now use bounded decoding, including cloud synchronization. A recovery snapshot protects unsaved work before choosing a new profile picture.
+- Regression tests cover independent deletion on locked layers, group artwork movement and repeated decoding of valid and invalid avatars.
+
 # Stick v4.1.1 — Update reliability, Vector Ink, Bucket and export fixes
 
 ## Drawing Engine — geometry reuse / تسريع محرك الرسم
