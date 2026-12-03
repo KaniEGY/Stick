@@ -1159,9 +1159,8 @@ fn setup_custom_fonts(ctx: &egui::Context) {
 
 /// Decode a locally selected avatar using the supported image codecs.
 /// Render a small circle-cropped thumbnail; original project media is untouched.
-fn load_artist_avatar(ctx: &egui::Context, path: Option<&str>) -> Option<egui::TextureHandle> {
-    let path = path?;
-    let mut rgba = std::panic::catch_unwind(|| {
+fn decode_bounded_avatar(path: &str) -> Option<image::DynamicImage> {
+    std::panic::catch_unwind(|| {
         if std::fs::metadata(path).ok()?.len() > 32 * 1024 * 1024 { return None; }
         let mut reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
         let mut limits = image::Limits::default();
@@ -1171,8 +1170,12 @@ fn load_artist_avatar(ctx: &egui::Context, path: Option<&str>) -> Option<egui::T
         reader.limits(limits);
         let decoded = reader.decode().ok()?;
         if u64::from(decoded.width()) * u64::from(decoded.height()) > 16_777_216 { return None; }
-        Some(decoded.resize_to_fill(128, 128, image::imageops::FilterType::Triangle).to_rgba8())
-    }).ok().flatten()?;
+        Some(decoded)
+    }).ok().flatten()
+}
+
+fn load_artist_avatar(ctx: &egui::Context, path: Option<&str>) -> Option<egui::TextureHandle> {
+    let mut rgba = decode_bounded_avatar(path?)?.resize_to_fill(128, 128, image::imageops::FilterType::Triangle).to_rgba8();
     for y in 0..128 {
         for x in 0..128 {
             let dx = x as f32 - 63.5;
@@ -4567,6 +4570,28 @@ impl StickApp {
     }
 
     fn edit_timeline_frame(&mut self, layer: usize, frame: usize, action: timeline_ops::FrameAction) -> bool {
+        // Delete selected cells from right to left on each layer.
+        let address = advanced_timeline::CelAddress { layer, frame };
+        if action == timeline_ops::FrameAction::DeleteLayerFrame
+            && self.advanced_selected_cels.len() > 1
+            && self.advanced_selected_cels.contains(&address) {
+            let mut selected = self.advanced_selected_cels.clone();
+            selected.sort_unstable_by_key(|c| (c.layer, std::cmp::Reverse(c.frame)));
+            selected.dedup();
+            let mut next = self.project.clone();
+            for cell in selected {
+                if let Err(reason) = timeline_ops::apply_frame_edit(&mut next, cell.layer, cell.frame, action) {
+                    self.status_message = reason.to_owned();
+                    return false;
+                }
+            }
+            self.save_undo_state();
+            self.project = next;
+            self.advanced_selected_cels.clear();
+            self.clear_cel_selection();
+            self.has_unsaved_changes = true;
+            return true;
+        }
         let snapshot = self.take_snapshot();
         if let Err(reason) = timeline_ops::apply_frame_edit(&mut self.project, layer, frame, action) {
             self.status_message = reason.to_owned();
@@ -9845,7 +9870,7 @@ impl eframe::App for StickApp {
                                 if !is_b && selected_key && !layer.locked && cresp.dragged() {
                                     let drag=cresp.drag_delta();
                                     let dx=(drag.x/cell_w).round() as i32;
-                                    let dy=if advanced {(drag.y/row_h).round() as i32}else{0};
+                                    let dy=(drag.y/row_h).round() as i32;
                                     if dx!=0 || dy!=0 {
                                         let ghost=cr.translate(egui::vec2(
                                             dx as f32*cell_w,dy as f32*row_h));
@@ -9857,10 +9882,10 @@ impl eframe::App for StickApp {
                                 if !is_b && selected_key && !layer.locked && cresp.drag_stopped() {
                                     let drag=cresp.drag_delta();
                                     let dx=(drag.x/cell_w).round() as i32;
-                                    let dy=if advanced {(drag.y/row_h).round() as i32} else {0};
+                                    let dy=(drag.y/row_h).round() as i32;
                                     if dx!=0 || dy!=0 {
                                         let selection=self.advanced_selected_cels.clone();
-                                        let mode=if advanced && ui.input(|input|input.modifiers.alt) {
+                                        let mode=if ui.input(|input|input.modifiers.alt) {
                                             advanced_timeline::RelocateMode::Copy
                                         } else {
                                             advanced_timeline::RelocateMode::Move
@@ -9925,7 +9950,7 @@ impl eframe::App for StickApp {
                                             frame_menu_action = Some((l_idx, f, timeline_ops::FrameAction::BlankKeyframe));
                                             ui.close_menu();
                                         }
-                                        if ui.add_enabled(!is_locked && layer.keyframes.contains_key(&f),
+                                        if ui.add_enabled(layer.keyframes.contains_key(&f),
                                             egui::Button::new(tr(lang, "Delete keyframe", "حذف الكي فريم"))).clicked() {
                                             frame_menu_action = Some((l_idx, f, timeline_ops::FrameAction::DeleteKeyframe));
                                             ui.close_menu();
@@ -10473,7 +10498,7 @@ impl eframe::App for StickApp {
         if let Some((selected,layer_delta,frame_delta,mode))=advanced_relocate_request {
             // Rejected drags must not create an Undo snapshot.
             let mut next=self.project.clone();
-            let prepared=advanced_timeline::materialize_selected_exposures(&mut next,&selected);
+            let prepared=advanced_timeline::materialize_selected_exposures(&mut next,&selected,false);
              let result=if let Err(reason)=prepared { Err(reason) }
              else if mode==advanced_timeline::RelocateMode::Move
                 && layer_delta==0 && selected.len()==1 {
