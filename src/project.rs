@@ -550,6 +550,14 @@ pub struct Layer {
     pub background: Option<[u8; 4]>,
 }
 
+impl Layer {
+    /// Reserved non-exporting editor guide. No serialized schema change is
+    /// needed, so older projects can still be opened without conversion.
+    pub fn is_perspective_guide(&self)->bool {
+        self.is_guide && !self.is_pose_rig && self.name=="Perspective Guide"
+    }
+}
+
 fn default_layer_name() -> String {
     "Layer 1".to_string()
 }
