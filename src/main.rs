@@ -148,6 +148,8 @@ enum SfxType {
     SystemUiDismiss,
     SystemUiActivate,
     ToolSelect(u8),
+    BrushDraw(u32),
+    ToolUse(u8),
 }
 
 fn open_export_folder(output_path: &Path) -> Result<(), String> {
@@ -198,6 +200,8 @@ fn game_ui_samples(sfx: SfxType) -> Vec<f32> {
         SfxType::SystemUiDismiss => 0.420,
         SfxType::SystemUiActivate => 0.280,
         SfxType::ToolSelect(_) => 0.090,
+        SfxType::BrushDraw(_) => 0.085,
+        SfxType::ToolUse(_) => 0.075,
     };
     let rate = 44_100.0f32;
     let count = (duration * rate) as usize;
@@ -225,6 +229,14 @@ fn game_ui_samples(sfx: SfxType) -> Vec<f32> {
             SfxType::SystemUiAppear => (1780., 170., 0.23, 0.46),
             SfxType::SystemUiDismiss => (760., 115., 0.16, 0.12),
             SfxType::SystemUiActivate => (520., 1390., 0.18, 0.055),
+            SfxType::BrushDraw(index) => {
+                let base=220.0 + (index%37) as f32*19.0;
+                (base,base*0.64,0.09,0.20+(index%5) as f32*0.08)
+            }
+            SfxType::ToolUse(index) => {
+                let base=290.0+(index as f32)*33.0;
+                (base,base*1.19,0.11,0.12)
+            }
             SfxType::ToolSelect(index) => {
                 let base = 535. + (index as f32)*26.;
                 (base,base*1.21,0.095,0.05)
@@ -265,17 +277,66 @@ fn game_ui_samples(sfx: SfxType) -> Vec<f32> {
     output
 }
 
-fn play_sfx_async(enabled: bool, sfx: SfxType, wait_finish: bool) {
-    if !enabled { return; }
-    let handle = std::thread::spawn(move || {
-        if let Ok((_stream,stream_handle)) = OutputStream::try_default() {
-            if let Ok(sink) = Sink::try_new(&stream_handle) {
-                sink.append(rodio::buffer::SamplesBuffer::new(1, 44_100, game_ui_samples(sfx)));
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct SoundOption {
+    enabled: bool,
+    volume: f32,
+    file: Option<String>,
+}
+impl Default for SoundOption {
+    fn default()->Self { Self {enabled:true,volume:1.0,file:None} }
+}
+
+fn sfx_key(sfx:SfxType)->String {
+    match sfx {
+        SfxType::UiClick=>"ui_click".into(), SfxType::NewFrame=>"new_frame".into(),
+        SfxType::VectorPenTick=>"vector_draw".into(), SfxType::BrushScratch=>"brush_scratch".into(),
+        SfxType::EraserRub=>"eraser".into(), SfxType::LassoSelect=>"lasso".into(),
+        SfxType::ZoomStep=>"zoom".into(), SfxType::ExportSuccess=>"export".into(),
+        SfxType::ExitFarewell=>"exit".into(), SfxType::LevelUpFanfare(_)=>"level_up".into(),
+        SfxType::SystemUiAppear=>"system_appear".into(), SfxType::SystemUiDismiss=>"system_dismiss".into(),
+        SfxType::SystemUiActivate=>"system_activate".into(),
+        SfxType::ToolSelect(i)=>format!("tool_select_{i}"),
+        SfxType::BrushDraw(i)=>format!("brush_{i}"),
+        SfxType::ToolUse(i)=>format!("tool_use_{i}"),
+    }
+}
+fn custom_brush_sound_id(id:&str)->u32 {
+    id.bytes().fold(2166136261u32,|hash,b| (hash^u32::from(b)).wrapping_mul(16777619)) | 0x8000_0000
+}
+fn queue_sfx(sfx:SfxType, option:SoundOption) {
+    if !option.enabled || !option.volume.is_finite() || option.volume<=0.0 {return;}
+    // One bounded worker owns the output stream; rapid scribbling cannot spawn
+    // hundreds of playback threads or leave seconds of sounds queued.
+    static QUEUE: std::sync::OnceLock<std::sync::mpsc::SyncSender<(SfxType,SoundOption)>>=std::sync::OnceLock::new();
+    let tx=QUEUE.get_or_init(|| {
+        let (tx,rx)=std::sync::mpsc::sync_channel::<(SfxType,SoundOption)>(3);
+        std::thread::spawn(move || {
+            let mut output=OutputStream::try_default().ok();
+            while let Ok((sound,prefs))=rx.recv() {
+                if output.is_none() {output=OutputStream::try_default().ok();}
+                let Some((_,handle))=output.as_ref() else {continue;};
+                let Ok(sink)=Sink::try_new(handle) else {output=None;continue;};
+                sink.set_volume(prefs.volume.clamp(0.0,1.0));
+                let custom=prefs.file.as_deref().and_then(|path| {
+                    if std::fs::metadata(path).ok()?.len()>8*1024*1024 {return None;}
+                    Decoder::new(BufReader::new(File::open(path).ok()?)).ok()
+                });
+                if let Some(decoder)=custom {
+                    sink.append(decoder.take_duration(Duration::from_millis(900)));
+                } else {
+                    sink.append(rodio::buffer::SamplesBuffer::new(1,44_100,game_ui_samples(sound)));
+                }
                 sink.sleep_until_end();
             }
-        }
+        });
+        tx
     });
-    if wait_finish { let _ = handle.join(); }
+    let _=tx.try_send((sfx,option));
+}
+fn play_sfx_async(enabled: bool, sfx: SfxType, _wait_finish: bool) {
+    if enabled {queue_sfx(sfx,SoundOption::default());}
 }
 
 fn extract_audio_waveform(path: &str, max_bars: usize) -> Vec<f32> {
@@ -623,6 +684,8 @@ struct AppConfig {
     recent_projects: Vec<String>,
     #[serde(default = "default_true_val")]
     sound_effects_enabled: bool,
+    #[serde(default)]
+    sound_options: HashMap<String,SoundOption>,
     #[serde(default = "default_true_val")]
     artist_project_intro_enabled: bool,
     #[serde(default = "default_true_val")]
@@ -888,6 +951,7 @@ impl Default for AppConfig {
             last_seen_patch_version: String::new(),
             recent_projects: Vec::new(),
             sound_effects_enabled: true,
+            sound_options: HashMap::new(),
             artist_project_intro_enabled: true,
             level_up_banner_enabled: true,
             show_grid: false,
@@ -2142,6 +2206,7 @@ struct StickApp {
     audio_scrub_output: Option<(OutputStream, OutputStreamHandle)>,
     audio_scrub_sinks: Vec<Sink>,
     last_pointer_pos: Option<egui::Pos2>,
+    last_drawing_sound_time: f64,
     /// True only when the current primary-button gesture started on the canvas.
     /// This prevents timeline/dock drags from leaking into drawing tools when
     /// the pointer crosses into the CentralPanel while the button is held.
@@ -2372,6 +2437,7 @@ impl StickApp {
             audio_scrub_output: None,
             audio_scrub_sinks: Vec::new(),
             last_pointer_pos: None,
+            last_drawing_sound_time: -10.0,
             canvas_primary_capture: false,
             last_secondary_pointer_pos: None,
             canvas_quick_menu: None,
@@ -3118,6 +3184,7 @@ impl StickApp {
         let fmt = self.selected_export_format;
         let bg = self.project.background_color;
         let sfx_ok = self.config.sound_effects_enabled;
+        let export_sound = self.config.sound_options.get(&sfx_key(SfxType::ExportSuccess)).cloned().unwrap_or_default();
         let state_arc = Arc::clone(&self.export_task_state);
         *state_arc.lock().unwrap_or_else(|poison| poison.into_inner()) = ExportTaskState::Running("جاري تصدير الفريمات بالتوازي فائق السرعة...".to_string());
 
@@ -3126,7 +3193,7 @@ impl StickApp {
             let mut st = state_arc.lock().unwrap_or_else(|poison| poison.into_inner());
             match res {
                 Ok(_) => {
-                    play_sfx_async(sfx_ok, SfxType::ExportSuccess, false);
+                    if sfx_ok {queue_sfx(SfxType::ExportSuccess, export_sound);}
                     *st = ExportTaskState::Done(
                         format!("تم التصدير بنجاح بصيغة .{}!", fmt.ext().to_uppercase()),
                         output_path.clone(),
@@ -3138,7 +3205,74 @@ impl StickApp {
         });
     }
 
-    fn play_sfx(&self, sfx: SfxType) { play_sfx_async(self.config.sound_effects_enabled, sfx, false); }
+    fn play_sfx(&self, sfx: SfxType) {
+        if self.config.sound_effects_enabled {
+            queue_sfx(sfx,self.config.sound_options.get(&sfx_key(sfx)).cloned().unwrap_or_default());
+        }
+    }
+    fn drawing_sound(&self)->SfxType {
+        match self.active_tool_ui {
+            ActiveToolUI::VectorPen=>SfxType::VectorPenTick,
+            ActiveToolUI::Brush=>SfxType::BrushDraw(self.active_custom_brush.as_deref()
+                .map(custom_brush_sound_id).unwrap_or(self.active_krita_brush as u32)),
+            ActiveToolUI::EraserRed|ActiveToolUI::EraserGreen=>SfxType::EraserRub,
+            ActiveToolUI::SelectLasso=>SfxType::LassoSelect,
+            tool=>SfxType::ToolUse(tool as u8),
+        }
+    }
+    fn sound_settings(&mut self,ui:&mut egui::Ui,lang:AppLang) {
+        let mut events=vec![
+            (tr(lang,"Vector pen drawing","رسم قلم الفيكتور"),SfxType::VectorPenTick),
+            (tr(lang,"Eraser","الممحاة"),SfxType::EraserRub),
+            (tr(lang,"Lasso","التحديد الحر"),SfxType::LassoSelect),
+            (tr(lang,"Interface click","ضغط الأزرار"),SfxType::UiClick),
+            (tr(lang,"New frame","فريم جديد"),SfxType::NewFrame),
+            (tr(lang,"Zoom","التكبير"),SfxType::ZoomStep),
+            (tr(lang,"Export","التصدير"),SfxType::ExportSuccess),
+            (tr(lang,"Level up","ارتفاع المستوى"),SfxType::LevelUpFanfare(0)),
+            (tr(lang,"System intro","ظهور النظام"),SfxType::SystemUiAppear),
+            (tr(lang,"System close","إغلاق النظام"),SfxType::SystemUiDismiss),
+            (tr(lang,"System activate","تفعيل النظام"),SfxType::SystemUiActivate),
+            (tr(lang,"Exit","الخروج"),SfxType::ExitFarewell),
+        ];
+        for (preset,en,ar) in KritaBrushPreset::MENU {
+            events.push((tr(lang,en,ar),SfxType::BrushDraw(preset as u32)));
+        }
+        for brush in &self.custom_brushes {
+            events.push((brush.name.clone(),SfxType::BrushDraw(custom_brush_sound_id(&brush.id))));
+        }
+        for tool in TOOLBAR_ITEMS {
+            events.push((format!("{} — {}",tool_display_name(tool,lang),tr(lang,"select","اختيار")),SfxType::ToolSelect(tool as u8)));
+            if !matches!(tool,ActiveToolUI::Brush|ActiveToolUI::VectorPen|ActiveToolUI::EraserRed|ActiveToolUI::SelectLasso) {
+                events.push((tool_display_name(tool,lang),SfxType::ToolUse(tool as u8)));
+            }
+        }
+        let mut changed=false;
+        ui.collapsing(tr(lang,"Individual tool and brush sounds","أصوات الأدوات والفرش بالتفصيل"),|ui| {
+            egui::ScrollArea::vertical().id_salt("sound_settings").max_height(300.0).show(ui,|ui| {
+                for (name,event) in events {
+                    let key=sfx_key(event);
+                    ui.push_id(&key,|ui| {
+                        let option=self.config.sound_options.entry(key.clone()).or_default();
+                        ui.horizontal_wrapped(|ui| {
+                            changed|=ui.checkbox(&mut option.enabled,name).changed();
+                            changed|=ui.add(egui::Slider::new(&mut option.volume,0.0..=1.0).show_value(false)).changed();
+                            if ui.small_button(tr(lang,"Preview","تجربة")).clicked() {queue_sfx(event,option.clone());}
+                            if ui.small_button(tr(lang,"Choose audio","اختار صوت")).clicked() {
+                                if let Some(path)=rfd::FileDialog::new().add_filter("Audio",&["wav","mp3","ogg","flac"]).pick_file() {
+                                    option.file=Some(path.to_string_lossy().into_owned()); changed=true;
+                                }
+                            }
+                            if option.file.is_some() && ui.small_button(tr(lang,"Default","الأصلي")).clicked() {
+                                option.file=None; changed=true;
+                            }
+                        });
+                    });
+                }
+            });
+        });
+        if changed {self.config.save();}
+    }
 
     fn grant_xp(&mut self, amount: u64, now_time: f64) {
         if amount > 0 { self.profile_sync_pending = true; }
@@ -7202,6 +7336,7 @@ impl eframe::App for StickApp {
                             tr(lang, "Enable Tool & Level-Up Sound Effects", "شغّل أو اقفل أصوات الأدوات والمستويات")).changed() {
                             self.config.save();
                         }
+                        self.sound_settings(ui,lang);
                         if ui.checkbox(&mut self.config.level_up_banner_enabled,
                             tr(lang, "Show 4-second level-up message",
                                 "اظهر رسالة ارتفاع المستوى لمدة 4 ثواني")).changed() {
@@ -11072,6 +11207,13 @@ impl eframe::App for StickApp {
             }
 
             let opacity_gesture=opacity_gesture_down && self.active_tool_opacity().is_some();
+            if can_use_tool && !any_modal_open && !space_down && !size_gesture_down && !opacity_gesture
+                && self.canvas_primary_capture && is_over_canvas && self.pose_drag_joint.is_none()
+                && pointer_down && (pointer_pressed || (now_time-self.last_drawing_sound_time>0.12
+                    && pointer_pos.zip(self.last_pointer_pos).is_some_and(|(a,b)|a.distance(b)>0.6))) {
+                self.last_drawing_sound_time=now_time;
+                self.play_sfx(self.drawing_sound());
+            }
             let freehand = matches!(self.active_tool_ui, ActiveToolUI::Brush | ActiveToolUI::VectorPen);
             if freehand || self.current_stroke.is_some() {
                 let contacts = ctx.input(|i| input_sampling::primary_contacts(
