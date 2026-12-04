@@ -1,3 +1,13 @@
+# Stick — Animation timeline, brush audio and perspective tools
+
+- Supporters dialog now displays Coming soon without a donation link or named donor.
+- Animation mode has only the 2D pen, watercolor and marker built-in brushes. Drawing mode keeps the complete built-in collection and both modes keep custom brush import.
+- Directly drag a timeline frame without preselecting it. Drag distance is measured from the original press; selected groups remain together. Delete or the context menu removes selected frames using the existing independent-layer deletion.
+- Every brush and drawing tool has its own drawing or interaction sound, configurable with individual mute, volume, preview and optional local audio. The new bounded playback worker avoids excessive sound threads.
+- Perspective grid icon beside the pose rig creates a non-exported guide layer with visibility and locking. Right-click opens settings. Unlocked one- and two-point perspective handles can be dragged on the canvas. Locking the guide does not block artwork on separate drawing layers.
+- Krita (.kpp/.bundle), Clip Studio (.sut/.sutg) and Blender Grease Pencil (.blend/.asset.blend) import paths use safer bounded image decoding. Imported brush sampling adapts to tip spacing and size without external AI dependencies. Proprietary vendor dynamics are still subject to compatibility limits.
+- Added regression checks for the perspective layer, independent brush sound keys and malformed/oversized brush tip files.
+
 # Stick — Independent layers, group frame selection and artist profile safety
 
 - Delete one or several timeline frames from their own layers only, including locked layers. Other layers, audio and project duration remain unchanged. Later frames on the affected layer shift left.
