@@ -17,6 +17,8 @@ pub fn rename_layer(
     if name.is_empty() { return Err("Layer name cannot be empty."); }
     if name.chars().count()>80 { return Err("Layer name is too long."); }
     let layer=project.layers.get_mut(index).ok_or("The selected layer no longer exists.")?;
+    if layer.is_perspective_guide() { return Err("Use the perspective controls for this guide."); }
+    if name=="Perspective Guide" { return Err("This name is reserved for the perspective guide."); }
     layer.name=name.to_owned();
     Ok(())
 }
@@ -29,12 +31,12 @@ pub fn apply_layer_action(
     if index >= project.layers.len() {
         return Err("The selected layer no longer exists.");
     }
-    if project.layers[index].is_pose_rig {
+    if project.layers[index].is_pose_rig || project.layers[index].is_perspective_guide() {
         return Err("The pose rig layer is managed by the rig controls.");
     }
     match action {
         LayerAction::Delete => {
-            if project.layers.iter().filter(|layer| !layer.is_pose_rig).count() <= 1 {
+            if project.layers.iter().filter(|layer| !layer.is_pose_rig && !layer.is_perspective_guide()).count() <= 1 {
                 return Err("A project must keep at least one layer.");
             }
             if project.layers[index].locked {
