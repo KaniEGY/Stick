@@ -2073,6 +2073,7 @@ struct StickApp {
     pending_delete_layer: Option<usize>,
     advanced_selected_cels: Vec<advanced_timeline::CelAddress>,
     timeline_cel_drag: Option<(advanced_timeline::CelAddress,egui::Vec2)>,
+    perspective_drag: Option<u8>,
     layer_rename_index: Option<usize>,
     layer_rename_buffer: String,
     layer_filter: String,
@@ -2304,6 +2305,7 @@ impl StickApp {
             pending_delete_layer: None,
             advanced_selected_cels: Vec::new(),
             timeline_cel_drag: None,
+            perspective_drag: None,
             layer_rename_index: None,
             layer_rename_buffer: String::new(),
             layer_filter: String::new(),
@@ -3142,7 +3144,7 @@ impl StickApp {
     }
 
     fn is_active_layer_locked(&self) -> bool {
-        self.project.layers.get(self.active_layer_idx).map(|l| l.locked || l.is_pose_rig).unwrap_or(false)
+        self.project.layers.get(self.active_layer_idx).map(|l| l.locked || l.is_pose_rig || l.is_perspective_guide()).unwrap_or(false)
     }
 
     fn perform_full_installation(&mut self) {
@@ -3515,6 +3517,40 @@ impl StickApp {
         }
     }
 
+    fn perspective_layer_index(&self)->Option<usize> {
+        self.project.layers.iter().position(|l|l.is_perspective_guide())
+    }
+    fn perspective_visible(&self)->bool {
+        self.config.perspective_mode>0 && self.perspective_layer_index()
+            .is_some_and(|idx|self.project.layers[idx].visible)
+    }
+    fn perspective_locked(&self)->bool {
+        self.perspective_layer_index().is_some_and(|idx|self.project.layers[idx].locked)
+    }
+    fn set_perspective_visible(&mut self,visible:bool) {
+        if let Some(idx)=self.perspective_layer_index() {
+            if self.project.layers[idx].visible!=visible {
+                self.save_undo_state();
+                self.project.layers[idx].visible=visible;
+                self.has_unsaved_changes=true;
+            }
+        } else if visible {
+            self.save_undo_state();
+            let mut keyframes=HashMap::new();
+            keyframes.insert(1,FrameData::default());
+            self.project.layers.push(Layer {
+                name:"Perspective Guide".into(),visible:true,locked:false,is_guide:true,
+                is_pose_rig:false,is_reference:false,xp_first_paint_rewarded:false,
+                opacity:1.0,effect:LayerEffectPreset::None,keyframes,background:None,
+            });
+            self.advanced_selected_cels.clear();
+            self.has_unsaved_changes=true;
+        }
+        if visible && self.config.perspective_mode==0 {
+            self.config.perspective_mode=1; self.config.save();
+        }
+        self.perspective_drag=None;
+    }
     fn perspective_snap_config(&self) -> drawing_power::PerspectiveSnap {
         drawing_power::PerspectiveSnap {
             mode: self.config.perspective_mode,
@@ -3530,7 +3566,7 @@ impl StickApp {
     }
 
     fn snap_drawing_point(&self, anchor: egui::Pos2, target: egui::Pos2) -> egui::Pos2 {
-        if !self.config.perspective_snap_enabled || self.config.perspective_mode == 0 {
+        if !self.config.perspective_snap_enabled || !self.perspective_visible() {
             return target;
         }
         let (x,y)=drawing_power::snap_to_perspective(
@@ -5114,8 +5150,8 @@ impl StickApp {
         self.canvas_height_edit = self.project.height;
         self.pose_drag_joint = None;
         self.pose_edit_mode = self.project.pose_guide.visible && !self.pose_rig_locked();
-        if self.project.layers.get(self.active_layer_idx).is_some_and(|l| l.is_pose_rig) {
-            self.active_layer_idx = self.project.layers.iter().position(|l| !l.is_pose_rig).unwrap_or(0);
+        if self.project.layers.get(self.active_layer_idx).is_some_and(|l| l.is_pose_rig || l.is_perspective_guide()) {
+            self.active_layer_idx = self.project.layers.iter().position(|l| !l.is_pose_rig && !l.is_perspective_guide()).unwrap_or(0);
         }
     }
 
@@ -7317,7 +7353,7 @@ impl eframe::App for StickApp {
                     ui.selectable_value(&mut self.settings_tab, 3, tr(lang, "Colors & Timeline", "ألوان وتايم لاين"));
                     ui.selectable_value(&mut self.settings_tab, 4, tr(lang, "Personalization", "التخصيص"));
                     ui.selectable_value(&mut self.settings_tab, 5, tr(lang, "Previous Versions", "النسخة الاحتياطية"));
-                    ui.selectable_value(&mut self.settings_tab, 6, tr(lang, "Perspective", "المنظور"));
+                    if self.settings_tab==6 { ui.label(tr(lang,"Perspective","المنظور")); }
                     ui.selectable_value(&mut self.settings_tab, 7, tr(lang, "Sign in", "تسجيل دخول"));
                     ui.selectable_value(&mut self.settings_tab, 8, tr(lang, "Settings Profile", "ملف الإعدادات"));
                 });
@@ -7743,6 +7779,10 @@ impl eframe::App for StickApp {
                     }
                     6 => {
                         ui.heading(tr(lang, "Drawing guides / Perspective", "أدوات المنظور وخطوط الإرشاد"));
+                        if self.perspective_locked() {
+                            ui.label(tr(lang,"Unlock the perspective layer to change its settings.","افتح قفل طبقة المنظور لتعديل إعداداتها."));
+                        } else {
+                        let previous_mode=self.config.perspective_mode;
                         ui.small(tr(lang,
                             "These are non-destructive on-screen guides. They follow canvas rotation and zoom and do not become part of exported artwork.",
                             "الخطوط دي إرشادية على الشاشة فقط، بتتحرك مع الكانفا ومش بتدخل في ملف الرسم أو التصدير."));
@@ -7817,7 +7857,14 @@ impl eframe::App for StickApp {
                             self.config.perspective_mode = 0;
                             changed = true;
                         }
+                        if previous_mode!=self.config.perspective_mode {
+                            self.set_perspective_visible(self.config.perspective_mode>0);
+                            changed=true;
+                        } else if self.config.perspective_mode>0 && self.perspective_layer_index().is_none() {
+                            self.set_perspective_visible(true);
+                        }
                         if changed { self.config.save(); }
+                        }
                     }
                     8 => {
                         ui.heading(tr(lang, "Settings profile", "ملف الإعدادات"));
@@ -8499,6 +8546,35 @@ impl eframe::App for StickApp {
                     if pose_response.secondary_clicked() {
                         self.show_assets_library = true;
                     }
+                    let (grid_rect,grid_response)=ui.allocate_exact_size(egui::vec2(36.0,28.0),egui::Sense::click());
+                    let active=self.perspective_visible();
+                    ui.painter().rect_filled(grid_rect,6.0,if active {egui::Color32::from_rgb(30,75,88)}
+                        else if grid_response.hovered(){egui::Color32::from_rgb(55,73,84)}
+                        else{egui::Color32::from_rgb(40,46,52)});
+                    let inner=grid_rect.shrink2(egui::vec2(8.0,5.0));
+                    let stroke=egui::Stroke::new(1.4,egui::Color32::from_rgb(73,207,239));
+                    ui.painter().rect_stroke(inner,1.0,stroke);
+                    for part in [1.0/3.0,2.0/3.0] {
+                        let x=inner.left()+inner.width()*part;
+                        let y=inner.top()+inner.height()*part;
+                        ui.painter().line_segment([egui::pos2(x,inner.top()),egui::pos2(x,inner.bottom())],stroke);
+                        ui.painter().line_segment([egui::pos2(inner.left(),y),egui::pos2(inner.right(),y)],stroke);
+                    }
+                    if grid_response.clicked(){self.set_perspective_visible(!active);}
+                    grid_response.on_hover_text(tr(lang,"Perspective: click to show/hide; right-click for settings.",
+                        "المنظور: كلك شمال للإظهار والإخفاء، وكلك يمين للإعدادات.")).context_menu(|ui| {
+                        if ui.button(tr(lang,"Perspective settings","إعدادات المنظور")).clicked() {
+                            self.settings_tab=6;self.show_settings_dialog=true;ui.close_menu();
+                        }
+                        if ui.button(tr(lang,"Show / hide","إظهار / إخفاء")).clicked() {
+                            self.set_perspective_visible(!self.perspective_visible());ui.close_menu();
+                        }
+                        if let Some(idx)=self.perspective_layer_index() {
+                            if ui.button(tr(lang,"Lock / unlock guide","قفل / فتح قفل المنظور")).clicked() {
+                                self.toggle_layer_lock(idx);ui.close_menu();
+                            }
+                        }
+                    });
                 });
                 ui.separator();
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -9085,7 +9161,7 @@ impl eframe::App for StickApp {
                             ui.set_width(name_width);
                             let display_name=if layer.is_pose_rig {
                                 tr(lang,"Pose Rig","هيكل الوضعية")
-                            } else { layer.name.clone() };
+                            } else if layer.is_perspective_guide() {tr(lang,"Perspective Guide","طبقة المنظور")} else { layer.name.clone() };
                             let response=ui.selectable_label(selected_row,
                                 egui::RichText::new(display_name).strong().size(14.0));
                             let stroke_count: usize = layer.keyframes.values().map(|f| f.strokes.len()).sum();
@@ -9093,20 +9169,23 @@ impl eframe::App for StickApp {
                                 layer.keyframes.len(), tr(lang, "frames", "فريم"),
                                 stroke_count, tr(lang, "strokes", "خط"),
                                 if layer.is_pose_rig { " • RIG" }
+                                else if layer.is_perspective_guide() { " • GRID" }
                                 else if layer.is_guide { " • GUIDE" }
                                 else if layer.is_reference { " • REF" } else { "" }))
                                 .small().color(egui::Color32::from_gray(160)));
                             response
                         },
                     ).inner;
-                    if layer_response.clicked() && !layer.is_pose_rig {
+                    if layer_response.clicked() && layer.is_perspective_guide() {
+                        self.settings_tab=6;self.show_settings_dialog=true;
+                    } else if layer_response.clicked() && !layer.is_pose_rig {
                         self.active_layer_idx = idx;
                         self.selected_stroke_indices.clear();
                         self.selected_media_idx = None;
                         self.selected_audio_idx = None;
                         if self.right_panel_tab==2 {self.right_panel_tab=0;}
                     }
-                    if layer_response.double_clicked() && !layer.is_pose_rig { rename_layer_index = Some(idx); }
+                    if layer_response.double_clicked() && !layer.is_pose_rig && !layer.is_perspective_guide() { rename_layer_index = Some(idx); }
                     layer_response.context_menu(|ui| {
                         ui.strong(if layer.is_pose_rig { tr(lang,"Pose Rig","هيكل الوضعية") } else { layer.name.clone() });
                         ui.separator();
@@ -9211,7 +9290,9 @@ impl eframe::App for StickApp {
             self.layer_effect_window=Some(idx);
         }
         if let Some(idx)=layer_settings_window_request {
-            self.layer_settings_window=Some(idx);
+            if self.project.layers.get(idx).is_some_and(|l|l.is_perspective_guide()) {
+                self.settings_tab=6;self.show_settings_dialog=true;
+            } else { self.layer_settings_window=Some(idx); }
         }
         if let Some(idx)=self.layer_settings_window {
             let mut open=true;
@@ -9937,8 +10018,8 @@ impl eframe::App for StickApp {
                                         cr.shrink(1.5),4.0,
                                         egui::Stroke::new(2.5,egui::Color32::from_rgb(65,235,115)));
                                 }
-                                if cresp.clicked() {
-                                    timeline_seek = Some((l_idx, f));
+                                if cresp.clicked() && !layer.is_perspective_guide() {
+                                     timeline_seek = Some((l_idx, f));
                                     timeline_cell_clicked = true;
                                     let extend=ui.input(|input|input.modifiers.shift||input.modifiers.ctrl);
                                     if !is_b {
@@ -9957,7 +10038,7 @@ impl eframe::App for StickApp {
                                         self.advanced_selected_cels.clear();
                                     }
                                 }
-                                if !is_b && !layer.locked && cresp.drag_started() {
+                                if !is_b && !layer.locked && !layer.is_perspective_guide() && cresp.drag_started() {
                                      if !selected_key { self.advanced_selected_cels=vec![address]; }
                                      self.timeline_cel_drag=Some((address,egui::Vec2::ZERO));
                                  }
@@ -9990,8 +10071,8 @@ impl eframe::App for StickApp {
                                     }
                                 }
                                 let is_locked = layer.locked;
-                                if !is_b {
-                                    cresp.context_menu(|ui| {
+                                if !is_b && !layer.is_perspective_guide() {
+                                     cresp.context_menu(|ui| {
                                         // The timeline cell may be only a few pixels wide.
                                         // Give the popup its own width instead of inheriting that cell.
                                         ui.set_min_width(280.0);
@@ -11041,11 +11122,12 @@ impl eframe::App for StickApp {
 
             // Non-destructive drawing guides; composed in stage coordinates and transformed
             // with the actual paper. They do not affect project strokes or exports.
-            if self.config.perspective_mode > 0 {
+            if self.perspective_visible() {
                 let step = self.config.perspective_spacing.clamp(8.0, 300.0);
                 let lw = self.config.perspective_line_width.clamp(0.5, 5.0);
                 let gc = self.config.perspective_color;
-                let alpha = ((gc[3] as f32) * self.config.perspective_opacity.clamp(0.02, 1.0))
+                let layer_opacity=self.perspective_layer_index().map_or(1.0,|idx|self.project.layers[idx].opacity.clamp(0.0,1.0));
+                let alpha = ((gc[3] as f32) * layer_opacity * self.config.perspective_opacity.clamp(0.02, 1.0))
                     .round() as u8;
                 let paint = egui::Stroke::new(lw,
                     egui::Color32::from_rgba_unmultiplied(gc[0], gc[1], gc[2], alpha));
@@ -11140,7 +11222,37 @@ impl eframe::App for StickApp {
                 }
             }
 
-            let rig_can_move = !self.pose_rig_locked()
+            if self.perspective_visible() && !self.perspective_locked() && !any_modal_open
+                && !space_down && self.canvas_quick_menu.is_none() {
+                if pointer_pressed {
+                    self.perspective_drag=None;
+                    if let Some(pos)=press_origin.filter(|_|press_started_on_canvas) {
+                        let points:Vec<(u8,egui::Pos2)>=match self.config.perspective_mode {
+                            3=>vec![(1,egui::pos2(stage_w*self.config.vanishing_x,stage_h*self.config.vanishing_y))],
+                            4=>vec![(2,egui::pos2(stage_w*self.config.vanishing_left_x,stage_h*self.config.vanishing_2point_y)),
+                                    (3,egui::pos2(stage_w*self.config.vanishing_right_x,stage_h*self.config.vanishing_2point_y))],
+                            _=>vec![],
+                        };
+                        self.perspective_drag=points.into_iter().find(|(_,p)|to_screen(*p).distance(pos)<15.0).map(|(id,_)|id);
+                    }
+                }
+                if pointer_down {
+                    if let (Some(handle),Some(pos))=(self.perspective_drag,pointer_pos) {
+                        let at=to_stage(pos);
+                        let x=at.x/stage_w.max(1.0);let y=at.y/stage_h.max(1.0);
+                        match handle {
+                            1=>{self.config.vanishing_x=x.clamp(0.05,0.95);self.config.vanishing_y=y.clamp(0.05,0.85);}
+                            2=>{self.config.vanishing_left_x=x.clamp(0.02,0.47);self.config.vanishing_2point_y=y.clamp(0.07,0.93);}
+                            3=>{self.config.vanishing_right_x=x.clamp(0.53,0.98);self.config.vanishing_2point_y=y.clamp(0.07,0.93);}
+                            _=>{}
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+            } else {self.perspective_drag=None;}
+            let perspective_captured=self.perspective_drag.is_some();
+            if !pointer_down && self.perspective_drag.take().is_some(){self.config.save();}
+            let rig_can_move = !perspective_captured && !self.pose_rig_locked()
                 && self.project.layers.iter().any(|layer| layer.is_pose_rig && layer.visible);
             if !rig_can_move { self.pose_drag_joint = None; }
             if self.pose_edit_mode && rig_can_move
@@ -11169,7 +11281,7 @@ impl eframe::App for StickApp {
             }
             if !pointer_down { self.pose_drag_joint = None; }
 
-            let can_use_tool = self.active_tool_ui == ActiveToolUI::Eyedropper || !self.is_active_layer_locked();
+            let can_use_tool = !perspective_captured && (self.active_tool_ui == ActiveToolUI::Eyedropper || !self.is_active_layer_locked());
 
             // Secondary-button vector editing is independent from the primary
             // drawing capture. Previously this lived inside canvas_primary_capture,
@@ -11963,6 +12075,7 @@ impl eframe::App for StickApp {
             let preview_slots = ((64 * 1024 * 1024u64) / preview_bytes.max(1)).min(8) as usize;
             let mut used_layer_previews = Vec::new();
             for (layer_index,layer) in self.project.layers.iter().enumerate().rev() {
+                if layer.is_perspective_guide() {continue;}
                 if layer.is_pose_rig {
                     if layer.visible && self.project.pose_guide.visible {
                         pose_guide::draw_active(&paper_painter,&self.project.pose_guide,
