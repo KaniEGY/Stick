@@ -335,10 +335,6 @@ fn queue_sfx(sfx:SfxType, option:SoundOption) {
     });
     let _=tx.try_send((sfx,option));
 }
-fn play_sfx_async(enabled: bool, sfx: SfxType, _wait_finish: bool) {
-    if enabled {queue_sfx(sfx,SoundOption::default());}
-}
-
 fn extract_audio_waveform(path: &str, max_bars: usize) -> Vec<f32> {
     if let Ok(file) = File::open(path) {
         if let Ok(decoder) = Decoder::new(BufReader::new(file)) {
@@ -4369,7 +4365,11 @@ impl StickApp {
         self.stabilized_cursor = Some(position);
         let point = StrokePoint { x: position.x, y: position.y, pressure };
         // Sample in screen-space units at high zoom.
-        let sample_spacing = (1.5 / self.zoom_level.max(1.0)).max(0.25);
+        let sample_spacing = if self.active_tool_ui==ActiveToolUI::Brush {
+            self.active_custom_brush.as_deref().and_then(|id|self.custom_brushes.iter().find(|b|b.id==id))
+                .map_or((1.5/self.zoom_level.max(1.0)).max(0.25),|meta|
+                    custom_brush::recommended_sample_spacing(meta,self.brush_size,self.zoom_level))
+        } else {(1.5/self.zoom_level.max(1.0)).max(0.25)};
         if let Some(stroke) = &mut self.current_stroke {
             // Marker strokes are rendered from a smoothed centerline and do not
             // benefit from tens of thousands of raw pointer events. Keeping a
@@ -13088,6 +13088,7 @@ mod tool_discovery_tests {
     fn perspective_layer_is_unique_and_lockable_without_selecting_it() {
         let mut app=StickApp::new(&egui::Context::default());
         app.config.sound_effects_enabled=false;
+        app.config.perspective_mode=1;
         app.set_perspective_visible(true);
         app.set_perspective_visible(true);
         assert_eq!(app.project.layers.iter().filter(|l|l.is_perspective_guide()).count(),1);
