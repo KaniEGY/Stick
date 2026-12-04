@@ -354,6 +354,17 @@ fn refresh_runtime(list: &[CustomBrushMeta]) {
     }
 }
 
+/// Lightweight sampling model for imported brushes: use the original tip
+/// diameter/spacing to capture fine curves without increasing coarse-brush
+/// pointer samples. This is deterministic and needs no external ML runtime.
+pub fn recommended_sample_spacing(meta:&CustomBrushMeta, width:f32, zoom:f32)->f32 {
+    let normal=(1.5/zoom.max(1.0)).max(0.25);
+    if !width.is_finite() || !meta.spacing.is_finite() || !meta.tip_scale.is_finite() {return normal;}
+    let dab_gap=width.max(0.25)*meta.spacing.clamp(0.02,1.0)*meta.tip_scale.clamp(0.1,4.0);
+    let desired=(dab_gap*0.75).max(0.25);
+    normal.min(desired)
+}
+
 pub fn stroke_custom_id(stroke: &Stroke) -> Option<&str> {
     stroke.brush_texture_id.as_deref()?.strip_prefix("custom:")
 }
