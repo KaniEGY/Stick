@@ -2072,7 +2072,7 @@ struct StickApp {
     shape_fill_enabled: bool,
     pending_delete_layer: Option<usize>,
     advanced_selected_cels: Vec<advanced_timeline::CelAddress>,
-    timeline_cel_drag: Option<(advanced_timeline::CelAddress,egui::Vec2)>,
+    timeline_cel_drag: Option<(advanced_timeline::CelAddress,egui::Pos2)>,
     perspective_drag: Option<u8>,
     layer_rename_index: Option<usize>,
     layer_rename_buffer: String,
@@ -4057,7 +4057,7 @@ impl StickApp {
     // The visible ruler can extend beyond the authored document. Seeking is
     // read-only; only editing commands commit a new document duration.
     fn seek_timeline(&mut self, layer: usize, frame: usize) {
-        if self.project.layers.get(layer).is_none() || !(1..=timeline_ops::MAX_TIMELINE_FRAMES).contains(&frame) {
+        if self.project.layers.get(layer).is_none_or(|l|l.is_perspective_guide()) || !(1..=timeline_ops::MAX_TIMELINE_FRAMES).contains(&frame) {
             return;
         }
         if self.active_layer_idx != layer || self.current_frame != frame {
@@ -4073,6 +4073,7 @@ impl StickApp {
     }
 
     fn ensure_editable_keyframe(&mut self) {
+        if self.is_active_layer_locked() {return;}
         if self.project.layers.get(self.active_layer_idx).is_some() {
             self.commit_timeline_duration(self.current_frame);
         }
@@ -4726,7 +4727,7 @@ impl StickApp {
 
     fn paste_frame(&mut self, layer_idx: usize, frame_idx: usize) {
         if !(1..=timeline_ops::MAX_TIMELINE_FRAMES).contains(&frame_idx)
-            || !self.project.layers.get(layer_idx).is_some_and(|layer| !layer.locked)
+            || !self.project.layers.get(layer_idx).is_some_and(|layer| !layer.locked && !layer.is_perspective_guide())
         {
             return;
         }
@@ -7019,7 +7020,7 @@ impl eframe::App for StickApp {
             if sc_smaller { self.adjust_active_sizable_tool_size(-2.0); }
             if sc_larger { self.adjust_active_sizable_tool_size(2.0); }
             if del_pressed && !(self.workspace_mode==WorkspaceMode::AnimationStudio && sc_del_frame) {
-                if self.workspace_mode==WorkspaceMode::AnimationStudio && !self.advanced_selected_cels.is_empty() {
+                if self.workspace_mode==WorkspaceMode::AnimationStudio && self.advanced_selected_cels.len()>1 {
                     let cell=*self.advanced_selected_cels.last().unwrap();
                     let _=self.edit_timeline_frame(cell.layer,cell.frame,timeline_ops::FrameAction::DeleteLayerFrame);
                 } else if let Some(index)=self.selected_audio_idx {
@@ -9069,7 +9070,7 @@ impl eframe::App for StickApp {
                     }
                 });
             }
-            let can_delete_layers = self.project.layers.iter().filter(|layer| !layer.is_pose_rig).count() > 1;
+            let can_delete_layers = self.project.layers.iter().filter(|layer| !layer.is_pose_rig && !layer.is_perspective_guide()).count() > 1;
             let dims = (self.project.width.max(1) as f32, self.project.height.max(1) as f32);
             let current_frame = self.current_frame;
             let filter = self.layer_filter.trim().to_lowercase();
@@ -9145,7 +9146,7 @@ impl eframe::App for StickApp {
                         if layer.effect==LayerEffectPreset::None {
                             egui::Color32::from_gray(150)
                         } else {egui::Color32::from_rgb(255,205,63)});
-                    if !layer.is_pose_rig && ui.add(egui::Button::new(effect_icon).frame(false))
+                    if !layer.is_pose_rig && !layer.is_perspective_guide() && ui.add(egui::Button::new(effect_icon).frame(false))
                         .on_hover_text(tr(lang,"Layer Effects","مؤثرات اللير")).clicked() {
                         layer_effect_window_request=Some(idx);
                     }
@@ -9180,6 +9181,7 @@ impl eframe::App for StickApp {
                         self.settings_tab=6;self.show_settings_dialog=true;
                     } else if layer_response.clicked() && !layer.is_pose_rig {
                         self.active_layer_idx = idx;
+                        self.advanced_selected_cels.clear();
                         self.selected_stroke_indices.clear();
                         self.selected_media_idx = None;
                         self.selected_audio_idx = None;
@@ -9189,7 +9191,17 @@ impl eframe::App for StickApp {
                     layer_response.context_menu(|ui| {
                         ui.strong(if layer.is_pose_rig { tr(lang,"Pose Rig","هيكل الوضعية") } else { layer.name.clone() });
                         ui.separator();
-                        if layer.is_pose_rig {
+                        if layer.is_perspective_guide() {
+                            if ui.button(tr(lang,"Perspective settings","إعدادات المنظور")).clicked() {
+                                self.settings_tab=6;self.show_settings_dialog=true;ui.close_menu();
+                            }
+                            if ui.button(tr(lang,"Show / hide","إظهار / إخفاء")).clicked() {
+                                dock_visibility_toggle=Some(idx);ui.close_menu();
+                            }
+                            if ui.button(tr(lang,"Lock / unlock","قفل / فتح القفل")).clicked() {
+                                dock_lock_toggle=Some(idx);ui.close_menu();
+                            }
+                        } else if layer.is_pose_rig {
                             let label=tr(lang,"Front / Back","أمام / خلف");
                             if ui.button(label).on_hover_text(if self.project.pose_guide.in_front {
                                 tr(lang,"Currently in front of the artwork","الهيكل حاليًا أمام الرسومات")
@@ -9236,12 +9248,12 @@ impl eframe::App for StickApp {
                             }
                         }
                         ui.separator();
-                        if !layer.is_pose_rig && ui.button(tr(lang,"Layer background...","لون خلفية اللير...")).clicked() {
+                        if !layer.is_pose_rig && !layer.is_perspective_guide() && ui.button(tr(lang,"Layer background...","لون خلفية اللير...")).clicked() {
                             layer_settings_window_request=Some(idx);
                             ui.close_menu();
                         }
                     });
-                    if ui.add_enabled(can_delete_layers && !layer.locked && !layer.is_pose_rig,
+                    if ui.add_enabled(can_delete_layers && !layer.locked && !layer.is_pose_rig && !layer.is_perspective_guide(),
                         egui::Button::new("×"))
                         .on_hover_text(tr(lang, "Delete Layer", "احذف اللير")).clicked() {
                         self.pending_delete_layer = Some(idx);
@@ -10040,12 +10052,13 @@ impl eframe::App for StickApp {
                                 }
                                 if !is_b && !layer.locked && !layer.is_perspective_guide() && cresp.drag_started() {
                                      if !selected_key { self.advanced_selected_cels=vec![address]; }
-                                     self.timeline_cel_drag=Some((address,egui::Vec2::ZERO));
+                                     let origin=ui.input(|i|i.pointer.press_origin()).or(pointer_pos).unwrap_or(cr.center());
+                                     self.timeline_cel_drag=Some((address,origin));
                                  }
                                  if !is_b && !layer.locked && cresp.dragged()
                                      && self.timeline_cel_drag.is_some_and(|(a,_)|a==address) {
-                                    let drag=cresp.drag_delta();
-                                     self.timeline_cel_drag=Some((address,drag));
+                                    let origin=self.timeline_cel_drag.unwrap().1;
+                                     let drag=pointer_pos.map_or(egui::Vec2::ZERO,|pos|pos-origin);
                                      let dx=(drag.x/cell_w).round() as i32;
                                     let dy=(drag.y/row_h).round() as i32;
                                     if dx!=0 || dy!=0 {
@@ -10057,7 +10070,8 @@ impl eframe::App for StickApp {
                                     }
                                 }
                                 if cresp.drag_stopped() && self.timeline_cel_drag.is_some_and(|(a,_)|a==address) {
-                                     let drag=self.timeline_cel_drag.take().map(|(_,d)|d).unwrap_or_default();
+                                     let origin=self.timeline_cel_drag.take().unwrap().1;
+                                     let drag=pointer_pos.map_or(egui::Vec2::ZERO,|pos|pos-origin);
                                     let dx=(drag.x/cell_w).round() as i32;
                                     let dy=(drag.y/row_h).round() as i32;
                                     if dx!=0 || dy!=0 {
@@ -13068,6 +13082,33 @@ mod tool_discovery_tests {
         apply_interface_preset(&mut cfg,7);
         assert_eq!(cfg.ui_style_preset,7);
         assert_eq!(cfg.ui_accent_color,[0,216,255,255]);
+    }
+
+    #[test]
+    fn perspective_layer_is_unique_and_lockable_without_selecting_it() {
+        let mut app=StickApp::new(&egui::Context::default());
+        app.config.sound_effects_enabled=false;
+        app.set_perspective_visible(true);
+        app.set_perspective_visible(true);
+        assert_eq!(app.project.layers.iter().filter(|l|l.is_perspective_guide()).count(),1);
+        let idx=app.perspective_layer_index().unwrap();
+        app.toggle_layer_lock(idx);
+        assert!(app.perspective_locked());
+        assert!(!app.is_active_layer_locked());
+        assert!(app.project.layers[idx].is_guide);
+        app.set_perspective_visible(false);
+        assert!(!app.perspective_visible());
+        assert!(app.project.layers[idx].locked);
+    }
+
+    #[test]
+    fn tool_and_brush_sound_keys_are_independent() {
+        assert_ne!(sfx_key(SfxType::BrushDraw(0)),sfx_key(SfxType::BrushDraw(1)));
+        assert_ne!(sfx_key(SfxType::BrushDraw(0)),sfx_key(SfxType::VectorPenTick));
+        assert_ne!(game_ui_samples(SfxType::BrushDraw(0)),game_ui_samples(SfxType::BrushDraw(1)));
+        assert_ne!(custom_brush_sound_id("brush A"),custom_brush_sound_id("brush B"));
+        let option:SoundOption=serde_json::from_str("{}").unwrap();
+        assert!(option.enabled);
     }
 
     #[test]
