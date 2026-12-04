@@ -68,10 +68,6 @@ const FALLBACK_VERSION: &str = "4.1.0";
 const GITHUB_REPO: &str = "KaniEGY/Stick";
 const YOUTUBE_CHANNEL_URL: &str = "https://www.youtube.com/@%D8%A7%D8%A8%D9%84%D9%83%D8%A7%D8%B4-%D8%A7%D9%86%D9%85%D9%8A%D8%B4%D9%86";
 const INSTAGRAM_URL: &str = "https://www.instagram.com/ablikash?exln=NmFtNWZidnBvb3k1";
-const SUPPORT_URL: &str = "https://ipn.eg/S/imhady/instapay/0tZZ7c";
-const HAZEM_INSTAGRAM_URL: &str = "https://www.instagram.com/hazem.draws?dmpr=MTZkNXNsOXRhMnpqOQ%3D%3D";
-const SUPPORTERS: [(&str, &str, u32, &str); 1] =
-    [("Hazem", "حازم", 12, HAZEM_INSTAGRAM_URL)];
 
 #[derive(Clone, Copy, PartialEq)]
 enum WorkspaceMode {
@@ -152,6 +148,8 @@ enum SfxType {
     SystemUiDismiss,
     SystemUiActivate,
     ToolSelect(u8),
+    BrushDraw(u32),
+    ToolUse(u8),
 }
 
 fn open_export_folder(output_path: &Path) -> Result<(), String> {
@@ -202,6 +200,8 @@ fn game_ui_samples(sfx: SfxType) -> Vec<f32> {
         SfxType::SystemUiDismiss => 0.420,
         SfxType::SystemUiActivate => 0.280,
         SfxType::ToolSelect(_) => 0.090,
+        SfxType::BrushDraw(_) => 0.085,
+        SfxType::ToolUse(_) => 0.075,
     };
     let rate = 44_100.0f32;
     let count = (duration * rate) as usize;
@@ -229,6 +229,14 @@ fn game_ui_samples(sfx: SfxType) -> Vec<f32> {
             SfxType::SystemUiAppear => (1780., 170., 0.23, 0.46),
             SfxType::SystemUiDismiss => (760., 115., 0.16, 0.12),
             SfxType::SystemUiActivate => (520., 1390., 0.18, 0.055),
+            SfxType::BrushDraw(index) => {
+                let base=220.0 + (index%37) as f32*19.0;
+                (base,base*0.64,0.09,0.20+(index%5) as f32*0.08)
+            }
+            SfxType::ToolUse(index) => {
+                let base=290.0+(index as f32)*33.0;
+                (base,base*1.19,0.11,0.12)
+            }
             SfxType::ToolSelect(index) => {
                 let base = 535. + (index as f32)*26.;
                 (base,base*1.21,0.095,0.05)
@@ -269,19 +277,64 @@ fn game_ui_samples(sfx: SfxType) -> Vec<f32> {
     output
 }
 
-fn play_sfx_async(enabled: bool, sfx: SfxType, wait_finish: bool) {
-    if !enabled { return; }
-    let handle = std::thread::spawn(move || {
-        if let Ok((_stream,stream_handle)) = OutputStream::try_default() {
-            if let Ok(sink) = Sink::try_new(&stream_handle) {
-                sink.append(rodio::buffer::SamplesBuffer::new(1, 44_100, game_ui_samples(sfx)));
-                sink.sleep_until_end();
-            }
-        }
-    });
-    if wait_finish { let _ = handle.join(); }
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct SoundOption {
+    enabled: bool,
+    volume: f32,
+    file: Option<String>,
+}
+impl Default for SoundOption {
+    fn default()->Self { Self {enabled:true,volume:1.0,file:None} }
 }
 
+fn sfx_key(sfx:SfxType)->String {
+    match sfx {
+        SfxType::UiClick=>"ui_click".into(), SfxType::NewFrame=>"new_frame".into(),
+        SfxType::VectorPenTick=>"vector_draw".into(), SfxType::BrushScratch=>"brush_scratch".into(),
+        SfxType::EraserRub=>"eraser".into(), SfxType::LassoSelect=>"lasso".into(),
+        SfxType::ZoomStep=>"zoom".into(), SfxType::ExportSuccess=>"export".into(),
+        SfxType::ExitFarewell=>"exit".into(), SfxType::LevelUpFanfare(_)=>"level_up".into(),
+        SfxType::SystemUiAppear=>"system_appear".into(), SfxType::SystemUiDismiss=>"system_dismiss".into(),
+        SfxType::SystemUiActivate=>"system_activate".into(),
+        SfxType::ToolSelect(i)=>format!("tool_select_{i}"),
+        SfxType::BrushDraw(i)=>format!("brush_{i}"),
+        SfxType::ToolUse(i)=>format!("tool_use_{i}"),
+    }
+}
+fn custom_brush_sound_id(id:&str)->u32 {
+    id.bytes().fold(2166136261u32,|hash,b| (hash^u32::from(b)).wrapping_mul(16777619)) | 0x8000_0000
+}
+fn queue_sfx(sfx:SfxType, option:SoundOption) {
+    if !option.enabled || !option.volume.is_finite() || option.volume<=0.0 {return;}
+    // One bounded worker owns the output stream; rapid scribbling cannot spawn
+    // hundreds of playback threads or leave seconds of sounds queued.
+    static QUEUE: std::sync::OnceLock<std::sync::mpsc::SyncSender<(SfxType,SoundOption)>>=std::sync::OnceLock::new();
+    let tx=QUEUE.get_or_init(|| {
+        let (tx,rx)=std::sync::mpsc::sync_channel::<(SfxType,SoundOption)>(3);
+        std::thread::spawn(move || {
+            let mut output=OutputStream::try_default().ok();
+            while let Ok((sound,prefs))=rx.recv() {
+                if output.is_none() {output=OutputStream::try_default().ok();}
+                let Some((_,handle))=output.as_ref() else {continue;};
+                let Ok(sink)=Sink::try_new(handle) else {output=None;continue;};
+                sink.set_volume(prefs.volume.clamp(0.0,1.0));
+                let custom=prefs.file.as_deref().and_then(|path| {
+                    if std::fs::metadata(path).ok()?.len()>8*1024*1024 {return None;}
+                    Decoder::new(BufReader::new(File::open(path).ok()?)).ok()
+                });
+                if let Some(decoder)=custom {
+                    sink.append(decoder.take_duration(Duration::from_millis(900)));
+                } else {
+                    sink.append(rodio::buffer::SamplesBuffer::new(1,44_100,game_ui_samples(sound)));
+                }
+                sink.sleep_until_end();
+            }
+        });
+        tx
+    });
+    let _=tx.try_send((sfx,option));
+}
 fn extract_audio_waveform(path: &str, max_bars: usize) -> Vec<f32> {
     if let Ok(file) = File::open(path) {
         if let Ok(decoder) = Decoder::new(BufReader::new(file)) {
@@ -627,6 +680,8 @@ struct AppConfig {
     recent_projects: Vec<String>,
     #[serde(default = "default_true_val")]
     sound_effects_enabled: bool,
+    #[serde(default)]
+    sound_options: HashMap<String,SoundOption>,
     #[serde(default = "default_true_val")]
     artist_project_intro_enabled: bool,
     #[serde(default = "default_true_val")]
@@ -892,6 +947,7 @@ impl Default for AppConfig {
             last_seen_patch_version: String::new(),
             recent_projects: Vec::new(),
             sound_effects_enabled: true,
+            sound_options: HashMap::new(),
             artist_project_intro_enabled: true,
             level_up_banner_enabled: true,
             show_grid: false,
@@ -2012,6 +2068,8 @@ struct StickApp {
     shape_fill_enabled: bool,
     pending_delete_layer: Option<usize>,
     advanced_selected_cels: Vec<advanced_timeline::CelAddress>,
+    timeline_cel_drag: Option<(advanced_timeline::CelAddress,egui::Pos2)>,
+    perspective_drag: Option<u8>,
     layer_rename_index: Option<usize>,
     layer_rename_buffer: String,
     layer_filter: String,
@@ -2145,6 +2203,7 @@ struct StickApp {
     audio_scrub_output: Option<(OutputStream, OutputStreamHandle)>,
     audio_scrub_sinks: Vec<Sink>,
     last_pointer_pos: Option<egui::Pos2>,
+    last_drawing_sound_time: f64,
     /// True only when the current primary-button gesture started on the canvas.
     /// This prevents timeline/dock drags from leaking into drawing tools when
     /// the pointer crosses into the CentralPanel while the button is held.
@@ -2241,6 +2300,8 @@ impl StickApp {
             shape_fill_enabled: false,
             pending_delete_layer: None,
             advanced_selected_cels: Vec::new(),
+            timeline_cel_drag: None,
+            perspective_drag: None,
             layer_rename_index: None,
             layer_rename_buffer: String::new(),
             layer_filter: String::new(),
@@ -2374,6 +2435,7 @@ impl StickApp {
             audio_scrub_output: None,
             audio_scrub_sinks: Vec::new(),
             last_pointer_pos: None,
+            last_drawing_sound_time: -10.0,
             canvas_primary_capture: false,
             last_secondary_pointer_pos: None,
             canvas_quick_menu: None,
@@ -3078,7 +3140,7 @@ impl StickApp {
     }
 
     fn is_active_layer_locked(&self) -> bool {
-        self.project.layers.get(self.active_layer_idx).map(|l| l.locked || l.is_pose_rig).unwrap_or(false)
+        self.project.layers.get(self.active_layer_idx).map(|l| l.locked || l.is_pose_rig || l.is_perspective_guide()).unwrap_or(false)
     }
 
     fn perform_full_installation(&mut self) {
@@ -3120,6 +3182,7 @@ impl StickApp {
         let fmt = self.selected_export_format;
         let bg = self.project.background_color;
         let sfx_ok = self.config.sound_effects_enabled;
+        let export_sound = self.config.sound_options.get(&sfx_key(SfxType::ExportSuccess)).cloned().unwrap_or_default();
         let state_arc = Arc::clone(&self.export_task_state);
         *state_arc.lock().unwrap_or_else(|poison| poison.into_inner()) = ExportTaskState::Running("جاري تصدير الفريمات بالتوازي فائق السرعة...".to_string());
 
@@ -3128,7 +3191,7 @@ impl StickApp {
             let mut st = state_arc.lock().unwrap_or_else(|poison| poison.into_inner());
             match res {
                 Ok(_) => {
-                    play_sfx_async(sfx_ok, SfxType::ExportSuccess, false);
+                    if sfx_ok {queue_sfx(SfxType::ExportSuccess, export_sound);}
                     *st = ExportTaskState::Done(
                         format!("تم التصدير بنجاح بصيغة .{}!", fmt.ext().to_uppercase()),
                         output_path.clone(),
@@ -3140,7 +3203,74 @@ impl StickApp {
         });
     }
 
-    fn play_sfx(&self, sfx: SfxType) { play_sfx_async(self.config.sound_effects_enabled, sfx, false); }
+    fn play_sfx(&self, sfx: SfxType) {
+        if self.config.sound_effects_enabled {
+            queue_sfx(sfx,self.config.sound_options.get(&sfx_key(sfx)).cloned().unwrap_or_default());
+        }
+    }
+    fn drawing_sound(&self)->SfxType {
+        match self.active_tool_ui {
+            ActiveToolUI::VectorPen=>SfxType::VectorPenTick,
+            ActiveToolUI::Brush=>SfxType::BrushDraw(self.active_custom_brush.as_deref()
+                .map(custom_brush_sound_id).unwrap_or(self.active_krita_brush as u32)),
+            ActiveToolUI::EraserRed|ActiveToolUI::EraserGreen=>SfxType::EraserRub,
+            ActiveToolUI::SelectLasso=>SfxType::LassoSelect,
+            tool=>SfxType::ToolUse(tool as u8),
+        }
+    }
+    fn sound_settings(&mut self,ui:&mut egui::Ui,lang:AppLang) {
+        let mut events=vec![
+            (tr(lang,"Vector pen drawing","رسم قلم الفيكتور"),SfxType::VectorPenTick),
+            (tr(lang,"Eraser","الممحاة"),SfxType::EraserRub),
+            (tr(lang,"Lasso","التحديد الحر"),SfxType::LassoSelect),
+            (tr(lang,"Interface click","ضغط الأزرار"),SfxType::UiClick),
+            (tr(lang,"New frame","فريم جديد"),SfxType::NewFrame),
+            (tr(lang,"Zoom","التكبير"),SfxType::ZoomStep),
+            (tr(lang,"Export","التصدير"),SfxType::ExportSuccess),
+            (tr(lang,"Level up","ارتفاع المستوى"),SfxType::LevelUpFanfare(0)),
+            (tr(lang,"System intro","ظهور النظام"),SfxType::SystemUiAppear),
+            (tr(lang,"System close","إغلاق النظام"),SfxType::SystemUiDismiss),
+            (tr(lang,"System activate","تفعيل النظام"),SfxType::SystemUiActivate),
+            (tr(lang,"Exit","الخروج"),SfxType::ExitFarewell),
+        ];
+        for (preset,en,ar) in KritaBrushPreset::MENU {
+            events.push((tr(lang,en,ar),SfxType::BrushDraw(preset as u32)));
+        }
+        for brush in &self.custom_brushes {
+            events.push((brush.name.clone(),SfxType::BrushDraw(custom_brush_sound_id(&brush.id))));
+        }
+        for tool in TOOLBAR_ITEMS {
+            events.push((format!("{} — {}",tool_display_name(tool,lang),tr(lang,"select","اختيار")),SfxType::ToolSelect(tool as u8)));
+            if !matches!(tool,ActiveToolUI::Brush|ActiveToolUI::VectorPen|ActiveToolUI::EraserRed|ActiveToolUI::SelectLasso) {
+                events.push((tool_display_name(tool,lang),SfxType::ToolUse(tool as u8)));
+            }
+        }
+        let mut changed=false;
+        ui.collapsing(tr(lang,"Individual tool and brush sounds","أصوات الأدوات والفرش بالتفصيل"),|ui| {
+            egui::ScrollArea::vertical().id_salt("sound_settings").max_height(300.0).show(ui,|ui| {
+                for (name,event) in events {
+                    let key=sfx_key(event);
+                    ui.push_id(&key,|ui| {
+                        let option=self.config.sound_options.entry(key.clone()).or_default();
+                        ui.horizontal_wrapped(|ui| {
+                            changed|=ui.checkbox(&mut option.enabled,name).changed();
+                            changed|=ui.add(egui::Slider::new(&mut option.volume,0.0..=1.0).show_value(false)).changed();
+                            if ui.small_button(tr(lang,"Preview","تجربة")).clicked() {queue_sfx(event,option.clone());}
+                            if ui.small_button(tr(lang,"Choose audio","اختار صوت")).clicked() {
+                                if let Some(path)=rfd::FileDialog::new().add_filter("Audio",&["wav","mp3","ogg","flac"]).pick_file() {
+                                    option.file=Some(path.to_string_lossy().into_owned()); changed=true;
+                                }
+                            }
+                            if option.file.is_some() && ui.small_button(tr(lang,"Default","الأصلي")).clicked() {
+                                option.file=None; changed=true;
+                            }
+                        });
+                    });
+                }
+            });
+        });
+        if changed {self.config.save();}
+    }
 
     fn grant_xp(&mut self, amount: u64, now_time: f64) {
         if amount > 0 { self.profile_sync_pending = true; }
@@ -3383,6 +3513,40 @@ impl StickApp {
         }
     }
 
+    fn perspective_layer_index(&self)->Option<usize> {
+        self.project.layers.iter().position(|l|l.is_perspective_guide())
+    }
+    fn perspective_visible(&self)->bool {
+        self.config.perspective_mode>0 && self.perspective_layer_index()
+            .is_some_and(|idx|self.project.layers[idx].visible)
+    }
+    fn perspective_locked(&self)->bool {
+        self.perspective_layer_index().is_some_and(|idx|self.project.layers[idx].locked)
+    }
+    fn set_perspective_visible(&mut self,visible:bool) {
+        if let Some(idx)=self.perspective_layer_index() {
+            if self.project.layers[idx].visible!=visible {
+                self.save_undo_state();
+                self.project.layers[idx].visible=visible;
+                self.has_unsaved_changes=true;
+            }
+        } else if visible {
+            self.save_undo_state();
+            let mut keyframes=HashMap::new();
+            keyframes.insert(1,FrameData::default());
+            self.project.layers.push(Layer {
+                name:"Perspective Guide".into(),visible:true,locked:false,is_guide:true,
+                is_pose_rig:false,is_reference:false,xp_first_paint_rewarded:false,
+                opacity:1.0,effect:LayerEffectPreset::None,keyframes,background:None,
+            });
+            self.advanced_selected_cels.clear();
+            self.has_unsaved_changes=true;
+        }
+        if visible && self.config.perspective_mode==0 {
+            self.config.perspective_mode=1; self.config.save();
+        }
+        self.perspective_drag=None;
+    }
     fn perspective_snap_config(&self) -> drawing_power::PerspectiveSnap {
         drawing_power::PerspectiveSnap {
             mode: self.config.perspective_mode,
@@ -3398,7 +3562,7 @@ impl StickApp {
     }
 
     fn snap_drawing_point(&self, anchor: egui::Pos2, target: egui::Pos2) -> egui::Pos2 {
-        if !self.config.perspective_snap_enabled || self.config.perspective_mode == 0 {
+        if !self.config.perspective_snap_enabled || !self.perspective_visible() {
             return target;
         }
         let (x,y)=drawing_power::snap_to_perspective(
@@ -3889,7 +4053,7 @@ impl StickApp {
     // The visible ruler can extend beyond the authored document. Seeking is
     // read-only; only editing commands commit a new document duration.
     fn seek_timeline(&mut self, layer: usize, frame: usize) {
-        if self.project.layers.get(layer).is_none() || !(1..=timeline_ops::MAX_TIMELINE_FRAMES).contains(&frame) {
+        if self.project.layers.get(layer).is_none_or(|l|l.is_perspective_guide()) || !(1..=timeline_ops::MAX_TIMELINE_FRAMES).contains(&frame) {
             return;
         }
         if self.active_layer_idx != layer || self.current_frame != frame {
@@ -3905,6 +4069,7 @@ impl StickApp {
     }
 
     fn ensure_editable_keyframe(&mut self) {
+        if self.is_active_layer_locked() {return;}
         if self.project.layers.get(self.active_layer_idx).is_some() {
             self.commit_timeline_duration(self.current_frame);
         }
@@ -4200,7 +4365,11 @@ impl StickApp {
         self.stabilized_cursor = Some(position);
         let point = StrokePoint { x: position.x, y: position.y, pressure };
         // Sample in screen-space units at high zoom.
-        let sample_spacing = (1.5 / self.zoom_level.max(1.0)).max(0.25);
+        let sample_spacing = if self.active_tool_ui==ActiveToolUI::Brush {
+            self.active_custom_brush.as_deref().and_then(|id|self.custom_brushes.iter().find(|b|b.id==id))
+                .map_or((1.5/self.zoom_level.max(1.0)).max(0.25),|meta|
+                    custom_brush::recommended_sample_spacing(meta,self.brush_size,self.zoom_level))
+        } else {(1.5/self.zoom_level.max(1.0)).max(0.25)};
         if let Some(stroke) = &mut self.current_stroke {
             // Marker strokes are rendered from a smoothed centerline and do not
             // benefit from tens of thousands of raw pointer events. Keeping a
@@ -4558,7 +4727,7 @@ impl StickApp {
 
     fn paste_frame(&mut self, layer_idx: usize, frame_idx: usize) {
         if !(1..=timeline_ops::MAX_TIMELINE_FRAMES).contains(&frame_idx)
-            || !self.project.layers.get(layer_idx).is_some_and(|layer| !layer.locked)
+            || !self.project.layers.get(layer_idx).is_some_and(|layer| !layer.locked && !layer.is_perspective_guide())
         {
             return;
         }
@@ -4964,6 +5133,7 @@ impl StickApp {
         self.redo_stack.clear();
         self.clear_cel_selection();
         self.advanced_selected_cels.clear();
+        self.timeline_cel_drag = None;
         self.current_stroke = None;
         self.shape_drag_start = None;
         self.shape_drag_current = None;
@@ -4981,8 +5151,8 @@ impl StickApp {
         self.canvas_height_edit = self.project.height;
         self.pose_drag_joint = None;
         self.pose_edit_mode = self.project.pose_guide.visible && !self.pose_rig_locked();
-        if self.project.layers.get(self.active_layer_idx).is_some_and(|l| l.is_pose_rig) {
-            self.active_layer_idx = self.project.layers.iter().position(|l| !l.is_pose_rig).unwrap_or(0);
+        if self.project.layers.get(self.active_layer_idx).is_some_and(|l| l.is_pose_rig || l.is_perspective_guide()) {
+            self.active_layer_idx = self.project.layers.iter().position(|l| !l.is_pose_rig && !l.is_perspective_guide()).unwrap_or(0);
         }
     }
 
@@ -5411,76 +5581,12 @@ impl StickApp {
                 ui.separator();
                 ui.add_space(8.0);
 
-                for (en_name, ar_name, amount, profile_url) in SUPPORTERS {
-                    egui::Frame::none()
-                        .fill(egui::Color32::from_rgb(70, 44, 112))
-                        .rounding(9.0)
-                        .inner_margin(egui::Margin::symmetric(14.0, 10.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let crown = ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("👑")
-                                                .size(19.0)
-                                                .color(egui::Color32::from_rgb(255, 206, 53)),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .on_hover_text(tr(
-                                        lang,
-                                        "Open supporter's Instagram",
-                                        "افتح إنستجرام المتبرع",
-                                    ));
-                                if crown.clicked() {
-                                    ctx.open_url(egui::OpenUrl::new_tab(profile_url));
-                                }
-                                ui.label(
-                                    egui::RichText::new(tr(lang, en_name, ar_name))
-                                        .size(20.0)
-                                        .strong()
-                                        .color(egui::Color32::WHITE),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            egui::RichText::new(tr(
-                                                lang,
-                                                &format!("{amount} EGP"),
-                                                &format!("{amount} جنيه"),
-                                            ))
-                                            .size(17.0)
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(255, 221, 92)),
-                                        );
-                                    },
-                                );
-                            });
-                        });
-                }
-
+                ui.add_space(20.0);
+                ui.vertical_centered(|ui| {
+                    ui.heading(egui::RichText::new(tr(lang,"Coming soon","قريبًا"))
+                        .size(25.0).color(egui::Color32::from_rgb(214,87,255)));
+                });
                 ui.add_space(16.0);
-                let donate_label = format!("💜  {}", tr(lang, "Donate now", "تبرع الآن"));
-                if ui.add(
-                    egui::Button::new(
-                        egui::RichText::new(donate_label)
-                            .size(18.0)
-                            .strong()
-                            .color(egui::Color32::WHITE),
-                    )
-                    .min_size(egui::vec2(485.0, 46.0))
-                    .fill(egui::Color32::from_rgb(120, 74, 210))
-                ).clicked() {
-                    ctx.open_url(egui::OpenUrl::new_tab(SUPPORT_URL));
-                }
-                ui.add_space(4.0);
-                ui.small(tr(
-                    lang,
-                    "Opens the official InstaPay donation page.",
-                    "بيفتح نافذة التبرع الرسمية على إنستا باي.",
-                ));
-                ui.add_space(5.0);
                 if ui.button(tr(lang, "Close", "إغلاق")).clicked() {
                     close_clicked = true;
                 }
@@ -5958,6 +6064,8 @@ impl StickApp {
                 let mut delete_selected_custom_brushes=false;
                 ui.horizontal_wrapped(|ui| {
                     for (preset, en, ar) in KritaBrushPreset::MENU {
+                        if self.workspace_mode == WorkspaceMode::AnimationStudio
+                            && !matches!(preset,KritaBrushPreset::GPenInk|KritaBrushPreset::Watercolor|KritaBrushPreset::ChiselMarker) { continue; }
                         let short_name = tr(lang, en, ar);
                         let is_sel = self.active_custom_brush.is_none() && self.active_krita_brush == preset;
                         let (btn_rect, resp) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::click());
@@ -6911,8 +7019,11 @@ impl eframe::App for StickApp {
             }
             if sc_smaller { self.adjust_active_sizable_tool_size(-2.0); }
             if sc_larger { self.adjust_active_sizable_tool_size(2.0); }
-            if del_pressed {
-                if let Some(index)=self.selected_audio_idx {
+            if del_pressed && !(self.workspace_mode==WorkspaceMode::AnimationStudio && sc_del_frame) {
+                if self.workspace_mode==WorkspaceMode::AnimationStudio && self.advanced_selected_cels.len()>1 {
+                    let cell=*self.advanced_selected_cels.last().unwrap();
+                    let _=self.edit_timeline_frame(cell.layer,cell.frame,timeline_ops::FrameAction::DeleteLayerFrame);
+                } else if let Some(index)=self.selected_audio_idx {
                     let _=self.delete_audio_track(index);
                 } else if let Some(index)=self.selected_media_idx {
                     let _=self.delete_media_item_or_layer(self.active_layer_idx,index);
@@ -7243,7 +7354,7 @@ impl eframe::App for StickApp {
                     ui.selectable_value(&mut self.settings_tab, 3, tr(lang, "Colors & Timeline", "ألوان وتايم لاين"));
                     ui.selectable_value(&mut self.settings_tab, 4, tr(lang, "Personalization", "التخصيص"));
                     ui.selectable_value(&mut self.settings_tab, 5, tr(lang, "Previous Versions", "النسخة الاحتياطية"));
-                    ui.selectable_value(&mut self.settings_tab, 6, tr(lang, "Perspective", "المنظور"));
+                    if self.settings_tab==6 { ui.label(tr(lang,"Perspective","المنظور")); }
                     ui.selectable_value(&mut self.settings_tab, 7, tr(lang, "Sign in", "تسجيل دخول"));
                     ui.selectable_value(&mut self.settings_tab, 8, tr(lang, "Settings Profile", "ملف الإعدادات"));
                 });
@@ -7262,6 +7373,7 @@ impl eframe::App for StickApp {
                             tr(lang, "Enable Tool & Level-Up Sound Effects", "شغّل أو اقفل أصوات الأدوات والمستويات")).changed() {
                             self.config.save();
                         }
+                        self.sound_settings(ui,lang);
                         if ui.checkbox(&mut self.config.level_up_banner_enabled,
                             tr(lang, "Show 4-second level-up message",
                                 "اظهر رسالة ارتفاع المستوى لمدة 4 ثواني")).changed() {
@@ -7668,6 +7780,10 @@ impl eframe::App for StickApp {
                     }
                     6 => {
                         ui.heading(tr(lang, "Drawing guides / Perspective", "أدوات المنظور وخطوط الإرشاد"));
+                        if self.perspective_locked() {
+                            ui.label(tr(lang,"Unlock the perspective layer to change its settings.","افتح قفل طبقة المنظور لتعديل إعداداتها."));
+                        } else {
+                        let previous_mode=self.config.perspective_mode;
                         ui.small(tr(lang,
                             "These are non-destructive on-screen guides. They follow canvas rotation and zoom and do not become part of exported artwork.",
                             "الخطوط دي إرشادية على الشاشة فقط، بتتحرك مع الكانفا ومش بتدخل في ملف الرسم أو التصدير."));
@@ -7742,7 +7858,14 @@ impl eframe::App for StickApp {
                             self.config.perspective_mode = 0;
                             changed = true;
                         }
+                        if previous_mode!=self.config.perspective_mode {
+                            self.set_perspective_visible(self.config.perspective_mode>0);
+                            changed=true;
+                        } else if self.config.perspective_mode>0 && self.perspective_layer_index().is_none() {
+                            self.set_perspective_visible(true);
+                        }
                         if changed { self.config.save(); }
+                        }
                     }
                     8 => {
                         ui.heading(tr(lang, "Settings profile", "ملف الإعدادات"));
@@ -8424,6 +8547,35 @@ impl eframe::App for StickApp {
                     if pose_response.secondary_clicked() {
                         self.show_assets_library = true;
                     }
+                    let (grid_rect,grid_response)=ui.allocate_exact_size(egui::vec2(36.0,28.0),egui::Sense::click());
+                    let active=self.perspective_visible();
+                    ui.painter().rect_filled(grid_rect,6.0,if active {egui::Color32::from_rgb(30,75,88)}
+                        else if grid_response.hovered(){egui::Color32::from_rgb(55,73,84)}
+                        else{egui::Color32::from_rgb(40,46,52)});
+                    let inner=grid_rect.shrink2(egui::vec2(8.0,5.0));
+                    let stroke=egui::Stroke::new(1.4,egui::Color32::from_rgb(73,207,239));
+                    ui.painter().rect_stroke(inner,1.0,stroke);
+                    for part in [1.0/3.0,2.0/3.0] {
+                        let x=inner.left()+inner.width()*part;
+                        let y=inner.top()+inner.height()*part;
+                        ui.painter().line_segment([egui::pos2(x,inner.top()),egui::pos2(x,inner.bottom())],stroke);
+                        ui.painter().line_segment([egui::pos2(inner.left(),y),egui::pos2(inner.right(),y)],stroke);
+                    }
+                    if grid_response.clicked(){self.set_perspective_visible(!active);}
+                    grid_response.on_hover_text(tr(lang,"Perspective: click to show/hide; right-click for settings.",
+                        "المنظور: كلك شمال للإظهار والإخفاء، وكلك يمين للإعدادات.")).context_menu(|ui| {
+                        if ui.button(tr(lang,"Perspective settings","إعدادات المنظور")).clicked() {
+                            self.settings_tab=6;self.show_settings_dialog=true;ui.close_menu();
+                        }
+                        if ui.button(tr(lang,"Show / hide","إظهار / إخفاء")).clicked() {
+                            self.set_perspective_visible(!self.perspective_visible());ui.close_menu();
+                        }
+                        if let Some(idx)=self.perspective_layer_index() {
+                            if ui.button(tr(lang,"Lock / unlock guide","قفل / فتح قفل المنظور")).clicked() {
+                                self.toggle_layer_lock(idx);ui.close_menu();
+                            }
+                        }
+                    });
                 });
                 ui.separator();
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -8546,6 +8698,8 @@ impl eframe::App for StickApp {
                                 }
                                 ActiveToolUI::Brush => {
                                     for (preset, en, ar) in KritaBrushPreset::MENU {
+                        if self.workspace_mode == WorkspaceMode::AnimationStudio
+                            && !matches!(preset,KritaBrushPreset::GPenInk|KritaBrushPreset::Watercolor|KritaBrushPreset::ChiselMarker) { continue; }
                                         let label = tr(lang, en, ar);
                                         if ui.selectable_label(self.active_krita_brush == preset, label).clicked() {
                                             self.active_custom_brush = None;
@@ -8916,7 +9070,7 @@ impl eframe::App for StickApp {
                     }
                 });
             }
-            let can_delete_layers = self.project.layers.iter().filter(|layer| !layer.is_pose_rig).count() > 1;
+            let can_delete_layers = self.project.layers.iter().filter(|layer| !layer.is_pose_rig && !layer.is_perspective_guide()).count() > 1;
             let dims = (self.project.width.max(1) as f32, self.project.height.max(1) as f32);
             let current_frame = self.current_frame;
             let filter = self.layer_filter.trim().to_lowercase();
@@ -8992,7 +9146,7 @@ impl eframe::App for StickApp {
                         if layer.effect==LayerEffectPreset::None {
                             egui::Color32::from_gray(150)
                         } else {egui::Color32::from_rgb(255,205,63)});
-                    if !layer.is_pose_rig && ui.add(egui::Button::new(effect_icon).frame(false))
+                    if !layer.is_pose_rig && !layer.is_perspective_guide() && ui.add(egui::Button::new(effect_icon).frame(false))
                         .on_hover_text(tr(lang,"Layer Effects","مؤثرات اللير")).clicked() {
                         layer_effect_window_request=Some(idx);
                     }
@@ -9008,7 +9162,7 @@ impl eframe::App for StickApp {
                             ui.set_width(name_width);
                             let display_name=if layer.is_pose_rig {
                                 tr(lang,"Pose Rig","هيكل الوضعية")
-                            } else { layer.name.clone() };
+                            } else if layer.is_perspective_guide() {tr(lang,"Perspective Guide","طبقة المنظور")} else { layer.name.clone() };
                             let response=ui.selectable_label(selected_row,
                                 egui::RichText::new(display_name).strong().size(14.0));
                             let stroke_count: usize = layer.keyframes.values().map(|f| f.strokes.len()).sum();
@@ -9016,24 +9170,38 @@ impl eframe::App for StickApp {
                                 layer.keyframes.len(), tr(lang, "frames", "فريم"),
                                 stroke_count, tr(lang, "strokes", "خط"),
                                 if layer.is_pose_rig { " • RIG" }
+                                else if layer.is_perspective_guide() { " • GRID" }
                                 else if layer.is_guide { " • GUIDE" }
                                 else if layer.is_reference { " • REF" } else { "" }))
                                 .small().color(egui::Color32::from_gray(160)));
                             response
                         },
                     ).inner;
-                    if layer_response.clicked() && !layer.is_pose_rig {
+                    if layer_response.clicked() && layer.is_perspective_guide() {
+                        self.settings_tab=6;self.show_settings_dialog=true;
+                    } else if layer_response.clicked() && !layer.is_pose_rig {
                         self.active_layer_idx = idx;
+                        self.advanced_selected_cels.clear();
                         self.selected_stroke_indices.clear();
                         self.selected_media_idx = None;
                         self.selected_audio_idx = None;
                         if self.right_panel_tab==2 {self.right_panel_tab=0;}
                     }
-                    if layer_response.double_clicked() && !layer.is_pose_rig { rename_layer_index = Some(idx); }
+                    if layer_response.double_clicked() && !layer.is_pose_rig && !layer.is_perspective_guide() { rename_layer_index = Some(idx); }
                     layer_response.context_menu(|ui| {
                         ui.strong(if layer.is_pose_rig { tr(lang,"Pose Rig","هيكل الوضعية") } else { layer.name.clone() });
                         ui.separator();
-                        if layer.is_pose_rig {
+                        if layer.is_perspective_guide() {
+                            if ui.button(tr(lang,"Perspective settings","إعدادات المنظور")).clicked() {
+                                self.settings_tab=6;self.show_settings_dialog=true;ui.close_menu();
+                            }
+                            if ui.button(tr(lang,"Show / hide","إظهار / إخفاء")).clicked() {
+                                dock_visibility_toggle=Some(idx);ui.close_menu();
+                            }
+                            if ui.button(tr(lang,"Lock / unlock","قفل / فتح القفل")).clicked() {
+                                dock_lock_toggle=Some(idx);ui.close_menu();
+                            }
+                        } else if layer.is_pose_rig {
                             let label=tr(lang,"Front / Back","أمام / خلف");
                             if ui.button(label).on_hover_text(if self.project.pose_guide.in_front {
                                 tr(lang,"Currently in front of the artwork","الهيكل حاليًا أمام الرسومات")
@@ -9080,12 +9248,12 @@ impl eframe::App for StickApp {
                             }
                         }
                         ui.separator();
-                        if !layer.is_pose_rig && ui.button(tr(lang,"Layer background...","لون خلفية اللير...")).clicked() {
+                        if !layer.is_pose_rig && !layer.is_perspective_guide() && ui.button(tr(lang,"Layer background...","لون خلفية اللير...")).clicked() {
                             layer_settings_window_request=Some(idx);
                             ui.close_menu();
                         }
                     });
-                    if ui.add_enabled(can_delete_layers && !layer.locked && !layer.is_pose_rig,
+                    if ui.add_enabled(can_delete_layers && !layer.locked && !layer.is_pose_rig && !layer.is_perspective_guide(),
                         egui::Button::new("×"))
                         .on_hover_text(tr(lang, "Delete Layer", "احذف اللير")).clicked() {
                         self.pending_delete_layer = Some(idx);
@@ -9134,7 +9302,9 @@ impl eframe::App for StickApp {
             self.layer_effect_window=Some(idx);
         }
         if let Some(idx)=layer_settings_window_request {
-            self.layer_settings_window=Some(idx);
+            if self.project.layers.get(idx).is_some_and(|l|l.is_perspective_guide()) {
+                self.settings_tab=6;self.show_settings_dialog=true;
+            } else { self.layer_settings_window=Some(idx); }
         }
         if let Some(idx)=self.layer_settings_window {
             let mut open=true;
@@ -9860,8 +10030,8 @@ impl eframe::App for StickApp {
                                         cr.shrink(1.5),4.0,
                                         egui::Stroke::new(2.5,egui::Color32::from_rgb(65,235,115)));
                                 }
-                                if cresp.clicked() {
-                                    timeline_seek = Some((l_idx, f));
+                                if cresp.clicked() && !layer.is_perspective_guide() {
+                                     timeline_seek = Some((l_idx, f));
                                     timeline_cell_clicked = true;
                                     let extend=ui.input(|input|input.modifiers.shift||input.modifiers.ctrl);
                                     if !is_b {
@@ -9880,9 +10050,16 @@ impl eframe::App for StickApp {
                                         self.advanced_selected_cels.clear();
                                     }
                                 }
-                                if !is_b && selected_key && !layer.locked && cresp.dragged() {
-                                    let drag=cresp.drag_delta();
-                                    let dx=(drag.x/cell_w).round() as i32;
+                                if !is_b && !layer.locked && !layer.is_perspective_guide() && cresp.drag_started() {
+                                     if !selected_key { self.advanced_selected_cels=vec![address]; }
+                                     let origin=ui.input(|i|i.pointer.press_origin()).or(pointer_pos).unwrap_or(cr.center());
+                                     self.timeline_cel_drag=Some((address,origin));
+                                 }
+                                 if !is_b && !layer.locked && cresp.dragged()
+                                     && self.timeline_cel_drag.is_some_and(|(a,_)|a==address) {
+                                    let origin=self.timeline_cel_drag.unwrap().1;
+                                     let drag=pointer_pos.map_or(egui::Vec2::ZERO,|pos|pos-origin);
+                                     let dx=(drag.x/cell_w).round() as i32;
                                     let dy=(drag.y/row_h).round() as i32;
                                     if dx!=0 || dy!=0 {
                                         let ghost=cr.translate(egui::vec2(
@@ -9892,8 +10069,9 @@ impl eframe::App for StickApp {
                                             egui::Stroke::new(2.0,egui::Color32::from_rgb(255,205,63)));
                                     }
                                 }
-                                if !is_b && selected_key && !layer.locked && cresp.drag_stopped() {
-                                    let drag=cresp.drag_delta();
+                                if cresp.drag_stopped() && self.timeline_cel_drag.is_some_and(|(a,_)|a==address) {
+                                     let origin=self.timeline_cel_drag.take().unwrap().1;
+                                     let drag=pointer_pos.map_or(egui::Vec2::ZERO,|pos|pos-origin);
                                     let dx=(drag.x/cell_w).round() as i32;
                                     let dy=(drag.y/row_h).round() as i32;
                                     if dx!=0 || dy!=0 {
@@ -9907,8 +10085,8 @@ impl eframe::App for StickApp {
                                     }
                                 }
                                 let is_locked = layer.locked;
-                                if !is_b {
-                                    cresp.context_menu(|ui| {
+                                if !is_b && !layer.is_perspective_guide() {
+                                     cresp.context_menu(|ui| {
                                         // The timeline cell may be only a few pixels wide.
                                         // Give the popup its own width instead of inheriting that cell.
                                         ui.set_min_width(280.0);
@@ -9969,7 +10147,10 @@ impl eframe::App for StickApp {
                                             ui.close_menu();
                                         }
                                         ui.separator();
-                                        if ui.button(egui::RichText::new(tr(lang, "Delete frame — this layer only", "حذف الفريم من اللير الحالي فقط"))
+                                        let delete_label=if selected_key && self.advanced_selected_cels.len()>1 {
+                                             tr(lang,"Delete selected frames","حذف الفريمات المحددة")
+                                         } else { tr(lang,"Delete frame — this layer only","حذف الفريم من اللير الحالي فقط") };
+                                         if ui.button(egui::RichText::new(delete_label)
                                              .color(egui::Color32::LIGHT_RED)).clicked() {
                                              frame_menu_action = Some((l_idx, f, timeline_ops::FrameAction::DeleteLayerFrame));
                                              ui.close_menu();
@@ -10955,11 +11136,12 @@ impl eframe::App for StickApp {
 
             // Non-destructive drawing guides; composed in stage coordinates and transformed
             // with the actual paper. They do not affect project strokes or exports.
-            if self.config.perspective_mode > 0 {
+            if self.perspective_visible() {
                 let step = self.config.perspective_spacing.clamp(8.0, 300.0);
                 let lw = self.config.perspective_line_width.clamp(0.5, 5.0);
                 let gc = self.config.perspective_color;
-                let alpha = ((gc[3] as f32) * self.config.perspective_opacity.clamp(0.02, 1.0))
+                let layer_opacity=self.perspective_layer_index().map_or(1.0,|idx|self.project.layers[idx].opacity.clamp(0.0,1.0));
+                let alpha = ((gc[3] as f32) * layer_opacity * self.config.perspective_opacity.clamp(0.02, 1.0))
                     .round() as u8;
                 let paint = egui::Stroke::new(lw,
                     egui::Color32::from_rgba_unmultiplied(gc[0], gc[1], gc[2], alpha));
@@ -11054,7 +11236,37 @@ impl eframe::App for StickApp {
                 }
             }
 
-            let rig_can_move = !self.pose_rig_locked()
+            if self.perspective_visible() && !self.perspective_locked() && !any_modal_open
+                && !space_down && self.canvas_quick_menu.is_none() {
+                if pointer_pressed {
+                    self.perspective_drag=None;
+                    if let Some(pos)=press_origin.filter(|_|press_started_on_canvas) {
+                        let points:Vec<(u8,egui::Pos2)>=match self.config.perspective_mode {
+                            3=>vec![(1,egui::pos2(stage_w*self.config.vanishing_x,stage_h*self.config.vanishing_y))],
+                            4=>vec![(2,egui::pos2(stage_w*self.config.vanishing_left_x,stage_h*self.config.vanishing_2point_y)),
+                                    (3,egui::pos2(stage_w*self.config.vanishing_right_x,stage_h*self.config.vanishing_2point_y))],
+                            _=>vec![],
+                        };
+                        self.perspective_drag=points.into_iter().find(|(_,p)|to_screen(*p).distance(pos)<15.0).map(|(id,_)|id);
+                    }
+                }
+                if pointer_down {
+                    if let (Some(handle),Some(pos))=(self.perspective_drag,pointer_pos) {
+                        let at=to_stage(pos);
+                        let x=at.x/stage_w.max(1.0);let y=at.y/stage_h.max(1.0);
+                        match handle {
+                            1=>{self.config.vanishing_x=x.clamp(0.05,0.95);self.config.vanishing_y=y.clamp(0.05,0.85);}
+                            2=>{self.config.vanishing_left_x=x.clamp(0.02,0.47);self.config.vanishing_2point_y=y.clamp(0.07,0.93);}
+                            3=>{self.config.vanishing_right_x=x.clamp(0.53,0.98);self.config.vanishing_2point_y=y.clamp(0.07,0.93);}
+                            _=>{}
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+            } else {self.perspective_drag=None;}
+            let perspective_captured=self.perspective_drag.is_some();
+            if !pointer_down && self.perspective_drag.take().is_some(){self.config.save();}
+            let rig_can_move = !perspective_captured && !self.pose_rig_locked()
                 && self.project.layers.iter().any(|layer| layer.is_pose_rig && layer.visible);
             if !rig_can_move { self.pose_drag_joint = None; }
             if self.pose_edit_mode && rig_can_move
@@ -11083,7 +11295,7 @@ impl eframe::App for StickApp {
             }
             if !pointer_down { self.pose_drag_joint = None; }
 
-            let can_use_tool = self.active_tool_ui == ActiveToolUI::Eyedropper || !self.is_active_layer_locked();
+            let can_use_tool = !perspective_captured && (self.active_tool_ui == ActiveToolUI::Eyedropper || !self.is_active_layer_locked());
 
             // Secondary-button vector editing is independent from the primary
             // drawing capture. Previously this lived inside canvas_primary_capture,
@@ -11121,6 +11333,13 @@ impl eframe::App for StickApp {
             }
 
             let opacity_gesture=opacity_gesture_down && self.active_tool_opacity().is_some();
+            if can_use_tool && !any_modal_open && !space_down && !size_gesture_down && !opacity_gesture
+                && self.canvas_primary_capture && is_over_canvas && self.pose_drag_joint.is_none()
+                && pointer_down && (pointer_pressed || (now_time-self.last_drawing_sound_time>0.12
+                    && pointer_pos.zip(self.last_pointer_pos).is_some_and(|(a,b)|a.distance(b)>0.6))) {
+                self.last_drawing_sound_time=now_time;
+                self.play_sfx(self.drawing_sound());
+            }
             let freehand = matches!(self.active_tool_ui, ActiveToolUI::Brush | ActiveToolUI::VectorPen);
             if freehand || self.current_stroke.is_some() {
                 let contacts = ctx.input(|i| input_sampling::primary_contacts(
@@ -11870,6 +12089,7 @@ impl eframe::App for StickApp {
             let preview_slots = ((64 * 1024 * 1024u64) / preview_bytes.max(1)).min(8) as usize;
             let mut used_layer_previews = Vec::new();
             for (layer_index,layer) in self.project.layers.iter().enumerate().rev() {
+                if layer.is_perspective_guide() {continue;}
                 if layer.is_pose_rig {
                     if layer.visible && self.project.pose_guide.visible {
                         pose_guide::draw_active(&paper_painter,&self.project.pose_guide,
@@ -12515,14 +12735,6 @@ mod tool_discovery_tests {
         assert!(!"Stick".contains("Studio"));
     }
     #[test]
-    fn supporters_roster_contains_only_hazem_with_twelve_egp() {
-        assert_eq!(SUPPORTERS.len(), 1);
-        assert_eq!(
-            SUPPORTERS[0],
-            ("Hazem", "حازم", 12, HAZEM_INSTAGRAM_URL)
-        );
-    }
-    #[test]
     fn canvas_flip_shortcuts_default_to_requested_v_and_f() {
         let c=AppConfig::default();
         assert_eq!(c.flip_canvas_h_key,"V");
@@ -12870,6 +13082,34 @@ mod tool_discovery_tests {
         apply_interface_preset(&mut cfg,7);
         assert_eq!(cfg.ui_style_preset,7);
         assert_eq!(cfg.ui_accent_color,[0,216,255,255]);
+    }
+
+    #[test]
+    fn perspective_layer_is_unique_and_lockable_without_selecting_it() {
+        let mut app=StickApp::new(&egui::Context::default());
+        app.config.sound_effects_enabled=false;
+        app.config.perspective_mode=1;
+        app.set_perspective_visible(true);
+        app.set_perspective_visible(true);
+        assert_eq!(app.project.layers.iter().filter(|l|l.is_perspective_guide()).count(),1);
+        let idx=app.perspective_layer_index().unwrap();
+        app.toggle_layer_lock(idx);
+        assert!(app.perspective_locked());
+        assert!(!app.is_active_layer_locked());
+        assert!(app.project.layers[idx].is_guide);
+        app.set_perspective_visible(false);
+        assert!(!app.perspective_visible());
+        assert!(app.project.layers[idx].locked);
+    }
+
+    #[test]
+    fn tool_and_brush_sound_keys_are_independent() {
+        assert_ne!(sfx_key(SfxType::BrushDraw(0)),sfx_key(SfxType::BrushDraw(1)));
+        assert_ne!(sfx_key(SfxType::BrushDraw(0)),sfx_key(SfxType::VectorPenTick));
+        assert_ne!(game_ui_samples(SfxType::BrushDraw(0)),game_ui_samples(SfxType::BrushDraw(1)));
+        assert_ne!(custom_brush_sound_id("brush A"),custom_brush_sound_id("brush B"));
+        let option:SoundOption=serde_json::from_str("{}").unwrap();
+        assert!(option.enabled);
     }
 
     #[test]
