@@ -68,10 +68,6 @@ const FALLBACK_VERSION: &str = "4.1.0";
 const GITHUB_REPO: &str = "KaniEGY/Stick";
 const YOUTUBE_CHANNEL_URL: &str = "https://www.youtube.com/@%D8%A7%D8%A8%D9%84%D9%83%D8%A7%D8%B4-%D8%A7%D9%86%D9%85%D9%8A%D8%B4%D9%86";
 const INSTAGRAM_URL: &str = "https://www.instagram.com/ablikash?exln=NmFtNWZidnBvb3k1";
-const SUPPORT_URL: &str = "https://ipn.eg/S/imhady/instapay/0tZZ7c";
-const HAZEM_INSTAGRAM_URL: &str = "https://www.instagram.com/hazem.draws?dmpr=MTZkNXNsOXRhMnpqOQ%3D%3D";
-const SUPPORTERS: [(&str, &str, u32, &str); 1] =
-    [("Hazem", "حازم", 12, HAZEM_INSTAGRAM_URL)];
 
 #[derive(Clone, Copy, PartialEq)]
 enum WorkspaceMode {
@@ -2012,6 +2008,7 @@ struct StickApp {
     shape_fill_enabled: bool,
     pending_delete_layer: Option<usize>,
     advanced_selected_cels: Vec<advanced_timeline::CelAddress>,
+    timeline_cel_drag: Option<(advanced_timeline::CelAddress,egui::Vec2)>,
     layer_rename_index: Option<usize>,
     layer_rename_buffer: String,
     layer_filter: String,
@@ -2241,6 +2238,7 @@ impl StickApp {
             shape_fill_enabled: false,
             pending_delete_layer: None,
             advanced_selected_cels: Vec::new(),
+            timeline_cel_drag: None,
             layer_rename_index: None,
             layer_rename_buffer: String::new(),
             layer_filter: String::new(),
@@ -4964,6 +4962,7 @@ impl StickApp {
         self.redo_stack.clear();
         self.clear_cel_selection();
         self.advanced_selected_cels.clear();
+        self.timeline_cel_drag = None;
         self.current_stroke = None;
         self.shape_drag_start = None;
         self.shape_drag_current = None;
@@ -5411,76 +5410,12 @@ impl StickApp {
                 ui.separator();
                 ui.add_space(8.0);
 
-                for (en_name, ar_name, amount, profile_url) in SUPPORTERS {
-                    egui::Frame::none()
-                        .fill(egui::Color32::from_rgb(70, 44, 112))
-                        .rounding(9.0)
-                        .inner_margin(egui::Margin::symmetric(14.0, 10.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let crown = ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("👑")
-                                                .size(19.0)
-                                                .color(egui::Color32::from_rgb(255, 206, 53)),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .on_hover_text(tr(
-                                        lang,
-                                        "Open supporter's Instagram",
-                                        "افتح إنستجرام المتبرع",
-                                    ));
-                                if crown.clicked() {
-                                    ctx.open_url(egui::OpenUrl::new_tab(profile_url));
-                                }
-                                ui.label(
-                                    egui::RichText::new(tr(lang, en_name, ar_name))
-                                        .size(20.0)
-                                        .strong()
-                                        .color(egui::Color32::WHITE),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            egui::RichText::new(tr(
-                                                lang,
-                                                &format!("{amount} EGP"),
-                                                &format!("{amount} جنيه"),
-                                            ))
-                                            .size(17.0)
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(255, 221, 92)),
-                                        );
-                                    },
-                                );
-                            });
-                        });
-                }
-
+                ui.add_space(20.0);
+                ui.vertical_centered(|ui| {
+                    ui.heading(egui::RichText::new(tr(lang,"Coming soon","قريبًا"))
+                        .size(25.0).color(egui::Color32::from_rgb(214,87,255)));
+                });
                 ui.add_space(16.0);
-                let donate_label = format!("💜  {}", tr(lang, "Donate now", "تبرع الآن"));
-                if ui.add(
-                    egui::Button::new(
-                        egui::RichText::new(donate_label)
-                            .size(18.0)
-                            .strong()
-                            .color(egui::Color32::WHITE),
-                    )
-                    .min_size(egui::vec2(485.0, 46.0))
-                    .fill(egui::Color32::from_rgb(120, 74, 210))
-                ).clicked() {
-                    ctx.open_url(egui::OpenUrl::new_tab(SUPPORT_URL));
-                }
-                ui.add_space(4.0);
-                ui.small(tr(
-                    lang,
-                    "Opens the official InstaPay donation page.",
-                    "بيفتح نافذة التبرع الرسمية على إنستا باي.",
-                ));
-                ui.add_space(5.0);
                 if ui.button(tr(lang, "Close", "إغلاق")).clicked() {
                     close_clicked = true;
                 }
@@ -5958,6 +5893,8 @@ impl StickApp {
                 let mut delete_selected_custom_brushes=false;
                 ui.horizontal_wrapped(|ui| {
                     for (preset, en, ar) in KritaBrushPreset::MENU {
+                        if self.workspace_mode == WorkspaceMode::AnimationStudio
+                            && !matches!(preset,KritaBrushPreset::GPenInk|KritaBrushPreset::Watercolor|KritaBrushPreset::ChiselMarker) { continue; }
                         let short_name = tr(lang, en, ar);
                         let is_sel = self.active_custom_brush.is_none() && self.active_krita_brush == preset;
                         let (btn_rect, resp) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::click());
@@ -6911,8 +6848,11 @@ impl eframe::App for StickApp {
             }
             if sc_smaller { self.adjust_active_sizable_tool_size(-2.0); }
             if sc_larger { self.adjust_active_sizable_tool_size(2.0); }
-            if del_pressed {
-                if let Some(index)=self.selected_audio_idx {
+            if del_pressed && !(self.workspace_mode==WorkspaceMode::AnimationStudio && sc_del_frame) {
+                if self.workspace_mode==WorkspaceMode::AnimationStudio && !self.advanced_selected_cels.is_empty() {
+                    let cell=*self.advanced_selected_cels.last().unwrap();
+                    let _=self.edit_timeline_frame(cell.layer,cell.frame,timeline_ops::FrameAction::DeleteLayerFrame);
+                } else if let Some(index)=self.selected_audio_idx {
                     let _=self.delete_audio_track(index);
                 } else if let Some(index)=self.selected_media_idx {
                     let _=self.delete_media_item_or_layer(self.active_layer_idx,index);
@@ -8546,6 +8486,8 @@ impl eframe::App for StickApp {
                                 }
                                 ActiveToolUI::Brush => {
                                     for (preset, en, ar) in KritaBrushPreset::MENU {
+                        if self.workspace_mode == WorkspaceMode::AnimationStudio
+                            && !matches!(preset,KritaBrushPreset::GPenInk|KritaBrushPreset::Watercolor|KritaBrushPreset::ChiselMarker) { continue; }
                                         let label = tr(lang, en, ar);
                                         if ui.selectable_label(self.active_krita_brush == preset, label).clicked() {
                                             self.active_custom_brush = None;
@@ -9880,9 +9822,15 @@ impl eframe::App for StickApp {
                                         self.advanced_selected_cels.clear();
                                     }
                                 }
-                                if !is_b && selected_key && !layer.locked && cresp.dragged() {
+                                if !is_b && !layer.locked && cresp.drag_started() {
+                                     if !selected_key { self.advanced_selected_cels=vec![address]; }
+                                     self.timeline_cel_drag=Some((address,egui::Vec2::ZERO));
+                                 }
+                                 if !is_b && !layer.locked && cresp.dragged()
+                                     && self.timeline_cel_drag.is_some_and(|(a,_)|a==address) {
                                     let drag=cresp.drag_delta();
-                                    let dx=(drag.x/cell_w).round() as i32;
+                                     self.timeline_cel_drag=Some((address,drag));
+                                     let dx=(drag.x/cell_w).round() as i32;
                                     let dy=(drag.y/row_h).round() as i32;
                                     if dx!=0 || dy!=0 {
                                         let ghost=cr.translate(egui::vec2(
@@ -9892,8 +9840,8 @@ impl eframe::App for StickApp {
                                             egui::Stroke::new(2.0,egui::Color32::from_rgb(255,205,63)));
                                     }
                                 }
-                                if !is_b && selected_key && !layer.locked && cresp.drag_stopped() {
-                                    let drag=cresp.drag_delta();
+                                if cresp.drag_stopped() && self.timeline_cel_drag.is_some_and(|(a,_)|a==address) {
+                                     let drag=self.timeline_cel_drag.take().map(|(_,d)|d).unwrap_or_default();
                                     let dx=(drag.x/cell_w).round() as i32;
                                     let dy=(drag.y/row_h).round() as i32;
                                     if dx!=0 || dy!=0 {
@@ -9969,7 +9917,10 @@ impl eframe::App for StickApp {
                                             ui.close_menu();
                                         }
                                         ui.separator();
-                                        if ui.button(egui::RichText::new(tr(lang, "Delete frame — this layer only", "حذف الفريم من اللير الحالي فقط"))
+                                        let delete_label=if selected_key && self.advanced_selected_cels.len()>1 {
+                                             tr(lang,"Delete selected frames","حذف الفريمات المحددة")
+                                         } else { tr(lang,"Delete frame — this layer only","حذف الفريم من اللير الحالي فقط") };
+                                         if ui.button(egui::RichText::new(delete_label)
                                              .color(egui::Color32::LIGHT_RED)).clicked() {
                                              frame_menu_action = Some((l_idx, f, timeline_ops::FrameAction::DeleteLayerFrame));
                                              ui.close_menu();
@@ -12513,14 +12464,6 @@ mod tool_discovery_tests {
         assert_eq!(tr(AppLang::English, "What are you here to do?", "انت داخل تعمل ايه ؟"),
             "What are you here to do?");
         assert!(!"Stick".contains("Studio"));
-    }
-    #[test]
-    fn supporters_roster_contains_only_hazem_with_twelve_egp() {
-        assert_eq!(SUPPORTERS.len(), 1);
-        assert_eq!(
-            SUPPORTERS[0],
-            ("Hazem", "حازم", 12, HAZEM_INSTAGRAM_URL)
-        );
     }
     #[test]
     fn canvas_flip_shortcuts_default_to_requested_v_and_f() {
