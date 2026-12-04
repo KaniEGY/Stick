@@ -34,7 +34,7 @@ pub fn move_keyframe_with_push(
         return Err("Move is outside the timeline.");
     }
     if source.frame==destination_frame{return Err("Choose another destination.");}
-    if project.layers[source.layer].locked{return Err("Source layer is locked.");}
+    if project.layers[source.layer].locked || project.layers[source.layer].is_perspective_guide(){return Err("Source layer is locked.");}
     let Some(data)=project.layers[source.layer].keyframes.remove(&source.frame)
         else{return Err("Selection contains a held exposure, not a keyframe.");};
 
@@ -80,7 +80,7 @@ pub fn relocate_keyframes(
             return Err("Source frame is outside the timeline.");
         }
         let layer = project.layers.get(cell.layer).ok_or("Source layer is missing.")?;
-        if layer.locked { return Err("Source layer is locked."); }
+        if layer.locked || layer.is_perspective_guide() { return Err("Source layer is locked or managed by guide controls."); }
         if !layer.keyframes.contains_key(&cell.frame) {
             return Err("Selection contains a held exposure, not a keyframe.");
         }
@@ -98,7 +98,7 @@ pub fn relocate_keyframes(
         let destination = CelAddress { layer: layer as usize, frame: frame as usize };
         if !distinct_targets.insert(destination) { return Err("Destination keyframe overlaps."); }
         let target_layer = &project.layers[destination.layer];
-        if target_layer.locked { return Err("Destination layer is locked."); }
+        if target_layer.locked || target_layer.is_perspective_guide() { return Err("Destination layer is locked or managed by guide controls."); }
         if target_layer.keyframes.contains_key(&destination.frame)
             && (mode == RelocateMode::Copy || !sources.contains(&destination)) {
             return Err("Destination already contains another keyframe.");
@@ -139,7 +139,7 @@ pub fn materialize_selected_exposures(project: &mut AniProject, selected: &[CelA
     let mut additions = Vec::new();
     for &cell in selected {
         let layer = project.layers.get(cell.layer).ok_or("Layer is missing.")?;
-        if layer.locked { return Err("A selected layer is locked."); }
+        if layer.locked || layer.is_perspective_guide() { return Err("A selected layer is locked or a managed guide."); }
         if cell.frame == 0 || cell.frame > project.total_frames { return Err("Frame is outside the timeline."); }
         if !layer.keyframes.contains_key(&cell.frame) {
             let mut pose = project.evaluate_layer_at_frame(layer, cell.frame);
