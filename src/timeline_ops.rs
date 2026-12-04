@@ -139,6 +139,7 @@ pub fn apply_frame_edit(
         return Err("Frame is outside the timeline.");
     }
     let layer = project.layers.get(layer_index).ok_or("Layer is missing.")?;
+    if layer.is_perspective_guide() {return Err("Use the perspective guide controls.");}
     if action == FrameAction::DeleteLayerFrame {
         delete_layer_frame(project, layer_index, frame);
         return Ok(());
