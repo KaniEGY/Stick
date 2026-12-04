@@ -300,7 +300,7 @@ pub fn install_draft(
 
     let icon_path = dir.join("icon.png");
     let icon = if let Some(path) = custom_icon {
-        image::open(path).ok().map(icon_from_image)
+        decode_brush_path(path).ok().map(icon_from_image)
     } else {
         draft.icon.clone()
     };
@@ -503,6 +503,7 @@ fn emit_stamps(stroke:&Stroke,brush:&RuntimeBrush,live_budget:Option<usize>,mut 
     // Vendor spacing is stored as a fraction of the brush DIAMETER while the
     // shared sampler expects a fraction of RADIUS. Preserve that distinction:
     // Krita spacing=0.1 must become 0.2 radius, not 2.0.
+    if brush.tips.is_empty() || !stroke.base_width.is_finite() || stroke.base_width<=0.0 {return;}
     let spacing=match brush.meta.render_mode {
         // Imported continuous engines need overlap, but allowing vendor
         // spacing to approach zero creates thousands of redundant dabs and
@@ -581,7 +582,42 @@ fn check_brush_input(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn brush_image_limits()->image::Limits {
+    let mut limits=image::Limits::default();
+    limits.max_image_width=Some(8192);
+    limits.max_image_height=Some(8192);
+    limits.max_alloc=Some(128*1024*1024);
+    limits
+}
+fn decode_brush_bytes(data:&[u8])->Result<DynamicImage,String>{
+    let format=image::guess_format(data).map_err(|e|e.to_string())?;
+    decode_brush_bytes_with_format(data,format)
+}
+fn decode_brush_bytes_with_format(data:&[u8],format:ImageFormat)->Result<DynamicImage,String>{
+    if data.len()>64*1024*1024{return Err("Brush tip exceeds the 64 MiB image limit.".into());}
+    let (w,h)=image::ImageReader::with_format(Cursor::new(data),format).into_dimensions().map_err(|e|e.to_string())?;
+    if w>8192 || h>8192 || u64::from(w)*u64::from(h)>16_777_216 {
+        return Err("Brush tip image exceeds safe pixel limits.".into());
+    }
+    let mut reader=image::ImageReader::with_format(Cursor::new(data),format);
+    reader.limits(brush_image_limits());
+    reader.decode().map_err(|e|e.to_string())
+}
+fn decode_brush_path(path:&Path)->Result<DynamicImage,String>{
+    if fs::metadata(path).map_err(|e|e.to_string())?.len()>64*1024*1024 {
+        return Err("Brush tip exceeds the 64 MiB image limit.".into());
+    }
+    let mut reader=image::ImageReader::open(path).and_then(|r|r.with_guessed_format()).map_err(|e|e.to_string())?;
+    reader.limits(brush_image_limits());
+    reader.decode().map_err(|e|e.to_string())
+}
+
 pub fn import_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(||import_file_inner(path)))
+        .map_err(|_|"The vendor brush parser rejected this file safely.".to_string())?
+}
+
+fn import_file_inner(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
     check_brush_input(path)?;
     let ext=path.extension().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase();
     let direct=match ext.as_str() {
@@ -652,7 +688,7 @@ fn import_embedded_png_pack(path:&Path,label:&str)->Result<Vec<ImportedBrushDraf
     let stem=path.file_stem().and_then(|s|s.to_str()).unwrap_or("Recovered Brush");
     let mut out=Vec::new();
     for (index,png) in images.into_iter().enumerate() {
-        let Ok(img)=image::load_from_memory(png) else {continue};
+        let Ok(img)=decode_brush_bytes(png) else {continue};
         if img.width()<8 || img.height()<8 {continue}
         let tip=tip_from_image(&img);
         out.push(ImportedBrushDraft{
@@ -670,8 +706,7 @@ fn import_embedded_png_pack(path:&Path,label:&str)->Result<Vec<ImportedBrushDraf
 }
 
 fn import_image(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
-    let img=image::ImageReader::open(path).and_then(|r|r.with_guessed_format())
-        .map_err(|e|e.to_string())?.decode().map_err(|e|e.to_string())?;
+    let img=decode_brush_path(path)?;
     let tip=tip_from_image(&img);
     Ok(vec![ImportedBrushDraft{
         suggested_name:path.file_stem().and_then(|s|s.to_str()).unwrap_or("Image Brush").to_owned(),
@@ -825,7 +860,7 @@ fn import_zip_brush_pack(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
         }
 
         if let Some(format)=format {
-            if let Ok(img)=image::load_from_memory_with_format(&data,format) {
+            if let Ok(img)=decode_brush_bytes_with_format(&data,format) {
                 let tip=if procreate {
                     let mask=img.to_luma_alpha8();
                     downsample_tip(TipMask { width:mask.width(), height:mask.height(),
@@ -999,7 +1034,7 @@ pub fn import_file_with_resource(
     }
     let raw_resource=fs::read(resource).map_err(|e|e.to_string())?;
     let data=fs::read(path).map_err(|e|e.to_string())?;
-    let img=image::load_from_memory(&data).map_err(|e|format!("KPP preview PNG: {e}"))?;
+    let img=decode_brush_bytes(&data).map_err(|e|format!("KPP preview PNG: {e}"))?;
     let xml=png_text_chunks(&data).get("preset").cloned().ok_or("KPP has no preset metadata")?;
     let mut draft=parse_krita_preset_xml(&xml,Some(icon_from_image(img)),path,|wanted|{
         let wanted_name=Path::new(wanted).file_name().and_then(|s|s.to_str()).unwrap_or(wanted);
@@ -1076,7 +1111,7 @@ fn read_krita_resource_near(source_path:&Path,filename:&str)->Option<Vec<u8>>{
 }
 
 fn parse_kpp_bytes(data:&[u8],source_path:&Path)->Result<ImportedBrushDraft,String>{
-    let img=image::load_from_memory(data).map_err(|e|format!("KPP preview PNG: {e}"))?;
+    let img=decode_brush_bytes(data).map_err(|e|format!("KPP preview PNG: {e}"))?;
     let icon=Some(icon_from_image(img));
     let text=png_text_chunks(data);
     let xml=text.get("preset").cloned().ok_or("KPP has no preset metadata")?;
@@ -1286,7 +1321,7 @@ fn import_krita_bundle(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
         let pseudo=PathBuf::from(entry_name);
         let parsed=parse_krita_preset_xml(
             &png_text_chunks(data).get("preset").cloned().unwrap_or_default(),
-            image::load_from_memory(data).ok().map(icon_from_image),
+            decode_brush_bytes(data).ok().map(icon_from_image),
             &pseudo,
             |wanted|{
                 let wanted_name=Path::new(wanted).file_name()
@@ -1410,7 +1445,7 @@ fn import_sut_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
             if let Ok(rows)=st.query_map([],|r|r.get::<_,Vec<u8>>(0)) {
                 for row in rows.filter_map(Result::ok).take(MAX_TIPS) {
                     if let Some(png)=find_first_png(&row) {
-                        if let Ok(img)=image::load_from_memory(png) {
+                        if let Ok(img)=decode_brush_bytes(png) {
                             if icon.is_none(){icon=Some(icon_from_image(img.clone()));}
                             tips.push(tip_from_image(&img));
                         }
@@ -1534,7 +1569,7 @@ fn import_blend_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
         let png_sig=b"\x89PNG\r\n\x1a\n";
         let embedded_png_count=blend_bytes.windows(png_sig.len()).filter(|w|*w==png_sig).count();
         let packed_texture=if embedded_png_count==1 {
-            find_first_png(&blend_bytes).and_then(|png|image::load_from_memory(png).ok())
+            find_first_png(&blend_bytes).and_then(|png|decode_brush_bytes(png).ok())
         } else {None};
         let blend=blend::Blend::from_path(path).map_err(|e|format!("Blender .blend: {e:?}"))?;
         let mut out=Vec::new();
@@ -1792,7 +1827,7 @@ fn tips_from_resource(filename:&str,data:&[u8])->Vec<TipMask>{
         "gbr"=>parse_gbr(data,0).ok().map(|x|vec![x.1]).unwrap_or_default(),
         "gih"=>parse_gih_bytes(data,Path::new(filename)).ok()
             .and_then(|v|v.into_iter().next()).map(|d|d.tips).unwrap_or_default(),
-        _=>tip_image_format(&ext).and_then(|format|image::load_from_memory_with_format(data,format).ok())
+        _=>tip_image_format(&ext).and_then(|format|decode_brush_bytes_with_format(data,format).ok())
             .map(|i|vec![tip_from_image(&i)]).unwrap_or_default(),
     }
 }
@@ -1920,9 +1955,9 @@ fn icon_from_image(img:DynamicImage)->IconImage{
     let rgba=img.thumbnail(200,200).to_rgba8();
     IconImage{width:rgba.width(),height:rgba.height(),rgba:rgba.into_raw()}
 }
-fn load_icon(path:&Path)->Option<IconImage>{image::open(path).ok().map(icon_from_image)}
+fn load_icon(path:&Path)->Option<IconImage>{decode_brush_path(path).ok().map(icon_from_image)}
 fn load_tip(path:&Path)->Option<TipMask>{
-    let img=image::open(path).ok()?.to_luma8();
+    let img=decode_brush_path(path).ok()?.to_luma8();
     Some(TipMask{width:img.width(),height:img.height(),data:img.into_raw()})
 }
 
@@ -1978,7 +2013,7 @@ fn blender_external_image(blend_path:&Path,raw:&str)->Option<(DynamicImage,PathB
         let candidate=PathBuf::from(raw);
         if candidate.is_absolute(){candidate}else{parent.join(candidate)}
     };
-    image::open(&path).ok().map(|image|(image,path))
+    decode_brush_path(&path).ok().map(|image|(image,path))
 }
 
 fn round_tip(size:u32,hardness:f32)->TipMask{
@@ -2357,6 +2392,18 @@ mod tests {
         // 2.5-4% dabs that made imported brushes heavy and too similar.
         assert!(max_gap<=10.1,"vendor spacing mapping regressed: {max_gap}");
         assert!(max_gap>=8.0,"spacing collapsed back into oversampling: {max_gap}");
+    }
+
+    #[test]
+    fn oversized_brush_tip_is_rejected_before_decoding() {
+        let mut png=Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&100_000u32.to_be_bytes());
+        png.extend_from_slice(&100_000u32.to_be_bytes());
+        png.extend_from_slice(&[8,6,0,0,0,0,0,0,0]);
+        assert!(decode_brush_bytes_with_format(&png,ImageFormat::Png).is_err());
     }
 
     #[test]
