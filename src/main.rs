@@ -152,6 +152,28 @@ enum SfxType {
     ToolUse(u8),
 }
 
+/// Return only the timeline cells that intersect the current horizontal viewport,
+/// with one-cell overscan on both sides so drag and scrub targets remain stable.
+fn timeline_visible_frame_range(
+    clip: egui::Rect,
+    frame_origin_x: f32,
+    cell_width: f32,
+    total_frames: usize,
+) -> (usize, usize) {
+    if total_frames == 0 { return (0, 0); }
+    if !frame_origin_x.is_finite() || !cell_width.is_finite() || cell_width <= 0.0
+        || !clip.left().is_finite() || !clip.right().is_finite()
+    {
+        return (0, total_frames);
+    }
+    let left = ((clip.left() - frame_origin_x) / cell_width).floor() as i64;
+    let right = ((clip.right() - frame_origin_x) / cell_width).ceil() as i64;
+    let total = total_frames.min(i64::MAX as usize) as i64;
+    let first = (left - 1).clamp(0, total) as usize;
+    let end = (right + 1).clamp(0, total) as usize;
+    (first, end.max(first))
+}
+
 fn open_export_folder(output_path: &Path) -> Result<(), String> {
     let folder = output_path
         .parent()
@@ -314,10 +336,16 @@ fn queue_sfx(sfx:SfxType, option:SoundOption) {
         let (tx,rx)=std::sync::mpsc::sync_channel::<(SfxType,SoundOption)>(3);
         std::thread::spawn(move || {
             let mut output=OutputStream::try_default().ok();
+            let mut active_sinks:Vec<Sink>=Vec::new();
             while let Ok((sound,prefs))=rx.recv() {
+                active_sinks.retain(|sink|!sink.empty());
                 if output.is_none() {output=OutputStream::try_default().ok();}
                 let Some((_,handle))=output.as_ref() else {continue;};
-                let Ok(sink)=Sink::try_new(handle) else {output=None;continue;};
+                let Ok(sink)=Sink::try_new(handle) else {
+                    output=None;
+                    active_sinks.clear();
+                    continue;
+                };
                 sink.set_volume(prefs.volume.clamp(0.0,1.0));
                 let custom=prefs.file.as_deref().and_then(|path| {
                     if std::fs::metadata(path).ok()?.len()>8*1024*1024 {return None;}
@@ -328,7 +356,13 @@ fn queue_sfx(sfx:SfxType, option:SoundOption) {
                 } else {
                     sink.append(rodio::buffer::SamplesBuffer::new(1,44_100,game_ui_samples(sound)));
                 }
-                sink.sleep_until_end();
+                // Do not block the audio worker until a custom sound ends.
+                // Keep a small number of independent sinks alive so drawing
+                // sounds can overlap without building an unbounded backlog.
+                if active_sinks.len()>=8 {
+                    active_sinks.remove(0).stop();
+                }
+                active_sinks.push(sink);
             }
         });
         tx
@@ -9873,7 +9907,11 @@ impl eframe::App for StickApp {
                                 else { tr(lang, "LAYERS  /  FRAMES", "الطبقات  /  الفريمات") })
                                 .color(egui::Color32::from_rgb(117, 196, 241)));
                         });
-                        for f in 1..=cols {
+                        let frame_origin_x=ui.cursor().left();
+                        let (first_frame,last_frame)=timeline_visible_frame_range(
+                            ui.clip_rect(),frame_origin_x,cell_w,cols);
+                        ui.allocate_space(egui::vec2(first_frame as f32*cell_w,header_h));
+                        for f in first_frame+1..=last_frame {
                             let is_c = self.current_frame == f;
                             let (r, resp) = ui.allocate_exact_size(
                                 egui::vec2(cell_w, header_h), egui::Sense::click_and_drag());
@@ -9907,6 +9945,8 @@ impl eframe::App for StickApp {
                                 timeline_seek = Some((self.active_layer_idx, f));
                             }
                         }
+                        ui.allocate_space(egui::vec2(
+                            (cols-last_frame) as f32*cell_w,header_h));
                     });
                     for (l_idx, layer) in self.project.layers.iter().enumerate() {
                         ui.horizontal(|ui| {
@@ -9928,30 +9968,46 @@ impl eframe::App for StickApp {
                                                 egui::Color32::from_rgb(113, 209, 255)
                                             } else { egui::Color32::WHITE }))
                                         .on_hover_text(&layer.name);
-                                    if title.clicked() {
+                                    if title.clicked() && !layer.is_perspective_guide() {
                                         timeline_seek = Some((l_idx, self.current_frame));
                                     }
                                     title.context_menu(|ui| {
                                         ui.strong(&layer.name);
                                         ui.separator();
-                                        if ui.button(tr(lang,"Rename layer","تغيير اسم اللير")).clicked() {
-                                            timeline_layer_rename=Some(l_idx);
-                                            ui.close_menu();
-                                        }
-                                        if ui.button(tr(lang,"Duplicate layer","دبلكيت اللير")).clicked() {
-                                            timeline_layer_action=Some((l_idx,layer_ops::LayerAction::Duplicate));
-                                            ui.close_menu();
-                                        }
-                                        if ui.add_enabled(self.project.layers.len()>1 && !layer.locked,
-                                            egui::Button::new(tr(lang,"Delete layer","حذف اللير"))).clicked() {
-                                            timeline_layer_action=Some((l_idx,layer_ops::LayerAction::Delete));
-                                            ui.close_menu();
+                                        if layer.is_perspective_guide() {
+                                            ui.label(tr(lang,"Managed perspective guide","طبقة منظور مُدارة"));
+                                            if ui.button(tr(lang,"Perspective settings","إعدادات المنظور")).clicked() {
+                                                self.settings_tab=6;
+                                                self.show_settings_dialog=true;
+                                                ui.close_menu();
+                                            }
+                                        } else {
+                                            if ui.button(tr(lang,"Rename layer","تغيير اسم اللير")).clicked() {
+                                                timeline_layer_rename=Some(l_idx);
+                                                ui.close_menu();
+                                            }
+                                            if ui.button(tr(lang,"Duplicate layer","دبلكيت اللير")).clicked() {
+                                                timeline_layer_action=Some((l_idx,layer_ops::LayerAction::Duplicate));
+                                                ui.close_menu();
+                                            }
+                                            if ui.add_enabled(self.project.layers.len()>1 && !layer.locked,
+                                                egui::Button::new(tr(lang,"Delete layer","حذف اللير"))).clicked() {
+                                                timeline_layer_action=Some((l_idx,layer_ops::LayerAction::Delete));
+                                                ui.close_menu();
+                                            }
                                         }
                                     });
                                 });
                             });
-                            let mut exposure = None;
-                            for f in 1..=cols {
+                            let frame_origin_x=ui.cursor().left();
+                            let (first_frame,last_frame)=timeline_visible_frame_range(
+                                ui.clip_rect(),frame_origin_x,cell_w,cols);
+                            ui.allocate_space(egui::vec2(first_frame as f32*cell_w,row_h));
+                            let mut exposure = layer.keyframes.iter()
+                                .filter(|(frame,_)| **frame<=first_frame)
+                                .max_by_key(|(frame,_)| **frame)
+                                .map(|(_,data)|data);
+                            for f in first_frame+1..=last_frame {
                                 let is_b = f > self.timeline_length;
                                 let key = layer.keyframes.get(&f);
                                 if key.is_some() { exposure = key; }
@@ -10161,6 +10217,8 @@ impl eframe::App for StickApp {
                                     });
                                 }
                             }
+                            ui.allocate_space(egui::vec2(
+                                (cols-last_frame) as f32*cell_w,row_h));
                         });
                     }
                     // Imported still images behave like editable timeline clips:
@@ -13100,6 +13158,16 @@ mod tool_discovery_tests {
         app.set_perspective_visible(false);
         assert!(!app.perspective_visible());
         assert!(app.project.layers[idx].locked);
+    }
+
+    #[test]
+    fn timeline_virtualization_tracks_the_horizontal_viewport() {
+        let clip=egui::Rect::from_min_max(egui::pos2(550.0,0.0),egui::pos2(650.0,40.0));
+        assert_eq!(timeline_visible_frame_range(clip,200.0,10.0,100),(34,46));
+        let beyond=egui::Rect::from_min_max(egui::pos2(2_000.0,0.0),egui::pos2(2_100.0,40.0));
+        assert_eq!(timeline_visible_frame_range(beyond,200.0,10.0,100),(100,100));
+        assert_eq!(timeline_visible_frame_range(clip,200.0,0.0,100),(0,100));
+        assert_eq!(timeline_visible_frame_range(clip,200.0,10.0,0),(0,0));
     }
 
     #[test]
