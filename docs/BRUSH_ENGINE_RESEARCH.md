@@ -62,8 +62,7 @@ What not to transplant now:
 | Krita .kpp / .bundle | Existing parser and resource resolution; some brush engines remain partial |
 | Clip Studio .sut / .sutg | Existing importer; unsupported vendor dynamics must be reported |
 | GIMP .gbr / .gih / .vbr | Existing native tip and generated-brush importers |
-| ProCraft .brush / .brushset | Current ZIP/embedded-tip recovery only; native dynamics and resource metadata are not yet preserved |
-| ProCraft .brushlibrary | Not yet supported as a native library container |
+| Procreate .brush / .brushset / .brushlibrary | Bounded NSKeyedArchiver adapter maps embedded shapes and selected settings; brush-library groups are flattened into brush names. This is not ProCraft's native engine and does not preserve every vendor dynamic |
 | PNG and other image tips | Raster stamp brushes |
 
 Future work should add explicit .brush, .brushset and .brushlibrary readers only after their archive/resource semantics and licensing are tested. The current .brush/.brushset route is a recovery importer, not a ProCraft-native parser. A successful file selection must never silently turn an unsupported preset into a generic round brush.
@@ -78,7 +77,7 @@ Future work should add explicit .brush, .brushset and .brushlibrary readers only
 
 ## Follow-up: keyed brush adapter
 
-An independently implemented, bounded NSKeyedArchiver reader using the Rust plist crate maps embedded shape, name, author, size, spacing, opacity, flow, basic pressure and orientation into Stick's stamp engine. Supports `.brush`, `.brushset` and nested `.brushlibrary` archives with embedded shapes. Library groups are represented in names, not yet a dedicated library UI; archive order is alphabetical. Original source is retained. Stock-only resources without embedded shape are rejected; the adapter does not execute archived classes or external engines. Grain, wet mix, dual brush, arbitrary pressure curves and exact proprietary rendering are not implemented. Archive count, metadata size and cumulative expanded bytes are bounded. Synthetic keyed-archive fixture covers mapped fields and missing-shape rejection.
+An independently implemented, bounded NSKeyedArchiver reader using the Rust plist crate maps embedded shape, name, author, size, spacing, opacity, flow, basic pressure and orientation into Stick's stamp engine. It supports `.brush`, `.brushset` and nested `.brushlibrary` archives with embedded shapes. Library groups are represented in names, not yet a dedicated library UI; archive order is alphabetical. Original source is retained. Stock-only resources without embedded shape are rejected; the adapter does not execute archived classes or external engines. Grain and dual brush resources are mapped where embedded data is present, but wet mix, arbitrary pressure curves and exact proprietary rendering are not implemented by this adapter. Archive count, metadata size and cumulative expanded bytes are bounded. Synthetic keyed-archive fixture covers mapped fields and missing-shape rejection.
 
 ## Follow-up: Photoshop ABR descriptors
 
