@@ -4158,12 +4158,12 @@ impl StickApp {
         let (stage_w,stage_h)=(self.project.width as f32,self.project.height as f32);
         let mirror_x=|source:&Stroke| {
             let mut s=source.clone();
-            for p in &mut s.points {p.x=stage_w-p.x;}
+            for p in &mut s.points {p.x=stage_w-p.x;p.pen=p.pen.and_then(|pose|pose.document_axes(0.0,1.0,true,false));}
             s
         };
         let mirror_y=|source:&Stroke| {
             let mut s=source.clone();
-            for p in &mut s.points {p.y=stage_h-p.y;}
+            for p in &mut s.points {p.y=stage_h-p.y;p.pen=p.pen.and_then(|pose|pose.document_axes(0.0,1.0,false,true));}
             s
         };
         let different=|a:&Stroke,b:&Stroke| a.points.iter().zip(&b.points)
@@ -11784,7 +11784,8 @@ impl eframe::App for StickApp {
                         for &pos in &contact.samples {
                             if on_canvas(pos) {
                                 let point = to_stage(pos);
-                                let pen=if vector{None}else{self.stylus_tracker.pose_for(pos,pixels_per_point)};
+                                let pen=if vector{None}else{self.stylus_tracker.pose_for(pos,pixels_per_point)
+                                    .and_then(|pose|pose.document_axes(sin_r,cos_r,fh,fv))};
                                 self.append_freehand_sample(point, previous, pressure, stabilization,pen);
                                 previous = Some(point);
                             }

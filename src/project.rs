@@ -192,6 +192,38 @@ impl PenPose{
         Self{tilt_x:lerp(a.tilt_x,b.tilt_x,false),tilt_y:lerp(a.tilt_y,b.tilt_y,false),
             rotation:lerp(a.rotation,b.rotation,true)}.normalized()
     }
+    /// Convert screen-space tilt slopes to document axes. Rotation is used
+    /// by the stamp engine as an additive angle, so only reflections reverse
+    /// its handedness. Do not invent an axis missing from a device sample.
+    pub fn document_axes(self,sin:f32,cos:f32,flip_x:bool,flip_y:bool)->Option<Self>{
+        let mut p=self.normalized()?;
+        if !sin.is_finite()||!cos.is_finite(){return None;}
+        let slope=|v:Option<f32>|v.map(|v|v.clamp(-89.999,89.999).to_radians().tan());
+        let combine=|a:Option<f32>,ka:f32,b:Option<f32>,kb:f32|->Option<f32>{
+            let term=|v:Option<f32>,k:f32|if k.abs()<1e-6{Some(0.0)}else{v.map(|v|v*k)};
+            Some((term(a,ka)?+term(b,kb)?).atan().to_degrees())
+        };
+        if sin.abs()<1e-6&&(cos-1.0).abs()<1e-6{
+            // Preserve exact sensor angles in the common unrotated view.
+            if flip_x{p.tilt_x=p.tilt_x.map(|v|-v);}
+            if flip_y{p.tilt_y=p.tilt_y.map(|v|-v);}
+        }else{
+            let x=slope(p.tilt_x);let y=slope(p.tilt_y);
+            let sx=if flip_x{-1.0}else{1.0};let sy=if flip_y{-1.0}else{1.0};
+            p.tilt_x=combine(x,cos*sx,y,sin*sx);
+            p.tilt_y=combine(x,-sin*sy,y,cos*sy);
+        }
+        if flip_x!=flip_y{p.rotation=p.rotation.map(|v|(-v).rem_euclid(360.0));}
+        p.normalized()
+    }
+    /// Direction of the projected tilt in document XY, in radians. Vertical
+    /// pens and incomplete samples have no meaningful azimuth.
+    pub fn tilt_azimuth(self)->Option<f32>{
+        let p=self.normalized()?;
+        let x=p.tilt_x?.clamp(-89.999,89.999).to_radians().tan();
+        let y=p.tilt_y?.clamp(-89.999,89.999).to_radians().tan();
+        (x.hypot(y)>1e-4).then_some(y.atan2(x))
+    }
     /// Polar inclination from both tilt components, as a unit fraction of
     /// 90 degrees. Missing either axis leaves the tilt response neutral.
     pub fn tilt_fraction(self)->Option<f32>{
@@ -1156,6 +1188,26 @@ mod brush_tip_compat_tests {
         assert_eq!(serde_json::from_str::<StrokePoint>(&serde_json::to_string(&point).unwrap()).unwrap(),point);
         assert!(PenPose{tilt_x:Some(91.0),..Default::default()}.normalized().is_none());
         assert!(PenPose::interpolate(None,Some(a),0.0).is_none());
+    }
+
+    #[test]
+    fn document_pen_axes_handle_view_rotation_reflection_and_missing_channels(){
+        let pose=PenPose{tilt_x:Some(45.0),tilt_y:Some(0.0),rotation:Some(30.0)};
+        let rotated=pose.document_axes(1.0,0.0,false,false).unwrap();
+        assert!(rotated.tilt_x.unwrap().abs()<1e-4);
+        assert!((rotated.tilt_y.unwrap()+45.0).abs()<1e-4);
+        assert!((rotated.tilt_fraction().unwrap()-pose.tilt_fraction().unwrap()).abs()<1e-5);
+        assert!((rotated.tilt_azimuth().unwrap()+std::f32::consts::FRAC_PI_2).abs()<1e-5);
+        let mirrored=pose.document_axes(0.0,1.0,true,false).unwrap();
+        assert_eq!(mirrored.tilt_x,Some(-45.0));assert_eq!(mirrored.rotation,Some(330.0));
+        let restored=mirrored.document_axes(0.0,1.0,true,false).unwrap();
+        assert_eq!(restored,pose);
+        let partial=PenPose{tilt_x:Some(20.0),..Default::default()};
+        let quarter=partial.document_axes(1.0,0.0,false,false).unwrap();
+        assert!(quarter.tilt_x.is_none());assert!((quarter.tilt_y.unwrap()+20.0).abs()<1e-4);
+        assert!(quarter.tilt_azimuth().is_none());
+        assert!(partial.document_axes(0.70710677,0.70710677,false,false).is_none());
+        assert!(PenPose{tilt_x:Some(0.0),tilt_y:Some(0.0),rotation:None}.tilt_azimuth().is_none());
     }
 
     #[test]

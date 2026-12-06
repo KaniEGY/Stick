@@ -136,6 +136,9 @@ impl BrushStudio{
                         slider(ui,&mut d.tilt_size,0.0..=1.0,tr(lang,"Size growth with tilt","زيادة الحجم مع الميل"));
                         slider(ui,&mut d.tilt_roundness,0.0..=1.0,tr(lang,"Flatten tip with tilt","تسطيح الرأس مع الميل"));
                         ui.checkbox(&mut d.barrel_rotation,tr(lang,"Add barrel rotation","إضافة دوران القلم"));
+                        ui.checkbox(&mut d.tilt_direction,tr(lang,"Follow pen tilt direction","اتبع اتجاه ميل القلم"));
+                        ui.small(tr(lang,"Measured tilt direction overrides stroke direction when available.",
+                            "اتجاه الميل المقاس يحل محل اتجاه الضربة عند توفره."));
                         ui.small(tr(lang,"Requires real Windows Ink pose. Mouse and missing channels remain neutral.",
                             "يتطلب بيانات ميل ودوران حقيقية من Windows Ink. الماوس والبيانات غير المتاحة بدون تأثير."));
                     });

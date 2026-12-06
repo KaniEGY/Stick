@@ -496,6 +496,7 @@ pub struct PrimaryDynamics{
     pub tilt_size:f32,
     pub tilt_roundness:f32,
     pub barrel_rotation:bool,
+    pub tilt_direction:bool,
     pub initial_direction:bool,
     pub direction_smoothing:f32,
     pub fade_distance:f32,
@@ -521,7 +522,7 @@ pub struct PrimaryDynamics{
 }
 impl Default for PrimaryDynamics{
     fn default()->Self{
-        Self{tilt_size:0.0,tilt_roundness:0.0,barrel_rotation:false,initial_direction:false,direction_smoothing:0.0,fade_distance:0.0,fade_size:0.0,fade_flow:0.0,
+        Self{tilt_size:0.0,tilt_roundness:0.0,barrel_rotation:false,tilt_direction:false,initial_direction:false,direction_smoothing:0.0,fade_distance:0.0,fade_size:0.0,fade_flow:0.0,
             opacity_jitter:0.0,opacity_min:0.0,flow_jitter:0.0,flow_min:0.0,
             flow_pressure:false,roundness_jitter:0.0,roundness_min:0.05,roundness_pressure:false,
             size_jitter:0.0,angle_jitter:0.0,scatter_count:1,count_jitter:0.0,
@@ -1571,7 +1572,10 @@ fn emit_primary_dynamic_stamps(stroke:&Stroke,brush:&RuntimeBrush,d:&PrimaryDyna
         let first=*initial.get_or_insert(direction);
         let filtered_direction=filtered.map_or(direction,|angle|smooth_direction(angle,direction,distance-previous_distance,d.direction_smoothing));
         filtered=Some(filtered_direction);previous_distance=distance;
-        let orientation=if d.initial_direction{first}else if brush.meta.follow_stroke{filtered_direction}else{0.0};
+        let path_orientation=if d.initial_direction{first}else if brush.meta.follow_stroke{filtered_direction}else{0.0};
+        let orientation=if d.tilt_direction{
+            pose.and_then(crate::project::PenPose::tilt_azimuth).unwrap_or(path_orientation)
+        }else{path_orientation};
         let (fade_size,fade_flow)=d.fade_factors(distance);
         let p=(2.0*dab.radius/stroke.base_width.max(0.001)).clamp(0.0,1.5);
         let (size_p,opacity_p)=brush.meta.pressure_curves.response(p);
@@ -4572,6 +4576,23 @@ mod dual_tests{
         assert!(pen[0].along[0].abs()<1e-5);
         assert!(pen[0].along[1]>mouse[0].along[0]);
         assert!(pen[0].across[0].abs()<mouse[0].across[1].abs());
+    }
+    #[test]
+    fn tilt_direction_uses_measured_azimuth_with_neutral_fallback(){
+        let mut meta=dual_test_meta(1.0);meta.dual=None;meta.follow_stroke=false;meta.angle_deg=0.0;
+        meta.primary_dynamics=PrimaryDynamics{tilt_direction:true,..Default::default()};
+        let brush=RuntimeBrush{fixed_grain:None,dual_tip:None,meta,tips:vec![Arc::new(round_tip(24,0.9))],icon:None,hokusai:None};
+        let mut stroke=dual_test_stroke();
+        let mut first=None;emit_stamps(&stroke,&brush,None,|s|{if first.is_none(){first=Some(s);}});
+        let mouse=first.unwrap();
+        for p in &mut stroke.points{
+            p.pen=Some(crate::project::PenPose{tilt_x:Some(0.0),tilt_y:Some(45.0),rotation:None});
+        }
+        let mut first=None;emit_stamps(&stroke,&brush,None,|s|{if first.is_none(){first=Some(s);}});
+        let pen=first.unwrap();
+        assert!(mouse.along[0]>0.0&&mouse.along[1].abs()<1e-5);
+        assert!(pen.along[0].abs()<1e-5&&pen.along[1]>0.0);
+        assert!((pen.along[1]-mouse.along[0]).abs()<1e-5);
     }
     #[test]
     fn distance_fade_and_initial_direction_apply_to_actual_stamps(){
