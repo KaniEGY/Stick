@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use std::thread;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -86,6 +86,8 @@ impl ImageExportFormat {
 const MAX_FFMPEG_ARCHIVE_BYTES: usize = 180 * 1024 * 1024;
 const MAX_FFMPEG_STDERR_CAPTURE_BYTES: usize = 256 * 1024;
 const FFMPEG_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const FFMPEG_FRAME_EXTRACT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const FFMPEG_EXPORT_FINALIZE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MAX_FFMPEG_EXE_BYTES: u64 = 350 * 1024 * 1024;
 const MAX_FFMPEG_ZIP_ENTRIES: usize = 20_000;
 
@@ -114,6 +116,26 @@ fn read_capped_and_drain<R:Read>(mut reader:R,limit:usize)->Vec<u8>{
         }
     }
     retained
+}
+
+fn wait_child_with_timeout(child:&mut Child,timeout:Duration,label:&str)->Result<ExitStatus,String>{
+    let deadline=Instant::now()+timeout;
+    loop{
+        match child.try_wait(){
+            Ok(Some(status))=>return Ok(status),
+            Ok(None) if Instant::now()<deadline=>thread::sleep(Duration::from_millis(50)),
+            Ok(None)=>{
+                let _=child.kill();
+                let _=child.wait();
+                return Err(format!("{label} exceeded its time limit."));
+            }
+            Err(error)=>{
+                let _=child.kill();
+                let _=child.wait();
+                return Err(format!("{label} could not be monitored: {error}"));
+            }
+        }
+    }
 }
 
 fn ffmpeg_on_path_responds()->bool{
@@ -1006,7 +1028,9 @@ pub fn export_video_multi_format(
     })();
     drop(stdin);
     if write_result.is_err() { let _ = child.kill(); }
-    let status = child.wait().map_err(|e| format!("FFmpeg wait error: {e}"))?;
+    let status = wait_child_with_timeout(
+        &mut child,FFMPEG_EXPORT_FINALIZE_TIMEOUT,"FFmpeg export finalization"
+    ).map_err(|e|format!("FFmpeg wait error: {e}"))?;
     let stderr = stderr_reader.join().unwrap_or_default();
     if !status.success() {
         let detail = String::from_utf8_lossy(&stderr);
@@ -1049,12 +1073,25 @@ pub fn extract_video_frames(video_path: &Path, fps: u32, max_frames: usize) -> R
         let pattern = out_dir.join("vid_%08d.png");
         let mut command=Command::new(&ffmpeg_bin);
         hide_ffmpeg_console(&mut command);
-        let status = command.args(["-y", "-i"]).arg(video_path)
+        command.args(["-hide_banner","-loglevel","error","-nostats","-nostdin","-y","-i"])
+            .arg(video_path)
             .args(["-vf", &format!("fps={}", fps.max(1)), "-frames:v",
                 &max_frames.saturating_add(1).to_string()])
             .arg(&pattern)
-            .status().map_err(|e| format!("Failed to execute FFmpeg: {e}"))?;
-        if !status.success() { return Err("Failed to extract video frames.".into()); }
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut child=command.spawn().map_err(|e|format!("Failed to execute FFmpeg: {e}"))?;
+        let stderr=child.stderr.take().ok_or("FFmpeg stderr unavailable")?;
+        let stderr_reader=thread::spawn(move||read_capped_and_drain(stderr,MAX_FFMPEG_STDERR_CAPTURE_BYTES));
+        let status=wait_child_with_timeout(&mut child,FFMPEG_FRAME_EXTRACT_TIMEOUT,"FFmpeg video import")?;
+        let stderr=stderr_reader.join().unwrap_or_default();
+        if !status.success(){
+            let detail=String::from_utf8_lossy(&stderr);
+            return Err(if detail.trim().is_empty(){
+                "Failed to extract video frames.".into()
+            }else{
+                format!("Failed to extract video frames: {}",detail.trim())
+            });
+        }
         let mut files: Vec<PathBuf> = fs::read_dir(&out_dir)
             .map_err(|e| e.to_string())?
             .filter_map(|e| e.ok().map(|entry| entry.path()))
