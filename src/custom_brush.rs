@@ -4,7 +4,7 @@
 //! The original file is kept beside the normalized tip(s) so future versions
 //! can improve the mapping without making users re-import their libraries.
 
-use crate::brush_engine::{visit_pressure_dabs_spaced_dense, visit_pressure_dabs_spaced_dense_bounded};
+use crate::brush_engine::{visit_pressure_dabs_spaced_dense, visit_pressure_dabs_spaced_dense_bounded,visit_pressure_dabs_with_travel};
 use crate::project::Stroke;
 use base64::Engine;
 use eframe::egui;
@@ -493,6 +493,11 @@ impl PressureCurves{
 #[derive(Serialize,Deserialize,Clone,Debug,PartialEq)]
 #[serde(default)]
 pub struct PrimaryDynamics{
+    pub initial_direction:bool,
+    pub direction_smoothing:f32,
+    pub fade_distance:f32,
+    pub fade_size:f32,
+    pub fade_flow:f32,
     pub opacity_jitter:f32,
     pub opacity_min:f32,
     pub flow_jitter:f32,
@@ -513,7 +518,8 @@ pub struct PrimaryDynamics{
 }
 impl Default for PrimaryDynamics{
     fn default()->Self{
-        Self{opacity_jitter:0.0,opacity_min:0.0,flow_jitter:0.0,flow_min:0.0,
+        Self{initial_direction:false,direction_smoothing:0.0,fade_distance:0.0,fade_size:0.0,fade_flow:0.0,
+            opacity_jitter:0.0,opacity_min:0.0,flow_jitter:0.0,flow_min:0.0,
             flow_pressure:false,roundness_jitter:0.0,roundness_min:0.05,roundness_pressure:false,
             size_jitter:0.0,angle_jitter:0.0,scatter_count:1,count_jitter:0.0,
             scatter_both_axes:false,scatter_pressure:false,count_pressure:false,flip_x:false,flip_y:false}
@@ -522,6 +528,10 @@ impl Default for PrimaryDynamics{
 impl PrimaryDynamics{
     fn normalized(mut self)->Self{
         let clamp=|v:f32,max:f32|if v.is_finite(){v.clamp(0.0,max)}else{0.0};
+        self.direction_smoothing=clamp(self.direction_smoothing,1000.0);
+        self.fade_distance=clamp(self.fade_distance,100_000.0);
+        self.fade_size=clamp(self.fade_size,1.0);
+        self.fade_flow=clamp(self.fade_flow,1.0);
         self.opacity_jitter=clamp(self.opacity_jitter,1.0);
         self.opacity_min=clamp(self.opacity_min,1.0);
         self.flow_jitter=clamp(self.flow_jitter,1.0);
@@ -533,6 +543,10 @@ impl PrimaryDynamics{
         self.count_jitter=clamp(self.count_jitter,1.0);
         self.scatter_count=self.scatter_count.clamp(1,16);
         self
+    }
+    fn fade_factors(&self,distance:f64)->(f32,f32){
+        let progress=if self.fade_distance>0.0{(distance/f64::from(self.fade_distance)).clamp(0.0,1.0) as f32}else{0.0};
+        (1.0-self.fade_size*progress,1.0-self.fade_flow*progress)
     }
     // A minimum is a lower bound on the random reduction, never an
     // instruction to increase an already lower pressure-controlled value.
@@ -1519,6 +1533,12 @@ fn emit_stamps(stroke:&Stroke,brush:&RuntimeBrush,live_budget:Option<usize>,mut 
     }
 }
 
+fn smooth_direction(previous:f32,target:f32,travel:f64,length:f32)->f32{
+    if length<=0.0{return target;}
+    let delta=(target-previous+std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)-std::f32::consts::PI;
+    let weight=1.0-(-travel.max(0.0)/f64::from(length)).exp() as f32;
+    previous+delta*weight
+}
 const MAX_PRIMARY_EXPORT_STAMPS:usize=64_000;
 fn emit_primary_dynamic_stamps(stroke:&Stroke,brush:&RuntimeBrush,d:&PrimaryDynamics,
     live_budget:Option<usize>,mut emit:impl FnMut(Stamp)){
@@ -1534,7 +1554,16 @@ fn emit_primary_dynamic_stamps(stroke:&Stroke,brush:&RuntimeBrush,d:&PrimaryDyna
     let centers=(budget/copies).max(2);
     let seed=hash_id(&stroke_cache_token(stroke)).wrapping_add(hash_id(&brush.meta.id));
     let mut ordinal=0u32;let mut emitted=0usize;
-    visit_pressure_dabs_spaced_dense_bounded(&stroke.points,stroke.base_width,ratio,centers,|dab,[dx,dy]|{
+    let mut initial=None;
+    let mut filtered=None;
+    let mut previous_distance=0.0_f64;
+    visit_pressure_dabs_with_travel(&stroke.points,stroke.base_width,ratio,centers,|dab,[dx,dy],distance|{
+        let direction=dy.atan2(dx);
+        let first=*initial.get_or_insert(direction);
+        let filtered_direction=filtered.map_or(direction,|angle|smooth_direction(angle,direction,distance-previous_distance,d.direction_smoothing));
+        filtered=Some(filtered_direction);previous_distance=distance;
+        let orientation=if d.initial_direction{first}else if brush.meta.follow_stroke{filtered_direction}else{0.0};
+        let (fade_size,fade_flow)=d.fade_factors(distance);
         let p=(2.0*dab.radius/stroke.base_width.max(0.001)).clamp(0.0,1.5);
         let (size_p,opacity_p)=brush.meta.pressure_curves.response(p);
         let r=(stroke.base_width*0.5*((1.0-brush.meta.size_pressure)+brush.meta.size_pressure*size_p)*brush.meta.tip_scale).max(0.25);
@@ -1556,10 +1585,9 @@ fn emit_primary_dynamic_stamps(stroke:&Stroke,brush:&RuntimeBrush,d:&PrimaryDyna
                     x-=dy*offset;y+=dx*offset;
                 }
             }
-            let angle=brush.meta.angle_deg.to_radians()+
-                if brush.meta.follow_stroke{dy.atan2(dx)}else{0.0};
+            let angle=brush.meta.angle_deg.to_radians()+orientation;
             let (sin,cos)=(angle+((noise(31)*2.0-1.0)*d.angle_jitter).to_radians()).sin_cos();
-            let size=(r*(1.0+(noise(67)*2.0-1.0)*d.size_jitter)).max(0.25);
+            let size=(r*fade_size*(1.0+(noise(67)*2.0-1.0)*d.size_jitter)).max(0.25);
             let idx=if brush.meta.random_tip{
                 (noise(97)*brush.tips.len() as f32).floor() as usize%brush.tips.len()
             }else{emitted%brush.tips.len()};
@@ -1567,7 +1595,7 @@ fn emit_primary_dynamic_stamps(stroke:&Stroke,brush:&RuntimeBrush,d:&PrimaryDyna
             let hw=size*tip.width as f32/max_side*if d.flip_x&&noise(79)<0.5{-1.0}else{1.0};
             let hh=size*tip.height as f32/max_side*d.roundness_factor(overall_pressure,noise(101))*
                 if d.flip_y&&noise(83)<0.5{-1.0}else{1.0};
-            let flow=brush.meta.flow*d.transfer_factor(opacity_response,overall_pressure,noise(103),noise(107));
+            let flow=brush.meta.flow*fade_flow*d.transfer_factor(opacity_response,overall_pressure,noise(103),noise(107));
             emit(Stamp{center:[x,y],along:[cos*hw,sin*hw],across:[-sin*hh,cos*hh],flow,pressure:overall_pressure,tip_index:idx,is_dual:false});
             emitted+=1;
         }
@@ -4521,6 +4549,30 @@ mod dual_tests{
         let d=PrimaryDynamics{size_jitter:0.4,angle_jitter:45.0,scatter_count:4,count_pressure:true,flip_x:true,..Default::default()};
         assert_eq!(serde_json::from_str::<PrimaryDynamics>(&serde_json::to_string(&d).unwrap()).unwrap(),d);
         assert_eq!(d.count(0.0,7,0),1);assert_eq!(d.count(1.0,7,0),4);
+    }
+    #[test]
+    fn distance_fade_and_initial_direction_apply_to_actual_stamps(){
+        let mut meta=dual_test_meta(1.0);meta.dual=None;meta.follow_stroke=true;meta.angle_deg=0.0;
+        meta.primary_dynamics=PrimaryDynamics{initial_direction:true,fade_distance:80.0,
+            fade_size:0.75,fade_flow:1.0,..Default::default()};
+        let mut stroke=dual_test_stroke();
+        stroke.points[1].x=50.0;
+        stroke.points.push(crate::project::StrokePoint{x:50.0,y:60.0,pressure:1.0});
+        let mut brush=RuntimeBrush{fixed_grain:None,dual_tip:None,meta,tips:vec![Arc::new(round_tip(24,0.9))],icon:None,hokusai:None};
+        let mut stamps=Vec::new();emit_stamps(&stroke,&brush,Some(8000),|s|stamps.push(s));
+        assert!(stamps.len()>2);
+        let first=stamps.first().unwrap();let last=stamps.last().unwrap();
+        assert!(first.along[1].abs()<1e-5&&last.along[1].abs()<1e-5);
+        assert!(last.along[0].abs()<first.along[0].abs());
+        assert_eq!(last.flow,0.0);
+        brush.meta.primary_dynamics.initial_direction=false;
+        let mut last=None;emit_stamps(&stroke,&brush,Some(8000),|s|last=Some(s));
+        let last=last.unwrap();
+        assert!(last.along[0].abs()<1e-5&&last.along[1]>0.0);
+        let a=179.0_f32.to_radians();let b=(-179.0_f32).to_radians();
+        assert!((smooth_direction(a,b,10.0,10.0)-a).abs()<3.0_f32.to_radians());
+        assert_eq!(smooth_direction(a,b,10.0,0.0),b);
+        assert_eq!(PrimaryDynamics::default().fade_factors(10_000.0),(1.0,1.0));
     }
     #[test]
     fn primary_stamp_count_and_jitter_are_deterministic_and_bounded(){

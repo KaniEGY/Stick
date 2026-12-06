@@ -474,10 +474,10 @@ pub fn visit_pressure_dabs_spaced(
     points: &[StrokePoint],
     width: f32,
     spacing_radius_ratio: f32,
-    paint: impl FnMut(BrushDab, [f32; 2]),
+    mut paint: impl FnMut(BrushDab, [f32; 2]),
 ) {
     visit_pressure_dabs_spaced_impl(
-        points,width,spacing_radius_ratio,0.12,MAX_DABS_PER_STROKE,paint);
+        points,width,spacing_radius_ratio,0.12,MAX_DABS_PER_STROKE,|dab,dir,_|paint(dab,dir));
 }
 
 /// Extra-dense sampler for imported continuous brush engines. It keeps the
@@ -487,10 +487,10 @@ pub fn visit_pressure_dabs_spaced_dense(
     points: &[StrokePoint],
     width: f32,
     spacing_radius_ratio: f32,
-    paint: impl FnMut(BrushDab, [f32; 2]),
+    mut paint: impl FnMut(BrushDab, [f32; 2]),
 ) {
     visit_pressure_dabs_spaced_impl(
-        points,width,spacing_radius_ratio,0.02,MAX_DABS_PER_STROKE,paint);
+        points,width,spacing_radius_ratio,0.02,MAX_DABS_PER_STROKE,|dab,dir,_|paint(dab,dir));
 }
 
 /// Live imported-brush preview can use a smaller geometry budget than export.
@@ -501,11 +501,19 @@ pub fn visit_pressure_dabs_spaced_dense_bounded(
     width: f32,
     spacing_radius_ratio: f32,
     max_dabs: usize,
-    paint: impl FnMut(BrushDab, [f32; 2]),
+    mut paint: impl FnMut(BrushDab, [f32; 2]),
 ) {
     visit_pressure_dabs_spaced_impl(
         points,width,spacing_radius_ratio,0.02,
-        max_dabs.clamp(2,MAX_DABS_PER_STROKE),paint);
+        max_dabs.clamp(2,MAX_DABS_PER_STROKE),|dab,dir,_|paint(dab,dir));
+}
+
+/// Distance along the original path, not the count of input events.
+pub fn visit_pressure_dabs_with_travel(
+    points:&[StrokePoint],width:f32,ratio:f32,max_dabs:usize,
+    paint:impl FnMut(BrushDab,[f32;2],f64),
+){
+    visit_pressure_dabs_spaced_impl(points,width,ratio,0.02,max_dabs.clamp(2,MAX_DABS_PER_STROKE),paint);
 }
 
 fn visit_pressure_dabs_spaced_impl(
@@ -514,7 +522,7 @@ fn visit_pressure_dabs_spaced_impl(
     spacing_radius_ratio: f32,
     minimum_ratio: f32,
     max_dabs: usize,
-    mut paint: impl FnMut(BrushDab, [f32; 2]),
+    mut paint: impl FnMut(BrushDab, [f32; 2],f64),
 ) {
     if !width.is_finite() || width <= 0.0 {
         return;
@@ -542,6 +550,7 @@ fn visit_pressure_dabs_spaced_impl(
     let mut started = false;
     let mut remaining = spacing(last_dab);
     let mut count = 0;
+    let mut traveled=0.0_f64;
     for next in path {
         let len = length(previous, next);
         if len > 0.0 {
@@ -549,7 +558,7 @@ fn visit_pressure_dabs_spaced_impl(
             let dy = f64::from(next.y) - f64::from(previous.y);
             direction = [(dx / len) as f32, (dy / len) as f32];
             if !started {
-                paint(last_dab, direction);
+                paint(last_dab, direction,0.0);
                 started = true;
                 count += 1;
             }
@@ -561,16 +570,17 @@ fn visit_pressure_dabs_spaced_impl(
                     pressure: previous.pressure + (next.pressure - previous.pressure) * t as f32,
                 };
                 last_dab = dab_for(&sample, width);
-                paint(last_dab, direction);
+                paint(last_dab, direction,traveled+remaining);
                 count += 1;
                 remaining += spacing(last_dab);
             }
             remaining -= len;
+            traveled+=len;
         }
         previous = next;
     }
     if !started || (last_dab.x - previous.x).hypot(last_dab.y - previous.y) > 0.01 {
-        paint(dab_for(previous, width), direction);
+        paint(dab_for(previous, width), direction,traveled);
     }
 }
 
@@ -604,6 +614,17 @@ mod tests {
         assert_eq!(dab_polygon(BrushTipShape::WideRectangle, d).len(), 4);
     }
 
+    #[test]
+    fn path_travel_is_monotonic_and_preserves_bent_distance(){
+        let points=[point(0.0,0.0,1.0),point(30.0,0.0,1.0),point(30.0,40.0,1.0)];
+        for budget in [2,8,100]{
+            let mut distances=Vec::new();
+            visit_pressure_dabs_with_travel(&points,10.0,0.2,budget,|_,_,distance|distances.push(distance));
+            assert_eq!(distances[0],0.0);
+            assert!((distances.last().unwrap()-70.0).abs()<1e-6);
+            assert!(distances.windows(2).all(|pair|pair[0]<=pair[1]));
+        }
+    }
     #[test]
     fn gpen_single_tap_generates_a_visible_dab() {
         let dabs = sample_pressure_dabs(&[point(4.0, 8.0, 0.5)], 10.0);

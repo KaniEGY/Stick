@@ -131,6 +131,16 @@ impl BrushStudio{
                         ui.checkbox(&mut d.flip_x,tr(lang,"Random horizontal flip","قلب أفقي عشوائي"));
                         ui.checkbox(&mut d.flip_y,tr(lang,"Random vertical flip","قلب رأسي عشوائي"));
                     });
+                    ui.collapsing(tr(lang,"Stroke direction and distance","اتجاه الضربة والمسافة"),|ui|{
+                        let d=&mut self.edited.primary_dynamics;
+                        ui.checkbox(&mut d.initial_direction,tr(lang,"Lock to initial stroke direction","ثبّت اتجاه بداية الضربة"));
+                        slider(ui,&mut d.direction_smoothing,0.0..=1000.0,tr(lang,"Direction smoothing (px)","تنعيم الاتجاه بالبكسل"));
+                        slider(ui,&mut d.fade_distance,0.0..=100_000.0,tr(lang,"Fade distance (px)","مسافة التلاشي بالبكسل"));
+                        slider(ui,&mut d.fade_size,0.0..=1.0,tr(lang,"Size fade amount","مقدار تلاشي الحجم"));
+                        slider(ui,&mut d.fade_flow,0.0..=1.0,tr(lang,"Flow fade amount","مقدار تلاشي الحبر"));
+                        ui.small(tr(lang,"Smoothing applies when Follow stroke is enabled. Zero fade distance disables fading.",
+                            "التنعيم يعمل مع تتبع اتجاه الضربة. مسافة تلاشي صفر تعطل التلاشي."));
+                    });
                     ui.collapsing(tr(lang,"Transfer and roundness","تدفق الحبر والاستدارة"),|ui|{
                         let d=&mut self.edited.primary_dynamics;
                         slider(ui,&mut d.opacity_jitter,0.0..=1.0,tr(lang,"Opacity jitter","عشوائية الشفافية"));
