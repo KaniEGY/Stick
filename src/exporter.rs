@@ -1090,10 +1090,20 @@ fn validated_video_import_dir(frames:&[PathBuf])->Option<PathBuf>{
         .unwrap_or_else(std::env::temp_dir).join("Stick").join("ImportedVideo");
     let root=fs::canonicalize(root).ok()?;
     let directory=fs::canonicalize(parent).ok()?;
-    if directory.starts_with(&root)&&directory.parent()==Some(root.as_path())&&
-        directory.file_name().and_then(|name|name.to_str()).is_some_and(|name|name.starts_with("video_")){
-        Some(directory)
-    }else{None}
+    if !directory.starts_with(&root)||directory.parent()!=Some(root.as_path())||
+        !directory.file_name().and_then(|name|name.to_str()).is_some_and(|name|name.starts_with("video_")){
+        return None;
+    }
+    // Do not recursively delete a directory if anything other than generated
+    // frame files has appeared inside it.
+    for entry in fs::read_dir(&directory).ok()?{
+        let entry=entry.ok()?;
+        if !entry.file_type().ok()?.is_file()||
+            !entry.file_name().to_str().is_some_and(is_generated_video_frame_name){
+            return None;
+        }
+    }
+    Some(directory)
 }
 
 /// Remove selected generated frames without touching the frames retained by a partial import.
