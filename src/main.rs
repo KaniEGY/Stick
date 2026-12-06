@@ -135,6 +135,14 @@ enum ExportTaskState {
     Failed(String),
 }
 
+#[derive(Clone, PartialEq)]
+enum VideoImportTaskState {
+    Idle,
+    Running,
+    Ready(Arc<Vec<PathBuf>>),
+    Failed(String),
+}
+
 #[derive(Clone, Copy)]
 enum SfxType {
     UiClick,
@@ -2203,6 +2211,7 @@ struct StickApp {
     selected_export_format: VideoExportFormat,
     selected_image_format: ImageExportFormat,
     export_task_state: Arc<Mutex<ExportTaskState>>,
+    video_import_task_state: Arc<Mutex<VideoImportTaskState>>,
     text_input_buf: String,
     text_font_size: f32,
     pending_text_pos: egui::Pos2,
@@ -2436,6 +2445,7 @@ impl StickApp {
             selected_export_format: VideoExportFormat::GifInstant,
             selected_image_format: ImageExportFormat::PngTransparent,
             export_task_state: Arc::new(Mutex::new(ExportTaskState::Idle)),
+            video_import_task_state: Arc::new(Mutex::new(VideoImportTaskState::Idle)),
             text_input_buf: String::new(),
             text_font_size: 36.0,
             pending_text_pos: egui::pos2(200.0, 200.0),
@@ -5328,43 +5338,161 @@ impl StickApp {
         }
     }
 
-    fn import_video_dialog(&mut self) {
-        if let Some(path) = rfd::FileDialog::new().add_filter("Videos", &["mp4", "mov", "avi", "mkv", "webm"]).pick_file() {
-            let available = timeline_ops::MAX_TIMELINE_FRAMES.saturating_sub(self.current_frame).saturating_add(1);
-            let frames = match exporter::extract_video_frames(&path, self.project.fps, available) {
-                Ok(frames) => frames,
-                Err(err) => {
-                    self.project_notice_title = tr(self.config.lang,"Video import failed","تعذر استيراد الفيديو").to_string();
-                    self.project_notice_body = err;
-                    self.show_project_notice = true;
-                    return;
-                }
+    fn start_background_video_import(&mut self,path:PathBuf,ctx:egui::Context){
+        let available=timeline_ops::MAX_TIMELINE_FRAMES.saturating_sub(self.current_frame).saturating_add(1);
+        if available==0{
+            self.project_notice_title=tr(self.config.lang,"Video import failed","تعذر استيراد الفيديو").to_string();
+            self.project_notice_body=tr(self.config.lang,"The timeline has no remaining frame capacity.","لا توجد مساحة إطارات متبقية في الخط الزمني.").to_string();
+            self.show_project_notice=true;
+            return;
+        }
+        let fps=self.project.fps.max(1);
+        let state_arc=Arc::clone(&self.video_import_task_state);
+        *state_arc.lock().unwrap_or_else(|poison|poison.into_inner())=VideoImportTaskState::Running;
+        std::thread::spawn(move||{
+            let result=exporter::extract_video_frames(&path,fps,available);
+            let mut state=state_arc.lock().unwrap_or_else(|poison|poison.into_inner());
+            *state=match result{
+                Ok(frames)=>VideoImportTaskState::Ready(Arc::new(frames)),
+                Err(error)=>VideoImportTaskState::Failed(error),
             };
-            {
-                self.save_undo_state();
-                let needed_len = self.current_frame + frames.len().saturating_sub(1);
-                if needed_len > self.timeline_length {
-                    self.timeline_length = needed_len;
-                    self.project.total_frames = needed_len;
+            ctx.request_repaint();
+        });
+    }
+
+    fn apply_imported_video_frames(&mut self,frames:&[PathBuf]){
+        if frames.is_empty(){
+            self.project_notice_title=tr(self.config.lang,"Video import failed","تعذر استيراد الفيديو").to_string();
+            self.project_notice_body=tr(self.config.lang,"FFmpeg did not produce any frames.","لم ينتج FFmpeg أي إطارات.").to_string();
+            self.show_project_notice=true;
+            return;
+        }
+        let available=timeline_ops::MAX_TIMELINE_FRAMES.saturating_sub(self.current_frame).saturating_add(1);
+        let count=frames.len().min(available);
+        if count==0{
+            self.project_notice_title=tr(self.config.lang,"Video import failed","تعذر استيراد الفيديو").to_string();
+            self.project_notice_body=tr(self.config.lang,"The timeline has no remaining frame capacity.","لا توجد مساحة إطارات متبقية في الخط الزمني.").to_string();
+            self.show_project_notice=true;
+            return;
+        }
+        self.save_undo_state();
+        let needed_len=self.current_frame.saturating_add(count.saturating_sub(1));
+        if needed_len>self.timeline_length{
+            self.timeline_length=needed_len;
+            self.project.total_frames=needed_len;
+        }
+        let mut keyframes=HashMap::new();
+        for (index,path) in frames.iter().take(count).enumerate(){
+            let mut frame=FrameData::default();
+            frame.media_items.push(MediaItem{
+                path:path.to_string_lossy().to_string(),media_type:MediaType::VideoFrame,
+                x:0.0,y:0.0,width:self.project.width as f32,height:self.project.height as f32,
+                rotation_deg:0.0,flip_h:false,flip_v:false,
+            });
+            keyframes.insert(self.current_frame+index,frame);
+        }
+        self.advanced_selected_cels.clear();
+        self.project.layers.insert(0,Layer{
+            name:"Video_Layer".to_string(),visible:true,locked:false,is_guide:false,is_pose_rig:false,
+            background:None,is_reference:false,xp_first_paint_rewarded:false,opacity:1.0,
+            effect:LayerEffectPreset::None,keyframes,
+        });
+        self.active_layer_idx=0;
+        self.clear_cel_selection();
+        self.selected_media_idx=Some(0);
+        self.selected_audio_idx=None;
+        self.right_panel_tab=2;
+        self.config.show_right_dock=true;
+        self.active_tool_ui=ActiveToolUI::FreeTransform;
+        self.has_unsaved_changes=true;
+        self.play_sfx(SfxType::NewFrame);
+        if count<frames.len(){
+            self.project_notice_title=tr(self.config.lang,"Video partially imported","تم استيراد جزء من الفيديو").to_string();
+            self.project_notice_body=format!(
+                "{} / {} {}",
+                count,frames.len(),tr(self.config.lang,"frames fit in the remaining timeline.","إطارًا فقط تناسب المساحة المتبقية في الخط الزمني.")
+            );
+            self.show_project_notice=true;
+        }else{
+            self.status_message=format!("{} {}",count,tr(self.config.lang,"video frames imported.","إطار فيديو تم استيرادها."));
+        }
+    }
+
+    fn poll_video_import_task(&mut self,ctx:&egui::Context){
+        let state=self.video_import_task_state.lock()
+            .unwrap_or_else(|poison|poison.into_inner()).clone();
+        match state{
+            VideoImportTaskState::Idle=>{},
+            VideoImportTaskState::Running=>{
+                egui::Window::new(tr(self.config.lang,"Importing video","استيراد الفيديو"))
+                    .id(egui::Id::new("stick_video_import_progress"))
+                    .collapsible(false).resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER,[0.0,0.0])
+                    .show(ctx,|ui|{
+                        ui.horizontal(|ui|{
+                            ui.spinner();
+                            ui.label(tr(self.config.lang,
+                                "Preparing video frames in the background. You can keep working.",
+                                "يتم تجهيز إطارات الفيديو في الخلفية. تقدر تكمل شغلك."));
+                        });
+                    });
+                ctx.request_repaint_after(Duration::from_millis(250));
+            },
+            VideoImportTaskState::Ready(frames)=>{
+                let mut action=0u8;
+                egui::Window::new(tr(self.config.lang,"Video ready","الفيديو جاهز"))
+                    .id(egui::Id::new("stick_video_import_ready"))
+                    .collapsible(false).resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER,[0.0,0.0])
+                    .show(ctx,|ui|{
+                        ui.label(format!("{} {}",frames.len(),tr(self.config.lang,
+                            "frames are ready. Insert them at the current frame?",
+                            "إطار جاهز. هل تريد إضافتها عند الإطار الحالي؟")));
+                        ui.horizontal(|ui|{
+                            if ui.button(tr(self.config.lang,"Insert video","إضافة الفيديو")).clicked(){action=1;}
+                            if ui.button(tr(self.config.lang,"Discard","تجاهل")).clicked(){action=2;}
+                        });
+                    });
+                if action!=0{
+                    *self.video_import_task_state.lock()
+                        .unwrap_or_else(|poison|poison.into_inner())=VideoImportTaskState::Idle;
+                    if action==1{
+                        self.apply_imported_video_frames(frames.as_slice());
+                    }else{
+                        exporter::discard_imported_video_frames(frames.as_slice());
+                    }
                 }
-                let mut kf = HashMap::new();
-                for (i, f_path) in frames.iter().enumerate() {
-                    let mut fd = FrameData::default();
-                    fd.media_items.push(MediaItem { path: f_path.to_string_lossy().to_string(), media_type: MediaType::VideoFrame, x: 0.0, y: 0.0, width: self.project.width as f32, height: self.project.height as f32, rotation_deg: 0.0, flip_h: false, flip_v: false });
-                    kf.insert(self.current_frame + i, fd);
+            },
+            VideoImportTaskState::Failed(error)=>{
+                let mut close=false;
+                egui::Window::new(tr(self.config.lang,"Video import failed","تعذر استيراد الفيديو"))
+                    .id(egui::Id::new("stick_video_import_failed"))
+                    .collapsible(false).resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER,[0.0,0.0])
+                    .show(ctx,|ui|{
+                        ui.label(fix_ar(&error));
+                        if ui.button(tr(self.config.lang,"Close","إغلاق")).clicked(){close=true;}
+                    });
+                if close{
+                    *self.video_import_task_state.lock()
+                        .unwrap_or_else(|poison|poison.into_inner())=VideoImportTaskState::Idle;
                 }
-                self.advanced_selected_cels.clear();
-                self.project.layers.insert(0, Layer { name: "Video_Layer".to_string(), visible: true, locked: false, is_guide: false, is_pose_rig: false, background: None, is_reference: false, xp_first_paint_rewarded: false, opacity: 1.0, effect: LayerEffectPreset::None, keyframes: kf });
-                self.active_layer_idx = 0;
-                self.clear_cel_selection();
-                self.selected_media_idx = Some(0);
-                self.selected_audio_idx = None;
-                self.right_panel_tab = 2;
-                self.config.show_right_dock = true;
-                self.active_tool_ui = ActiveToolUI::FreeTransform;
-                self.has_unsaved_changes = true;
-                self.play_sfx(SfxType::NewFrame);
-            }
+            },
+        }
+    }
+
+    fn import_video_dialog(&mut self,ctx:&egui::Context){
+        let busy=!matches!(
+            *self.video_import_task_state.lock().unwrap_or_else(|poison|poison.into_inner()),
+            VideoImportTaskState::Idle
+        );
+        if busy{
+            self.status_message=tr(self.config.lang,"A video import is already running.","هناك عملية استيراد فيديو جارية بالفعل.").to_string();
+            return;
+        }
+        if let Some(path)=rfd::FileDialog::new()
+            .add_filter("Videos",&["mp4","mov","avi","mkv","webm"]).pick_file(){
+            self.start_background_video_import(path,ctx.clone());
         }
     }
 
@@ -6537,6 +6665,7 @@ impl eframe::App for StickApp {
         let lang = self.config.lang;
         self.poll_online_events(ctx);
         self.poll_cloud_job(ctx);
+        self.poll_video_import_task(ctx);
         let now_time = ctx.input(|i| i.time);
         self.maybe_sync_artist_profile(now_time);
         self.sync_pose_rig_layer();
@@ -8524,7 +8653,7 @@ impl eframe::App for StickApp {
                             if ui.button("SVG...").clicked(){self.import_svg_dialog();ui.close_menu();}
                             if ui.button(tr(lang,"Adobe Animate...","Animate...")).clicked(){self.import_animate_dialog();ui.close_menu();}
                             if self.workspace_mode==WorkspaceMode::AnimationStudio {
-                                if ui.button(tr(lang,"Video...","فيديو...")).clicked(){self.import_video_dialog();ui.close_menu();}
+                                if ui.button(tr(lang,"Video...","فيديو...")).clicked(){self.import_video_dialog(ctx);ui.close_menu();}
                                 if ui.button(tr(lang,"Audio...","صوت...")).clicked(){self.import_audio_dialog();ui.close_menu();}
                             }
                         });
