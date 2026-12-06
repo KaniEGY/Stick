@@ -1482,6 +1482,18 @@ mod layer_opacity_tests {
 mod ffmpeg_security_tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn ffmpeg_child_wait_helper_observes_process_exit(){
+        let mut command=Command::new("cmd.exe");
+        command.args(["/C","exit","0"]);
+        hide_ffmpeg_console(&mut command);
+        let mut child=command.spawn().expect("Windows command shell should be available");
+        let status=wait_child_with_timeout(&mut child,Duration::from_secs(5),"test child")
+            .expect("short-lived child should finish before the deadline");
+        assert!(status.success());
+    }
+
     #[test]
     fn imported_video_frame_names_are_strictly_generated_names(){
         assert!(is_generated_video_frame_name("vid_00000001.png"));
