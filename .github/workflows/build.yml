@@ -95,6 +95,7 @@ jobs:
             dist/version.txt
             dist/SHA256SUMS.txt
             dist/PROCRAFT-MIT.txt
+            Cargo.lock
 
       - name: Publish Direct Release
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
