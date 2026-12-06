@@ -6278,6 +6278,8 @@ impl StickApp {
                 let mut delete_custom_brush:Option<String>=None;
                 let mut delete_selected_custom_brushes=false;
                 let mut organization_change:Option<(String,custom_brush::LibraryEdit)>=None;
+                let mut import_pack=false;
+                let mut export_pack:Option<Vec<String>>=None;
                 let groups=custom_brush::library_groups(&self.custom_brushes);
                 let formats=custom_brush::library_formats(&self.custom_brushes);
                 let mut filter_changed=false;
@@ -6324,6 +6326,13 @@ impl StickApp {
                 let matching:Vec<usize>=self.custom_brushes.iter().enumerate().filter_map(|(i,b)|
                     custom_brush::library_matches(b,&self.custom_brush_search,self.custom_brush_group.as_deref(),
                         self.custom_brush_format.as_deref(),self.custom_brush_favorites_only).then_some(i)).collect();
+                ui.horizontal_wrapped(|ui|{
+                    if ui.small_button(tr(lang,"Import Stick pack","استيراد حزمة Stick")).clicked(){import_pack=true;}
+                    if ui.add_enabled(!matching.is_empty()&&matching.len()<=128,egui::Button::new(tr(lang,"Export filtered brushes","تصدير الفرش المطابقة")).small()).clicked(){
+                        export_pack=Some(matching.iter().map(|&i|self.custom_brushes[i].id.clone()).collect());
+                    }
+                });
+                if matching.len()>128{ui.small(tr(lang,"Filter to 128 brushes or fewer to export.","صفِّ المكتبة إلى 128 فرشة أو أقل للتصدير."));}
                 const BRUSH_PAGE_SIZE:usize=48;
                 let pages=matching.len().div_ceil(BRUSH_PAGE_SIZE).max(1);
                 self.custom_brush_page=self.custom_brush_page.min(pages-1);
@@ -6637,6 +6646,9 @@ impl StickApp {
                                 }
                             });
                         });
+                        if ui.add_enabled(custom_brush::studio_supported(meta),egui::Button::new(tr(lang,"Export this brush","تصدير الفرشة الحالية"))).clicked(){
+                            export_pack=Some(vec![meta.id.clone()]);
+                        }
                         if ui.add_enabled(custom_brush::studio_supported(meta),egui::Button::new(tr(lang,"Brush Studio","استوديو الفرش"))).clicked(){
                             self.brush_studio=Some(brush_studio::BrushStudio::new(meta));
                         }
@@ -6645,6 +6657,29 @@ impl StickApp {
                                 &meta.disabled_reason);
                         } else if !meta.compatibility_note.is_empty() {
                             ui.small(egui::RichText::new(&meta.compatibility_note).weak());
+                        }
+                    }
+                }
+                if import_pack{
+                    if let Some(path)=rfd::FileDialog::new().add_filter("Stick brush pack",&["stickbrushpack"]).pick_file(){
+                        match custom_brush::import_brush_pack(&path,&mut self.custom_brushes){
+                            Ok(count)=>{
+                                self.custom_brush_search.clear();self.custom_brush_group=None;
+                                self.custom_brush_format=None;self.custom_brush_favorites_only=false;
+                                self.custom_brush_delete_selection.clear();self.custom_brush_page=0;
+                                self.brush_import_message=format!("{} {}",count,tr(lang,"brushes imported.","فرشة تم استيرادها."));
+                            }
+                            Err(err)=>self.brush_import_message=err,
+                        }
+                    }
+                }
+                if let Some(ids)=export_pack{
+                    if let Some(path)=rfd::FileDialog::new().add_filter("Stick brush pack",&["stickbrushpack"])
+                        .set_file_name("Stick-brushes.stickbrushpack").save_file(){
+                        let path=if path.extension().is_none(){path.with_extension("stickbrushpack")}else{path};
+                        match custom_brush::export_brush_pack(&path,&self.custom_brushes,&ids){
+                            Ok(count)=>self.brush_import_message=format!("{} {}",count,tr(lang,"brushes exported.","فرشة تم تصديرها.")),
+                            Err(err)=>self.brush_import_message=err,
                         }
                     }
                 }

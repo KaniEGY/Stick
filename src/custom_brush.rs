@@ -4319,6 +4319,38 @@ mod dual_tests{
             tip_shape:crate::project::BrushTipShape::Round}
     }
     #[test]
+    fn portable_pack_round_trips_resources_without_machine_paths(){
+        let mut meta=dual_test_meta(1.0);meta.name="Charcoal".into();meta.group="Dry Media".into();
+        meta.source_path="C:/private/user/source.abr".into();meta.icon_path="C:/private/icon.png".into();
+        meta.tip_paths=vec!["C:/private/tip.png".into()];meta.favorite=true;
+        meta.grain=Some(GrainMeta{dynamics:GrainDynamics::default(),canvas_fixed:true,path:"private.png".into(),scale:1.0,depth:0.5,invert:false});
+        let mask=TipMask{width:2,height:1,data:vec![64,255]};
+        let b=PortableBrush{meta,tips:vec![mask.clone()],grain:Some(mask.clone()),dual:Some(mask.clone()),
+            icon:Some(IconImage{width:1,height:1,rgba:vec![1,2,3,255]})};
+        let bytes=encode_portable(Cursor::new(Vec::new()),&[b]).unwrap().into_inner();
+        let mut zip=zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        let mut json=String::new();zip.by_name("manifest.json").unwrap().read_to_string(&mut json).unwrap();
+        assert!(!json.contains("private"));assert!(!json.contains("dual-test"));
+        let mut out=decode_portable(Cursor::new(bytes)).unwrap();
+        let b=out.pop().unwrap();assert_eq!(b.meta.group,"Dry Media");assert!(!b.meta.favorite);
+        assert_eq!(b.tips[0].data,mask.data);assert_eq!(b.grain.unwrap().data,mask.data);
+        assert_eq!(b.dual.unwrap().data,mask.data);assert_eq!(b.icon.unwrap().rgba,vec![1,2,3,255]);
+        assert_eq!(b.meta.dual.unwrap().scatter,0.4);
+    }
+    #[test]
+    fn portable_pack_rejects_untrusted_references_and_bad_dimensions(){
+        let mut meta=dual_test_meta(1.0);meta.dual=None;meta.tip_paths=vec!["../../outside.png".into()];
+        assert!(pack_expected_resources(&meta,0).is_err());
+        assert!(pack_decode_pixels(pack_mask_bytes(513,1,&[0]),1,512).is_err());
+        assert!(pack_decode_pixels(pack_mask_bytes(2,2,&[0]),1,512).is_err());
+        let mut zip=zip::ZipWriter::new(Cursor::new(Vec::new()));
+        use std::io::Write;
+        zip.start_file("manifest.json",zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(&serde_json::to_vec(&PortableManifest{version:1,brushes:vec![meta]}).unwrap()).unwrap();
+        let bytes=zip.finish().unwrap().into_inner();
+        assert!(decode_portable(Cursor::new(bytes)).is_err());
+    }
+    #[test]
     fn library_group_and_favorite_edits_preserve_render_settings_and_legacy_defaults(){
         let original=dual_test_meta(1.0);
         let mut json=serde_json::to_value(&original).unwrap();
@@ -4870,6 +4902,279 @@ fn studio_draft(meta:&CustomBrushMeta,resources:&StudioResources)->Result<Import
         auxiliary_resource_path:None,compatibility_note:format!("Studio copy. {}",meta.compatibility_note),
     })
 }
+// Stick-owned portable format. Never extract archive member paths or trust
+// serialized filesystem paths. Only generated resource names are accepted.
+const PACK_MAX_BYTES:u64=128*1024*1024;
+const PACK_MAX_MANIFEST:u64=2*1024*1024;
+const PACK_MAX_BRUSHES:usize=128;
+const PACK_FORMAT:&str="Stick portable / Studio copy";
+
+#[derive(Serialize,Deserialize)]
+struct PortableManifest{version:u32,brushes:Vec<CustomBrushMeta>}
+struct PortableBrush{meta:CustomBrushMeta,tips:Vec<TipMask>,grain:Option<TipMask>,dual:Option<TipMask>,icon:Option<IconImage>}
+
+fn pack_nonce()->Result<String,String>{
+    let mut bytes=[0u8;32];
+    getrandom::getrandom(&mut bytes).map_err(|e|e.to_string())?;
+    Ok(bytes.iter().map(|b|format!("{b:02x}")).collect())
+}
+fn pack_resource(index:usize,kind:&str)->String{format!("brushes/{index}/{kind}.bin")}
+fn pack_mask_bytes(w:u32,h:u32,data:&[u8])->Vec<u8>{
+    let mut out=Vec::with_capacity(8+data.len());
+    out.extend_from_slice(&w.to_le_bytes());out.extend_from_slice(&h.to_le_bytes());
+    out.extend_from_slice(data);out
+}
+fn pack_decode_pixels(bytes:Vec<u8>,channels:usize,side:u32)->Result<(u32,u32,Vec<u8>),String>{
+    if bytes.len()<8{return Err("Truncated brush resource".into());}
+    let w=u32::from_le_bytes(bytes[..4].try_into().unwrap());
+    let h=u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    if w==0||h==0||w>side||h>side||
+        (w as usize).checked_mul(h as usize).and_then(|n|n.checked_mul(channels))!=Some(bytes.len()-8){
+        return Err("Invalid brush resource dimensions".into());
+    }
+    Ok((w,h,bytes[8..].to_vec()))
+}
+fn pack_read_entry<R:Read+std::io::Seek>(zip:&mut zip::ZipArchive<R>,name:&str,limit:u64,budget:&mut u64)->Result<Vec<u8>,String>{
+    let mut file=zip.by_name(name).map_err(|e|format!("Missing pack resource {name}: {e}"))?;
+    let size=file.size();
+    if file.is_dir()||size>limit||size>*budget{return Err("Brush pack exceeds resource limits".into());}
+    let mut bytes=Vec::new();
+    (&mut file).take(size+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+    if bytes.len() as u64!=size{return Err("Brush pack resource length mismatch".into());}
+    *budget-=size;
+    Ok(bytes)
+}
+fn pack_clean_meta(meta:&mut CustomBrushMeta)->Result<(),String>{
+    meta.name=meta.name.trim().to_owned();
+    if meta.name.is_empty()||meta.name.chars().count()>128||meta.name.chars().any(char::is_control){
+        return Err("Brush name must contain 1–128 printable characters".into());
+    }
+    meta.group=normalize_group(&meta.group)?;
+    meta.id.clear();meta.source_path.clear();meta.source_format=PACK_FORMAT.into();
+    meta.favorite=false;meta.disabled_reason.clear();
+    meta.compatibility_note="Portable normalized Stick brush.".into();
+    meta.engine_version=CUSTOM_BRUSH_ENGINE_VERSION;
+    meta.primary_dynamics=meta.primary_dynamics.clone().normalized();
+    meta.color_dynamics=meta.color_dynamics.clone().normalized();
+    meta.pressure_curves=meta.pressure_curves.clone().normalized();
+    meta.default_size=meta.default_size.clamp(1.0,2000.0);
+    meta.spacing=meta.spacing.clamp(0.02,2.0);meta.opacity=meta.opacity.clamp(0.05,1.0);
+    meta.flow=meta.flow.clamp(0.02,1.0);meta.wet_mix=meta.wet_mix.clamp(0.0,1.0);
+    meta.size_pressure=meta.size_pressure.clamp(0.0,1.0);meta.opacity_pressure=meta.opacity_pressure.clamp(0.0,1.0);
+    meta.angle_deg=meta.angle_deg.rem_euclid(360.0);meta.scatter=meta.scatter.clamp(0.0,3.0);
+    meta.tip_scale=meta.tip_scale.clamp(0.05,8.0);
+    if let Some(g)=&mut meta.grain{
+        g.scale=g.scale.clamp(0.05,4.0);g.depth=g.depth.clamp(0.0,1.0);
+        g.dynamics=g.dynamics.clone().normalized();
+    }
+    if let Some(d)=&mut meta.dual{
+        d.scale=d.scale.clamp(0.05,4.0);d.angle_deg=d.angle_deg.rem_euclid(360.0);d.strength=d.strength.clamp(0.0,1.0);
+        d.spacing=d.spacing.clamp(0.1,4.0);d.scatter=d.scatter.clamp(0.0,3.0);
+        d.scatter_count=d.scatter_count.clamp(1,16);d.count_jitter=d.count_jitter.clamp(0.0,1.0);
+        d.size_jitter=d.size_jitter.clamp(0.0,1.0);d.angle_jitter=d.angle_jitter.clamp(0.0,180.0);
+        if d.source_mode.len()>64{return Err("Invalid dual blend mode".into());}
+    }
+    Ok(())
+}
+fn pack_expected_resources(meta:&CustomBrushMeta,index:usize)->Result<Vec<String>,String>{
+    if meta.tip_paths.is_empty()||meta.tip_paths.len()>MAX_TIPS{return Err("Invalid portable tip count".into());}
+    let mut names=Vec::new();
+    for (i,path) in meta.tip_paths.iter().enumerate(){
+        let expected=pack_resource(index,&format!("tip_{i}"));
+        if *path!=expected{return Err("Invalid portable tip reference".into());}
+        names.push(expected);
+    }
+    for (path,kind) in [(meta.grain.as_ref().map(|g|g.path.as_str()),"grain"),
+                        (meta.dual.as_ref().map(|d|d.path.as_str()),"dual")]{
+        if let Some(path)=path{
+            let expected=pack_resource(index,kind);
+            if path!=expected{return Err("Invalid portable mask reference".into());}
+            names.push(expected);
+        }
+    }
+    if !meta.icon_path.is_empty(){
+        let expected=pack_resource(index,"icon");
+        if meta.icon_path!=expected{return Err("Invalid portable icon reference".into());}
+        names.push(expected);
+    }
+    Ok(names)
+}
+fn encode_portable<W:std::io::Write+std::io::Seek>(writer:W,brushes:&[PortableBrush])->Result<W,String>{
+    use std::io::Write;
+    if brushes.is_empty()||brushes.len()>PACK_MAX_BRUSHES{return Err("Pack must contain 1–128 brushes".into());}
+    let mut manifest=PortableManifest{version:1,brushes:Vec::new()};
+    let mut zip=zip::ZipWriter::new(writer);
+    let options=zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let mut budget=PACK_MAX_BYTES;
+    let mut write_entry=|name:&str,data:&[u8]|->Result<(),String>{
+        if data.len() as u64>budget{return Err("Pack exceeds 128 MiB expanded limit".into());}
+        budget-=data.len() as u64;
+        zip.start_file(name,options).map_err(|e|e.to_string())?;
+        zip.write_all(data).map_err(|e|e.to_string())
+    };
+    for (index,b) in brushes.iter().enumerate(){
+        let mut meta=b.meta.clone();pack_clean_meta(&mut meta)?;
+        if b.tips.is_empty()||b.tips.len()>MAX_TIPS{return Err("Invalid portable tip count".into());}
+        meta.tip_paths.clear();
+        for (i,tip) in b.tips.iter().enumerate(){
+            if !grain_mask_valid(tip){return Err("Invalid portable tip".into());}
+            let name=pack_resource(index,&format!("tip_{i}"));
+            write_entry(&name,&pack_mask_bytes(tip.width,tip.height,&tip.data))?;
+            meta.tip_paths.push(name);
+        }
+        for (field,mask,kind) in [(meta.grain.as_mut().map(|g|&mut g.path),b.grain.as_ref(),"grain"),
+                                    (meta.dual.as_mut().map(|g|&mut g.path),b.dual.as_ref(),"dual")]{
+            match (field,mask){
+                (Some(path),Some(mask))=>{
+                    if !grain_mask_valid(mask){return Err("Invalid portable mask".into());}
+                    *path=pack_resource(index,kind);
+                    write_entry(path,&pack_mask_bytes(mask.width,mask.height,&mask.data))?;
+                }
+                (None,None)=>{},
+                _=>return Err("Brush mask missing".into()),
+            }
+        }
+        meta.icon_path.clear();
+        if let Some(icon)=&b.icon{
+            if icon.width==0||icon.height==0||icon.width>200||icon.height>200||
+                icon.width as usize*icon.height as usize*4!=icon.rgba.len(){return Err("Invalid portable icon".into());}
+            meta.icon_path=pack_resource(index,"icon");
+            write_entry(&meta.icon_path,&pack_mask_bytes(icon.width,icon.height,&icon.rgba))?;
+        }
+        manifest.brushes.push(meta);
+    }
+    let json=serde_json::to_vec(&manifest).map_err(|e|e.to_string())?;
+    if json.len() as u64>PACK_MAX_MANIFEST{return Err("Pack manifest too large".into());}
+    write_entry("manifest.json",&json)?;
+    zip.finish().map_err(|e|e.to_string())
+}
+fn decode_portable<R:Read+std::io::Seek>(reader:R)->Result<Vec<PortableBrush>,String>{
+    let mut zip=zip::ZipArchive::new(reader).map_err(|e|e.to_string())?;
+    if zip.len()>1+PACK_MAX_BRUSHES*(MAX_TIPS+3){return Err("Too many brush pack entries".into());}
+    let mut budget=PACK_MAX_BYTES;
+    let json=pack_read_entry(&mut zip,"manifest.json",PACK_MAX_MANIFEST,&mut budget)?;
+    let manifest:PortableManifest=serde_json::from_slice(&json).map_err(|e|e.to_string())?;
+    if manifest.version!=1||manifest.brushes.is_empty()||manifest.brushes.len()>PACK_MAX_BRUSHES{
+        return Err("Unsupported or empty Stick brush pack".into());
+    }
+    let mut expected=std::collections::HashSet::from(["manifest.json".to_owned()]);
+    for (i,meta) in manifest.brushes.iter().enumerate(){
+        for name in pack_expected_resources(meta,i)?{expected.insert(name);}
+    }
+    let mut seen=std::collections::HashSet::new();
+    for i in 0..zip.len(){
+        let file=zip.by_index(i).map_err(|e|e.to_string())?;
+        if file.is_dir()||!expected.contains(file.name())||!seen.insert(file.name().to_owned()){
+            return Err("Unexpected or duplicate pack member".into());
+        }
+    }
+    if seen!=expected{return Err("Incomplete brush pack".into());}
+    let mut out=Vec::new();
+    for mut meta in manifest.brushes{
+        pack_clean_meta(&mut meta)?;
+        let mut read_mask=|name:&str|->Result<TipMask,String>{
+            let bytes=pack_read_entry(&mut zip,name,8+u64::from(MAX_TIP_SIDE).pow(2),&mut budget)?;
+            let (width,height,data)=pack_decode_pixels(bytes,1,MAX_TIP_SIDE)?;
+            Ok(TipMask{width,height,data})
+        };
+        let tips=meta.tip_paths.iter().map(|name|read_mask(name)).collect::<Result<Vec<_>,_>>()?;
+        let grain=meta.grain.as_ref().map(|g|read_mask(&g.path)).transpose()?;
+        let dual=meta.dual.as_ref().map(|g|read_mask(&g.path)).transpose()?;
+        let icon=if meta.icon_path.is_empty(){None}else{
+            let bytes=pack_read_entry(&mut zip,&meta.icon_path,8+200*200*4,&mut budget)?;
+            let (width,height,rgba)=pack_decode_pixels(bytes,4,200)?;
+            Some(IconImage{width,height,rgba})
+        };
+        out.push(PortableBrush{meta,tips,grain,dual,icon});
+    }
+    Ok(out)
+}
+pub fn export_brush_pack(path:&Path,list:&[CustomBrushMeta],ids:&[String])->Result<usize,String>{
+    if ids.is_empty()||ids.len()>PACK_MAX_BRUSHES{return Err("Select 1–128 brushes to export".into());}
+    let mut brushes=Vec::new();let mut bytes=0u64;
+    for id in ids{
+        let meta=list.iter().find(|b|&b.id==id).ok_or("Brush not found")?;
+        if !studio_supported(meta){return Err(format!("Cannot export native MyPaint or disabled brush: {}",meta.name));}
+        if meta.tip_paths.is_empty()||meta.tip_paths.len()>MAX_TIPS{return Err("Invalid brush tip count".into());}
+        let mut load=|path:&str|->Result<TipMask,String>{
+            let mask=load_tip(Path::new(path)).ok_or("Brush resource missing")?;
+            if !grain_mask_valid(&mask){return Err("Invalid brush resource".into());}
+            bytes=bytes.saturating_add(mask.data.len() as u64+8);
+            if bytes>PACK_MAX_BYTES{return Err("Pack exceeds expanded resource limit".into());}
+            Ok(mask)
+        };
+        let tips=meta.tip_paths.iter().map(|p|load(p)).collect::<Result<Vec<_>,_>>()?;
+        let grain=meta.grain.as_ref().map(|g|load(&g.path)).transpose()?;
+        let dual=meta.dual.as_ref().map(|g|load(&g.path)).transpose()?;
+        let icon=load_icon(Path::new(&meta.icon_path));
+        bytes=bytes.saturating_add(icon.as_ref().map_or(0,|i|i.rgba.len() as u64+8));
+        if bytes>PACK_MAX_BYTES{return Err("Pack exceeds expanded resource limit".into());}
+        brushes.push(PortableBrush{meta:meta.clone(),tips,grain,dual,icon});
+    }
+    let temp=path.with_extension(format!("{}.tmp",pack_nonce()?));
+    let file=fs::OpenOptions::new().write(true).create_new(true).open(&temp).map_err(|e|e.to_string())?;
+    let result=(||{
+        let file=encode_portable(file,&brushes)?;
+        file.sync_all().map_err(|e|e.to_string())?;
+        drop(file);
+        fs::rename(&temp,path).map_err(|e|e.to_string())?;
+        Ok(brushes.len())
+    })();
+    if result.is_err(){let _=fs::remove_file(temp);}
+    result
+}
+fn install_portable(root:&Path,brush:PortableBrush)->Result<CustomBrushMeta,String>{
+    let mut meta=brush.meta;
+    let id=pack_nonce()?;
+    let dir=root.join(&id);
+    fs::create_dir(&dir).map_err(|e|e.to_string())?;
+    let result=(||{
+        meta.id=id;
+        meta.tip_paths.clear();
+        for (i,tip) in brush.tips.iter().enumerate(){
+            let path=dir.join(format!("tip_{i}.png"));save_tip_png(tip,&path)?;
+            meta.tip_paths.push(path.to_string_lossy().into_owned());
+        }
+        if let (Some(g),Some(mask))=(&mut meta.grain,brush.grain){
+            let path=dir.join("grain.png");save_tip_png(&mask,&path)?;g.path=path.to_string_lossy().into_owned();
+        }
+        if let (Some(d),Some(mask))=(&mut meta.dual,brush.dual){
+            let path=dir.join("dual_tip.png");save_tip_png(&mask,&path)?;d.path=path.to_string_lossy().into_owned();
+        }
+        let icon_path=dir.join("icon.png");
+        if let Some(icon)=brush.icon{save_icon_png(&icon,&icon_path)?;}
+        else{save_tip_preview_png(&brush.tips[0],&icon_path)?;}
+        meta.icon_path=icon_path.to_string_lossy().into_owned();
+        // A small local source marker supports Studio copies without storing
+        // the whole imported pack once for each brush.
+        let source=dir.join("source.stickpreset");
+        fs::write(&source,b"Stick portable normalized preset v1\n").map_err(|e|e.to_string())?;
+        meta.source_path=source.to_string_lossy().into_owned();
+        Ok(meta)
+    })();
+    if result.is_err(){let _=fs::remove_dir_all(dir);}
+    result
+}
+pub fn import_brush_pack(path:&Path,library:&mut Vec<CustomBrushMeta>)->Result<usize,String>{
+    let file=fs::File::open(path).map_err(|e|e.to_string())?;
+    if file.metadata().map_err(|e|e.to_string())?.len()>PACK_MAX_BYTES+PACK_MAX_MANIFEST{
+        return Err("Brush pack file too large".into());
+    }
+    let brushes=decode_portable(file)?;
+    let root=brush_root();fs::create_dir_all(&root).map_err(|e|e.to_string())?;
+    let mut added:Vec<CustomBrushMeta>=Vec::new();
+    let result=(||{
+        for brush in brushes{added.push(install_portable(&root,brush)?);}
+        let mut updated=library.clone();updated.extend(added.iter().cloned());
+        write_library_file(&updated)?;
+        for meta in &added{register_meta(meta);}
+        *library=updated;
+        Ok(added.len())
+    })();
+    if result.is_err(){for meta in &added{let _=fs::remove_dir_all(root.join(&meta.id));}}
+    result
+}
+
 pub fn save_studio_copy(meta:&CustomBrushMeta,resources:&StudioResources,library:&[CustomBrushMeta])->Result<CustomBrushMeta,String>{
     let draft=studio_draft(meta,resources)?;
     let mut installed=install_draft(&draft,&meta.name,None)?;
