@@ -40,6 +40,45 @@ pub enum CustomBrushRenderMode {
     Continuous,
 }
 
+
+/// Deterministic HSV variations. Separate stroke and dab amplitudes, normalized
+/// to [0,1]; an empty/legacy preset is exactly the original RGB.
+#[derive(Serialize,Deserialize,Clone,Debug,PartialEq,Default)]
+#[serde(default)]
+pub struct ColorDynamics{
+    pub stroke:[f32;3],
+    pub dab:[f32;3],
+}
+impl ColorDynamics{
+    fn normalized(mut self)->Self{
+        for v in self.stroke.iter_mut().chain(self.dab.iter_mut()){
+            *v=if v.is_finite(){v.clamp(0.0,1.0)}else{0.0};
+        }
+        self
+    }
+    fn active(&self)->bool{self.stroke.iter().chain(self.dab.iter()).any(|v|v.is_finite()&&*v>0.0)}
+    fn rgb(&self,base:[u8;3],seed:u32,ordinal:u32)->[u8;3]{
+        if !self.active(){return base;}
+        let [r,g,b]=base.map(|v|v as f32/255.0);
+        let max=r.max(g).max(b);let min=r.min(g).min(b);let delta=max-min;
+        let hue=if delta<=1e-6{0.0}else if max==r{((g-b)/delta).rem_euclid(6.0)/6.0}
+            else if max==g{((b-r)/delta+2.0)/6.0}else{((r-g)/delta+4.0)/6.0};
+        let sat=if max>0.0{delta/max}else{0.0};
+        let offset=|i:usize| {
+            let key=seed.wrapping_add((i as u32+1).wrapping_mul(0x9e3779b9));
+            let stroke=(unit_noise(key)*2.0-1.0)*self.stroke[i];
+            let dab=(unit_noise(key.wrapping_add(ordinal.wrapping_add(1).wrapping_mul(0x85ebca6b)))*2.0-1.0)*self.dab[i];
+            stroke+dab
+        };
+        let h=(hue+offset(0)*0.5).rem_euclid(1.0)*6.0;
+        let s=(sat+offset(1)).clamp(0.0,1.0);let v=(max+offset(2)).clamp(0.0,1.0);
+        let chroma=v*s;let x=chroma*(1.0-((h%2.0)-1.0).abs());let m=v-chroma;
+        let rgb=match h.floor() as i32{0=>[chroma,x,0.],1=>[x,chroma,0.],2=>[0.,chroma,x],
+            3=>[0.,x,chroma],4=>[x,0.,chroma],_=>[chroma,0.,x]};
+        rgb.map(|c|((c+m)*255.0).round().clamp(0.0,255.0) as u8)
+    }
+}
+
 /// Second tip kept independently. First-stage dual mode intersects the
 /// primary and secondary coverage per stamp; no independent stroke stream yet.
 #[derive(Serialize,Deserialize,Clone,Debug,PartialEq)]
@@ -211,6 +250,8 @@ impl PressureCurves{
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct CustomBrushMeta {
     #[serde(default)]
+    pub color_dynamics:ColorDynamics,
+    #[serde(default)]
     pub wet_mix:f32,
     #[serde(default)]
     pub dual:Option<DualMeta>,
@@ -249,6 +290,7 @@ pub struct CustomBrushMeta {
 
 #[derive(Clone, Debug)]
 pub struct ImportedBrushDraft {
+    pub color_dynamics:ColorDynamics,
     pub wet_mix:f32,
     pub dual:Option<DualDraft>,
     pub grain:Option<GrainDraft>,
@@ -407,6 +449,7 @@ fn rebuild_saved_brush(meta:&mut CustomBrushMeta)->Result<bool,String>{
     meta.grain=save_grain(draft.grain.as_ref(),&dir)?;
     meta.dual=save_dual(draft.dual.as_ref(),&dir)?;
     meta.wet_mix=draft.wet_mix.clamp(0.0,1.0);
+    meta.color_dynamics=draft.color_dynamics.clone().normalized();
     meta.tip_paths=tip_paths;
     meta.source_format=draft.source_format;
     meta.default_size=draft.default_size.clamp(1.0,2000.0);
@@ -509,6 +552,7 @@ pub fn install_draft(
     }
 
     let meta = CustomBrushMeta {
+        color_dynamics:draft.color_dynamics.clone().normalized(),
         wet_mix:draft.wet_mix.clamp(0.0,1.0),
         dual:save_dual(draft.dual.as_ref(),&dir)?,
         grain:save_grain(draft.grain.as_ref(),&dir)?,
@@ -560,6 +604,7 @@ fn register_meta(meta: &CustomBrushMeta) {
     if let Ok(mut map) = runtime().write() {
         let mut meta=meta.clone();
         meta.pressure_curves=meta.pressure_curves.normalized();
+        meta.color_dynamics=meta.color_dynamics.normalized();
         map.insert(meta.id.clone(), RuntimeBrush { meta, tips, icon, hokusai });
     }
 }
@@ -642,6 +687,84 @@ pub fn draw_icon(painter: &egui::Painter, rect: egui::Rect, id: &str) -> bool {
     true
 }
 
+
+// Bounded shared raster path for variable-color strokes. Rendering in one
+// ordered surface avoids changing the order of differently colored dabs.
+fn dynamic_color_raster(stroke:&Stroke,brush:&RuntimeBrush,rgba:[u8;4])->Option<(Pixmap,i32,i32)>{
+    if !brush.meta.color_dynamics.active()||stroke.points.is_empty()||stroke.points.len()>20_000{return None;}
+    if !stroke.base_width.is_finite()||!(0.25..=2000.0).contains(&stroke.base_width)||
+        stroke.points.iter().any(|p|!p.x.is_finite()||!p.y.is_finite()||!p.pressure.is_finite()||p.x.abs()>1e6||p.y.abs()>1e6){return None;}
+    let mut stamps=Vec::new();emit_stamps(stroke,brush,Some(8000),|s|stamps.push(s));
+    if stamps.is_empty(){return None;}
+    let (mut x0,mut y0,mut x1,mut y1)=(f32::INFINITY,f32::INFINITY,f32::NEG_INFINITY,f32::NEG_INFINITY);
+    let mut work=0u64;
+    for s in &stamps{
+        let rx=s.along[0].abs()+s.across[0].abs();let ry=s.along[1].abs()+s.across[1].abs();
+        if !rx.is_finite()||!ry.is_finite()||s.center.iter().any(|v|!v.is_finite()){return None;}
+        x0=x0.min(s.center[0]-rx);y0=y0.min(s.center[1]-ry);x1=x1.max(s.center[0]+rx);y1=y1.max(s.center[1]+ry);
+        work=work.saturating_add(((2.0*rx+2.0).ceil() as u64).saturating_mul((2.0*ry+2.0).ceil() as u64));
+    }
+    if work>MAX_WET_WORK{return None;}
+    let (x,y)=((x0-1.0).floor() as i32,(y0-1.0).floor() as i32);
+    let (w,h)=(((x1+1.0).ceil()-x as f32) as u32,((y1+1.0).ceil()-y as f32) as u32);
+    if w==0||h==0||w>4096||h>4096||u64::from(w)*u64::from(h)>MAX_WET_PIXELS{return None;}
+    let mut pix=Pixmap::new(w,h)?;
+    let seed=hash_id(&stroke_cache_token(stroke));
+    for (ordinal,s) in stamps.into_iter().enumerate(){
+        let rgb=brush.meta.color_dynamics.rgb([rgba[0],rgba[1],rgba[2]],seed,ordinal as u32).map(|v|v as f32/255.0);
+        let alpha=rgba[3] as f32/255.0*s.flow;
+        let (cx,cy)=(s.center[0]-x as f32,s.center[1]-y as f32);
+        let [ax,ay]=s.along;let [bx,by]=s.across;let det=ax*by-ay*bx;
+        if !det.is_finite()||det.abs()<1e-6{continue;}
+        let rx=ax.abs()+bx.abs();let ry=ay.abs()+by.abs();
+        let left=(cx-rx).floor().clamp(0.0,w as f32) as u32;let right=(cx+rx).ceil().clamp(0.0,w as f32) as u32;
+        let top=(cy-ry).floor().clamp(0.0,h as f32) as u32;let bottom=(cy+ry).ceil().clamp(0.0,h as f32) as u32;
+        let tip=&brush.tips[s.tip_index];
+        if !grain_mask_valid(tip){continue;}
+        for py in top..bottom{for px in left..right{
+            let dx=px as f32+0.5-cx;let dy=py as f32+0.5-cy;
+            let u=(dx*by-dy*bx)/det;let v=(ax*dy-ay*dx)/det;
+            if u.abs()>1.0||v.abs()>1.0{continue;}
+            let cov=sample_mask(tip,(u+1.0)*0.5*tip.width as f32-0.5,(v+1.0)*0.5*tip.height as f32-0.5);
+            let a=(alpha*cov).clamp(0.0,1.0);if a<=0.0{continue;}
+            let i=(py as usize*w as usize+px as usize)*4;
+            over_pixel(&mut pix.data_mut()[i..i+4],rgb,a);
+        }}
+    }
+    Some((pix,x,y))
+}
+fn dynamic_color_preview(painter:&egui::Painter,stroke:&Stroke,brush:&RuntimeBrush,rgba:[u8;4],
+    to_screen:&impl Fn(f32,f32)->egui::Pos2)->bool{
+    // A single bounded texture slot per stroke; replace rather than accumulating
+    // a new texture on every pointer sample.
+    let key=egui::Id::new(("stick_color_dynamics",stroke_custom_id(stroke),stroke_cache_token(stroke)));
+    let mut hash=std::collections::hash_map::DefaultHasher::new();
+    rgba.hash(&mut hash);stroke.base_width.to_bits().hash(&mut hash);
+    for p in &stroke.points{p.x.to_bits().hash(&mut hash);p.y.to_bits().hash(&mut hash);p.pressure.to_bits().hash(&mut hash);}
+    let signature=hash.finish();
+    let ctx=painter.ctx();
+    type Cache=(u64,egui::TextureHandle,i32,i32,u32,u32);
+    let cached=ctx.data(|d|d.get_temp::<Cache>(key));
+    let (texture,x,y,w,h)=if let Some((sig,tex,x,y,w,h))=cached.as_ref().filter(|c|c.0==signature){
+        let _=sig;(tex.clone(),*x,*y,*w,*h)
+    }else{
+        let Some((pix,x,y))=dynamic_color_raster(stroke,brush,rgba) else{return false;};
+        let (w,h)=(pix.width(),pix.height());
+        let pixels=pix.pixels().iter().map(|p|{let c=p.demultiply();egui::Color32::from_rgba_unmultiplied(c.red(),c.green(),c.blue(),c.alpha())}).collect();
+        let image=egui::ColorImage{size:[w as usize,h as usize],pixels};
+        let tex=if let Some((_,mut tex,..))=cached{tex.set(image,egui::TextureOptions::LINEAR);tex}
+            else{ctx.load_texture("variable color brush",image,egui::TextureOptions::LINEAR)};
+        ctx.data_mut(|d|d.insert_temp(key,(signature,tex.clone(),x,y,w,h)));
+        (tex,x,y,w,h)
+    };
+    let mut mesh=egui::Mesh::with_texture(texture.id());
+    let (x,y)=(x as f32,y as f32);let (r,b)=(x+w as f32,y+h as f32);
+    for (px,py,u,v) in [(x,y,0.,0.),(r,y,1.,0.),(r,b,1.,1.),(x,b,0.,1.)]{
+        mesh.vertices.push(egui::epaint::Vertex{pos:to_screen(px,py),uv:egui::pos2(u,v),color:egui::Color32::WHITE});
+    }
+    mesh.indices.extend([0,1,2,0,2,3]);painter.add(egui::Shape::mesh(mesh));true
+}
+
 pub fn preview(
     painter: &egui::Painter,
     stroke: &Stroke,
@@ -659,6 +782,7 @@ pub fn preview(
         }
     }
     if brush.tips.is_empty() { return true; }
+    if dynamic_color_preview(painter,stroke,brush,rgba,&to_screen){return true;}
 
     let ctx=painter.ctx();
     let mut meshes=Vec::with_capacity(brush.tips.len());
@@ -721,6 +845,11 @@ pub fn export(
         }
     }
     if brush.tips.is_empty(){return true;}
+    if let Some((pix,x,y))=dynamic_color_raster(stroke,brush,[stroke.color[0],stroke.color[1],stroke.color[2],alpha]){
+        target.draw_pixmap(0,0,pix.as_ref(),&PixmapPaint{quality:FilterQuality::Bilinear,..Default::default()},
+            Transform::from_translate(x as f32,y as f32).post_concat(transform),None);
+        return true;
+    }
 
     let mut pixmaps=Vec::with_capacity(brush.tips.len());
     for tip in &brush.tips {
@@ -966,6 +1095,7 @@ fn import_embedded_png_pack(path:&Path,label:&str)->Result<Vec<ImportedBrushDraf
         if img.width()<8 || img.height()<8 {continue}
         let tip=tip_from_image(&img);
         out.push(ImportedBrushDraft{
+        color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
         grain:None,
@@ -987,6 +1117,7 @@ fn import_image(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
     let img=decode_brush_path(path)?;
     let tip=tip_from_image(&img);
     Ok(vec![ImportedBrushDraft{
+        color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
         grain:None,
@@ -1040,6 +1171,7 @@ fn parse_vbr_text(text:&str,path:&Path)->Result<ImportedBrushDraft,String>{
         _=>round_tip(128,hardness),
     };
     Ok(ImportedBrushDraft{
+        color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
         grain:None,
@@ -1122,6 +1254,7 @@ fn import_zip_brush_pack(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
         if ext=="gbr" {
             if let Ok((name,tip,spacing,_))=parse_gbr(&data,0) {
                 out.push(ImportedBrushDraft{
+        color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
         grain:None,
@@ -1167,6 +1300,7 @@ fn import_zip_brush_pack(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
                         data:mask.pixels().map(|p|((u16::from(p[0])*u16::from(p[1])+127)/255) as u8).collect() })
                 } else {tip_from_image(&img)};
                 out.push(ImportedBrushDraft{
+        color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
         grain:None,
@@ -1348,6 +1482,12 @@ fn keyed_draft<R:Read+std::io::Seek>(zip:&mut zip::ZipArchive<R>,prefix:&str,sou
     let icon=keyed_member(zip,&format!("{prefix}QuickLook/Thumbnail.png"),MAX_KEYED_IMAGE,budget)?
         .and_then(|b|decode_brush_bytes(&b).ok()).map(icon_from_image);
     Ok(ImportedBrushDraft{
+        color_dynamics:ColorDynamics{
+            stroke:[p.number("dynamicsJitterStrokeHue").unwrap_or(0.0),p.number("dynamicsJitterStrokeSaturation").unwrap_or(0.0),
+                p.number("dynamicsJitterStrokeLightness").unwrap_or(0.0).max(p.number("dynamicsJitterStrokeDarkness").unwrap_or(0.0))],
+            dab:[p.number("dynamicsJitterHue").unwrap_or(0.0),p.number("dynamicsJitterSaturation").unwrap_or(0.0),
+                p.number("dynamicsJitterLightness").unwrap_or(0.0).max(p.number("dynamicsJitterDarkness").unwrap_or(0.0))],
+        }.normalized(),
         wet_mix:p.number("dynamicsMix").unwrap_or(0.0).clamp(0.0,1.0),
         dual,
         grain,
@@ -1362,7 +1502,7 @@ fn keyed_draft<R:Read+std::io::Seek>(zip:&mut zip::ZipArchive<R>,prefix:&str,sou
         follow_stroke:p.number("shapeRollMode").unwrap_or(0.0)>=0.5,
         scatter:p.number("plotJitter").unwrap_or(0.0).clamp(0.0,3.0),
         random_tip:false,tip_scale:1.0,render_mode:CustomBrushRenderMode::Stamp,auxiliary_resource_path:None,
-        compatibility_note:format!("Author: {author}. Embedded shape and supported scalar settings imported. Size, spacing, pressure and jitter are approximate; valid overall/size/opacity pressure curves are interpolated; {grain_note} {dual_note} Wet dilution uses an approximate layer-color pickup on stroke release; canvas-fixed grain, independent dual strokes and external engines are not rendered by this adapter. Original source retained."),
+        compatibility_note:format!("Author: {author}. Embedded shape and supported scalar settings imported. Size, spacing, pressure and jitter are approximate; valid overall/size/opacity pressure curves are interpolated; {grain_note} {dual_note} HSV color jitter is approximate; wet dilution uses an approximate layer-color pickup on stroke release; canvas-fixed grain, independent dual strokes and external engines are not rendered by this adapter. Original source retained."),
     })
 }
 
@@ -1471,6 +1611,7 @@ fn parse_abr_preview_fallback(bytes:&[u8],path:&Path)->Result<Vec<ImportedBrushD
     for entry in set.entries.into_iter().take(MAX_IMPORT_BRUSHES) {
         if let TipPreview::Available(bitmap)=entry.tip {
             out.push(ImportedBrushDraft{
+        color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
         grain:None,
@@ -1541,7 +1682,11 @@ fn map_abr_preset(brush:crate::procraft_abr::AbrBrush,path:&Path)->Option<Import
     if brush.dual.is_some(){
         unsupported.push(if dual.is_some(){"independent dual-stroke dynamics and proprietary dual blend modes"}else{"invalid secondary tip"});
     }
-    if brush.color.is_some(){unsupported.push("color dynamics");}
+    let color_dynamics=brush.color.map(|c|{
+        let amplitudes=[c.hue,c.saturation,c.brightness];
+        if c.per_tip{ColorDynamics{stroke:[0.;3],dab:amplitudes}}else{ColorDynamics{stroke:amplitudes,dab:[0.;3]}}
+    }).unwrap_or_default().normalized();
+    if brush.color.is_some_and(|c|c.background>0.0){unsupported.push("foreground/background color mixing");}
     if brush.noise{unsupported.push("noise");}
     if brush.blend.as_deref().is_some_and(|s|s!="Nrml"){unsupported.push("blend mode");}
     if d.size_jitter>0.0 || d.angle_jitter>0.0 || d.roundness_jitter>0.0 || d.opacity_jitter>0.0 || d.flow_jitter>0.0 || d.flip_x || d.flip_y{unsupported.push("random dynamics");}
@@ -1551,6 +1696,7 @@ fn map_abr_preset(brush:crate::procraft_abr::AbrBrush,path:&Path)->Option<Import
     if brush.scatter.is_some_and(|s|s.both_axes || s.count>1 || s.count_jitter>0.0 || s.control!=0 || s.count_control!=0){unsupported.push("advanced scatter");}
     let limitations=if unsupported.is_empty(){"No additional recognized unsupported settings.".to_owned()}else{format!("Not rendered: {}.",unsupported.join(", "))};
     Some(ImportedBrushDraft{
+        color_dynamics,
         wet_mix:0.0,
         dual,
         grain,
@@ -1563,7 +1709,7 @@ fn map_abr_preset(brush:crate::procraft_abr::AbrBrush,path:&Path)->Option<Import
         size_pressure,opacity_pressure,angle_deg:if brush.angle.is_finite(){brush.angle.to_degrees().rem_euclid(360.0)}else{0.0},
         follow_stroke:d.tip && d.angle_control==ANGLE_BY_DIRECTION,
         scatter,random_tip:false,tip_scale:1.0,render_mode:CustomBrushRenderMode::Stamp,auxiliary_resource_path:None,
-        compatibility_note:format!("ABR descriptor settings mapped to Stick's stamp engine. Embedded grain uses tip-local repeat; secondary tips use local multiply masks. Pressure and scattering are approximate. {limitations} Original ABR retained."),
+        compatibility_note:format!("ABR descriptor settings mapped to Stick's stamp engine. Embedded grain uses tip-local repeat; secondary tips use local multiply masks. Pressure, scattering and HSV color variation are approximate. {limitations} Original ABR retained."),
     })
 }
 
@@ -1590,6 +1736,7 @@ fn import_gbr_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
     let data=fs::read(path).map_err(|e|e.to_string())?;
     let (name,tip,spacing,_)=parse_gbr(&data,0)?;
     Ok(vec![ImportedBrushDraft{
+        color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
         grain:None,
@@ -1629,6 +1776,7 @@ fn parse_gih_bytes(data:&[u8],path:&Path)->Result<Vec<ImportedBrushDraft>,String
     }
     if tips.is_empty(){return Err("GIH contains no readable tips".into())}
     Ok(vec![ImportedBrushDraft{
+        color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
         grain:None,
@@ -1952,6 +2100,7 @@ Stick refused the old round-tip fallback because it changes the brush."
     };
 
     Ok(ImportedBrushDraft{
+        color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
         grain:None,
@@ -2050,6 +2199,7 @@ fn parse_myb_bytes(bytes:&[u8],path:&Path)->Result<Vec<ImportedBrushDraft>,Strin
         round_tip(128,hardness)
     };
     Ok(vec![ImportedBrushDraft{
+        color_dynamics:ColorDynamics::default(),
         wet_mix:if base("eraser",0.0)>0.01 || base("lock_alpha",0.0)>0.01 {0.0}else{base("smudge",0.0).clamp(0.0,1.0)},
         dual:None,
         grain:None,
@@ -2158,6 +2308,7 @@ fn import_sut_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
     }
 
     Ok(vec![ImportedBrushDraft{
+        color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
         grain:None,
@@ -2478,6 +2629,7 @@ fn import_blend_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
             };
 
             out.push(ImportedBrushDraft{
+        color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
         grain:None,
@@ -2997,6 +3149,7 @@ mod tests {
     #[test]
     fn imported_krita_ten_percent_spacing_is_dense_not_beads() {
         let meta=CustomBrushMeta{
+        color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
         grain:None,
@@ -3060,6 +3213,7 @@ mod tests {
     #[test]
     fn continuous_external_brush_preserves_vendor_spacing_at_large_sizes() {
         let meta=CustomBrushMeta{
+        color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
         grain:None,
@@ -3376,5 +3530,36 @@ mod wet_mix_tests{
         let keep=1.0-overlay[3] as f32/255.0;
         let composed=[overlay[0],overlay[1],(overlay[2] as f32+255.0*keep).round() as u8,255];
         assert!(back.iter().zip(composed).all(|(a,b)|a.abs_diff(b)<=1));
+    }
+}
+
+#[cfg(test)]
+mod color_dynamics_tests{
+    use super::*;
+    #[test]
+    fn legacy_preserves_rgb_and_invalid_amplitudes_are_sanitized(){
+        let base=[30,120,220];
+        assert_eq!(ColorDynamics::default().rgb(base,5,8),base);
+        let c=ColorDynamics{stroke:[f32::NAN,2.0,-1.0],dab:[0.;3]}.normalized();
+        assert_eq!(c.stroke,[0.,1.,0.]);
+    }
+    #[test]
+    fn dab_and_stroke_variation_are_deterministic(){
+        let base=[120,70,30];let c=ColorDynamics{stroke:[0.;3],dab:[0.7,0.2,0.2]};
+        assert_eq!(c.rgb(base,42,7),c.rgb(base,42,7));
+        assert_ne!(c.rgb(base,42,7),c.rgb(base,42,8));
+        let c=ColorDynamics{stroke:[0.7,0.2,0.2],dab:[0.;3]};
+        assert_eq!(c.rgb(base,42,7),c.rgb(base,42,8));
+        assert_ne!(c.rgb(base,42,7),c.rgb(base,43,7));
+        assert_eq!(serde_json::from_str::<ColorDynamics>(&serde_json::to_string(&c).unwrap()).unwrap(),c);
+    }
+    #[test]
+    fn abr_color_jitter_maps_per_tip_or_per_stroke(){
+        use crate::procraft_abr::{AbrBrush,AbrColor};
+        for per_tip in [true,false]{
+            let b=AbrBrush{color:Some(AbrColor{hue:0.2,saturation:0.4,brightness:0.3,background:0.,per_tip}),..Default::default()};
+            let d=map_abr_preset(b,Path::new("color.abr")).unwrap();
+            assert_eq!(if per_tip{d.color_dynamics.dab}else{d.color_dynamics.stroke},[0.2,0.4,0.3]);
+        }
     }
 }
