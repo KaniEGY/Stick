@@ -1064,32 +1064,52 @@ pub fn draw_icon(painter: &egui::Painter, rect: egui::Rect, id: &str) -> bool {
 
 // Bounded shared raster path for variable-color strokes. Rendering in one
 // ordered surface avoids changing the order of differently colored dabs.
-fn dynamic_color_raster(stroke:&Stroke,brush:&RuntimeBrush,rgba:[u8;4])->Option<(Pixmap,i32,i32)>{
+// Use full project-pixel resolution whenever it fits. Large dry strokes
+// may use a coarser bounded raster, without dropping texture or HSV dynamics.
+fn dynamic_raster_dimensions(width:u32,height:u32,stamps:&[Stamp])->Option<(u32,u32,u32)>{
+    if width==0||height==0{return None;}
+    for step in [1u32,2,4,8,16]{
+        let w=width.div_ceil(step);let h=height.div_ceil(step);
+        if w>4096||h>4096||u64::from(w)*u64::from(h)>MAX_WET_PIXELS{continue;}
+        let scale=step as f32;
+        let work=stamps.iter().fold(0u64,|total,s|{
+            let rx=(s.along[0].abs()+s.across[0].abs())/scale;
+            let ry=(s.along[1].abs()+s.across[1].abs())/scale;
+            total.saturating_add(((2.0*rx+2.0).ceil() as u64).saturating_mul((2.0*ry+2.0).ceil() as u64))
+        });
+        if work<=MAX_WET_WORK{return Some((w,h,step));}
+    }
+    None
+}
+fn dynamic_raster_transform(x:i32,y:i32,step:u32)->Transform{
+    Transform::from_scale(step as f32,step as f32)
+        .post_concat(Transform::from_translate(x as f32,y as f32))
+}
+fn dynamic_color_raster(stroke:&Stroke,brush:&RuntimeBrush,rgba:[u8;4])->Option<(Pixmap,i32,i32,u32)>{
     if stroke.points.is_empty()||stroke.points.len()>20_000{return None;}
     if !stroke.base_width.is_finite()||!(0.25..=2000.0).contains(&stroke.base_width)||
         stroke.points.iter().any(|p|!p.x.is_finite()||!p.y.is_finite()||!p.pressure.is_finite()||p.x.abs()>1e6||p.y.abs()>1e6){return None;}
     let mut stamps=Vec::new();emit_all_stamps(stroke,brush,Some(8000),|s|stamps.push(s));
     if stamps.is_empty(){return None;}
     let (mut x0,mut y0,mut x1,mut y1)=(f32::INFINITY,f32::INFINITY,f32::NEG_INFINITY,f32::NEG_INFINITY);
-    let mut work=0u64;
     for s in &stamps{
         let rx=s.along[0].abs()+s.across[0].abs();let ry=s.along[1].abs()+s.across[1].abs();
         if !rx.is_finite()||!ry.is_finite()||s.center.iter().any(|v|!v.is_finite()){return None;}
         x0=x0.min(s.center[0]-rx);y0=y0.min(s.center[1]-ry);x1=x1.max(s.center[0]+rx);y1=y1.max(s.center[1]+ry);
-        work=work.saturating_add(((2.0*rx+2.0).ceil() as u64).saturating_mul((2.0*ry+2.0).ceil() as u64));
     }
-    if work>MAX_WET_WORK{return None;}
     let (x,y)=((x0-1.0).floor() as i32,(y0-1.0).floor() as i32);
-    let (w,h)=(((x1+1.0).ceil()-x as f32) as u32,((y1+1.0).ceil()-y as f32) as u32);
-    if w==0||h==0||w>4096||h>4096||u64::from(w)*u64::from(h)>MAX_WET_PIXELS{return None;}
+    let (width,height)=(((x1+1.0).ceil()-x as f32) as u32,((y1+1.0).ceil()-y as f32) as u32);
+    let (w,h,step)=dynamic_raster_dimensions(width,height,&stamps)?;
+    let scale=step as f32;
     let mut pix=Pixmap::new(w,h)?;
     let seed=hash_id(&stroke_cache_token(stroke));
     for (ordinal,s) in stamps.into_iter().enumerate(){
         let rgb=brush.meta.color_dynamics.rgb([rgba[0],rgba[1],rgba[2]],seed,ordinal as u32).map(|v|v as f32/255.0);
         let alpha=rgba[3] as f32/255.0*s.flow;
         let depth=grain_stamp_depth(brush.fixed_grain.as_ref(),s.pressure,seed,ordinal as u32);
-        let (cx,cy)=(s.center[0]-x as f32,s.center[1]-y as f32);
-        let [ax,ay]=s.along;let [bx,by]=s.across;let det=ax*by-ay*bx;
+        let (cx,cy)=((s.center[0]-x as f32)/scale,(s.center[1]-y as f32)/scale);
+        let [ax,ay]=s.along.map(|v|v/scale);let [bx,by]=s.across.map(|v|v/scale);
+        let det=ax*by-ay*bx;
         if !det.is_finite()||det.abs()<1e-6{continue;}
         let rx=ax.abs()+bx.abs();let ry=ay.abs()+by.abs();
         let left=(cx-rx).floor().clamp(0.0,w as f32) as u32;let right=(cx+rx).ceil().clamp(0.0,w as f32) as u32;
@@ -1102,13 +1122,13 @@ fn dynamic_color_raster(stroke:&Stroke,brush:&RuntimeBrush,rgba:[u8;4])->Option<
             if u.abs()>1.0||v.abs()>1.0{continue;}
             let cov=sample_mask(tip,(u+1.0)*0.5*tip.width as f32-0.5,(v+1.0)*0.5*tip.height as f32-0.5);
             let coverage=stamp_grain_coverage(brush.fixed_grain.as_ref(),tip,s.is_dual,
-                [x as f32+px as f32+0.5,y as f32+py as f32+0.5],[u,v],depth,cov);
+                [x as f32+(px as f32+0.5)*scale,y as f32+(py as f32+0.5)*scale],[u,v],depth,cov);
             let a=(alpha*coverage).clamp(0.0,1.0);if a<=0.0{continue;}
             let i=(py as usize*w as usize+px as usize)*4;
             over_pixel(&mut pix.data_mut()[i..i+4],rgb,a);
         }}
     }
-    Some((pix,x,y))
+    Some((pix,x,y,step))
 }
 fn dynamic_color_preview(painter:&egui::Painter,stroke:&Stroke,brush:&RuntimeBrush,rgba:[u8;4],
     to_screen:&impl Fn(f32,f32)->egui::Pos2)->bool{
@@ -1121,19 +1141,19 @@ fn dynamic_color_preview(painter:&egui::Painter,stroke:&Stroke,brush:&RuntimeBru
     for p in &stroke.points{p.x.to_bits().hash(&mut hash);p.y.to_bits().hash(&mut hash);p.pressure.to_bits().hash(&mut hash);}
     let signature=hash.finish();
     let ctx=painter.ctx();
-    type Cache=(u64,egui::TextureHandle,i32,i32,u32,u32);
+    type Cache=(u64,egui::TextureHandle,i32,i32,u32,u32,u32);
     let cached=ctx.data(|d|d.get_temp::<Cache>(key));
-    let (texture,x,y,w,h)=if let Some((sig,tex,x,y,w,h))=cached.as_ref().filter(|c|c.0==signature){
-        let _=sig;(tex.clone(),*x,*y,*w,*h)
+    let (texture,x,y,w,h,step)=if let Some((sig,tex,x,y,w,h,step))=cached.as_ref().filter(|c|c.0==signature){
+        let _=sig;(tex.clone(),*x,*y,*w,*h,*step)
     }else{
-        let Some((pix,x,y))=dynamic_color_raster(stroke,brush,rgba) else{return false;};
+        let Some((pix,x,y,step))=dynamic_color_raster(stroke,brush,rgba) else{return false;};
         let (w,h)=(pix.width(),pix.height());
         let pixels=pix.pixels().iter().map(|p|{let c=p.demultiply();egui::Color32::from_rgba_unmultiplied(c.red(),c.green(),c.blue(),c.alpha())}).collect();
         let image=egui::ColorImage{size:[w as usize,h as usize],pixels};
         let tex=if let Some((_,mut tex,..))=cached{tex.set(image,egui::TextureOptions::LINEAR);tex}
             else{ctx.load_texture("variable color brush",image,egui::TextureOptions::LINEAR)};
-        ctx.data_mut(|d|d.insert_temp(key,(signature,tex.clone(),x,y,w,h)));
-        (tex,x,y,w,h)
+        ctx.data_mut(|d|d.insert_temp(key,(signature,tex.clone(),x,y,w,h,step)));
+        (tex,x,y,w,h,step)
     };
     // Bounded LRU for generated raster preview textures. The handle in the
     // current mesh is kept alive by the local texture until submission.
@@ -1148,7 +1168,7 @@ fn dynamic_color_preview(painter:&egui::Painter,stroke:&Stroke,brush:&RuntimeBru
         data.insert_temp(order_id,entries);
     });
     let mut mesh=egui::Mesh::with_texture(texture.id());
-    let (x,y)=(x as f32,y as f32);let (r,b)=(x+w as f32,y+h as f32);
+    let (x,y)=(x as f32,y as f32);let (r,b)=(x+w as f32*step as f32,y+h as f32*step as f32);
     for (px,py,u,v) in [(x,y,0.,0.),(r,y,1.,0.),(r,b,1.,1.),(x,b,0.,1.)]{
         mesh.vertices.push(egui::epaint::Vertex{pos:to_screen(px,py),uv:egui::pos2(u,v),color:egui::Color32::WHITE});
     }
@@ -1259,9 +1279,9 @@ pub fn export(
     }
     if brush.tips.is_empty(){return true;}
     let independent_dual=brush.meta.dual.as_ref().is_some_and(|d|d.independent);
-    if let Some((pix,x,y))=(brush.meta.color_dynamics.active()||brush.fixed_grain.is_some()).then(||dynamic_color_raster(stroke,brush,[stroke.color[0],stroke.color[1],stroke.color[2],alpha])).flatten(){
+    if let Some((pix,x,y,step))=(brush.meta.color_dynamics.active()||brush.fixed_grain.is_some()).then(||dynamic_color_raster(stroke,brush,[stroke.color[0],stroke.color[1],stroke.color[2],alpha])).flatten(){
         target.draw_pixmap(0,0,pix.as_ref(),&PixmapPaint{quality:FilterQuality::Bilinear,..Default::default()},
-            Transform::from_translate(x as f32,y as f32).post_concat(transform),None);
+            dynamic_raster_transform(x,y,step).post_concat(transform),None);
         return true;
     }
 
@@ -4313,16 +4333,39 @@ mod dual_tests{
         assert_eq!(d.roundness_jitter,0.4);assert_eq!(d.roundness_min,0.5);
     }
     #[test]
+    fn large_dry_raster_preserves_texture_and_project_extent_at_reduced_resolution(){
+        let mut meta=dual_test_meta(1.0);meta.dual=None;
+        let mut grain=grain_from_mask(TipMask{width:2,height:1,data:vec![64,64]},1.0,0.9,false).unwrap();
+        grain.canvas_fixed=true;
+        let mut brush=RuntimeBrush{fixed_grain:Some(grain),dual_tip:None,meta,tips:vec![round_tip(24,0.9)],icon:None,hokusai:None};
+        let mut stroke=dual_test_stroke();
+        stroke.points[1].x=5010.0;
+        let (textured,x,y,step)=dynamic_color_raster(&stroke,&brush,[30,80,150,255]).unwrap();
+        assert!(step>1);assert!(textured.width()<=4096);
+        assert!(u64::from(textured.width())*u64::from(textured.height())<=MAX_WET_PIXELS);
+        assert!(x as f32+textured.width() as f32*step as f32>=5010.0);
+        assert!(textured.pixels().iter().any(|p|p.alpha()>0));
+        brush.fixed_grain=None;
+        let (plain,px,py,ps)=dynamic_color_raster(&stroke,&brush,[30,80,150,255]).unwrap();
+        assert_eq!((px,py,ps),(x,y,step));assert_ne!(textured.data(),plain.data());
+        let transform=dynamic_raster_transform(11,23,2);
+        let mut point=[tiny_skia::Point::from_xy(3.0,4.0)];
+        transform.map_points(&mut point);
+        assert_eq!((point[0].x,point[0].y),(17.0,31.0));
+        assert_eq!(dynamic_raster_dimensions(100,100,&[]),Some((100,100,1)));
+        assert!(dynamic_raster_dimensions(1_000_000,1_000_000,&[]).is_none());
+    }
+    #[test]
     fn independent_dual_raster_contains_primary_and_secondary_coverage(){
         let stroke=dual_test_stroke();
         let mut with_meta=dual_test_meta(1.0);
         let with_dual=RuntimeBrush{fixed_grain:None,dual_tip:Some(round_tip(12,0.9)),
             meta:with_meta.clone(),tips:vec![round_tip(24,0.9)],icon:None,hokusai:None};
-        let (with_pix,_,_)=dynamic_color_raster(&stroke,&with_dual,[30,80,150,255]).unwrap();
+        let (with_pix,_,_,_)=dynamic_color_raster(&stroke,&with_dual,[30,80,150,255]).unwrap();
         with_meta.dual=None;
         let primary=RuntimeBrush{fixed_grain:None,dual_tip:None,meta:with_meta,
             tips:vec![round_tip(24,0.9)],icon:None,hokusai:None};
-        let (primary_pix,_,_)=dynamic_color_raster(&stroke,&primary,[30,80,150,255]).unwrap();
+        let (primary_pix,_,_,_)=dynamic_color_raster(&stroke,&primary,[30,80,150,255]).unwrap();
         assert_ne!(with_pix.data(),primary_pix.data(),
             "independent secondary stamps must change the rendered raster even when their coverage stays inside the primary tip");
     }
@@ -4643,9 +4686,9 @@ pub fn studio_freehand(meta:&CustomBrushMeta,paths:&[Vec<crate::project::StrokeP
         let stroke=Stroke{points:points.clone(),color:[rgb[0],rgb[1],rgb[2],255],fill_color:None,base_width:meta.default_size.clamp(1.0,64.0),
             is_vector:false,brush_preset:crate::project::KritaBrushPreset::GPenInk,opacity:meta.opacity,
             brush_texture_id:Some(format!("custom:{}:studio-sample-{i}",meta.id)),tip_shape:crate::project::BrushTipShape::Round};
-        let (pix,x,y)=dynamic_color_raster(&stroke,&brush,[rgb[0],rgb[1],rgb[2],(meta.opacity*255.0).round() as u8])
+        let (pix,x,y,step)=dynamic_color_raster(&stroke,&brush,[rgb[0],rgb[1],rgb[2],(meta.opacity*255.0).round() as u8])
             .ok_or("Preview exceeds its render budget")?;
-        canvas.draw_pixmap(x,y,pix.as_ref(),&PixmapPaint::default(),Transform::identity(),None);
+        canvas.draw_pixmap(0,0,pix.as_ref(),&PixmapPaint{quality:FilterQuality::Bilinear,..Default::default()},dynamic_raster_transform(x,y,step),None);
     }
     let pixels=canvas.pixels().iter().map(|p|egui::Color32::from_rgb(p.red(),p.green(),p.blue())).collect();
     Ok(egui::ColorImage{size:[360,168],pixels})
