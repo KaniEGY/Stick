@@ -1014,6 +1014,25 @@ mod tests {
     }
 
     #[test]
+    fn handshake_reader_rejects_oversized_packet_before_body_allocation(){
+        let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();
+        let address=listener.local_addr().unwrap();
+        let sender=thread::spawn(move||{
+            let mut stream=TcpStream::connect(address).unwrap();
+            stream.write_all(&((MAX_HANDSHAKE_PACKET_BYTES as u32)+1).to_be_bytes()).unwrap();
+        });
+        let (mut stream,_)=listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let running=AtomicBool::new(true);
+        let result=packet_read_until(
+            &mut stream,&running,MAX_HANDSHAKE_PACKET_BYTES,
+            Instant::now()+Duration::from_secs(1)
+        );
+        assert_eq!(result.unwrap_err().kind(),io::ErrorKind::InvalidData);
+        sender.join().unwrap();
+    }
+
+    #[test]
     fn auth_failure_limiter_blocks_repeated_wrong_passwords_per_ip(){
         let limiter=AuthFailureLimiter::default();
         let ip:IpAddr="127.0.0.1".parse().unwrap();
