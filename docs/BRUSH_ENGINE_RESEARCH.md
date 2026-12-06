@@ -119,3 +119,7 @@ Grain metadata adds an optional canvas-fixed flag (legacy defaults to tip-local)
 ## Follow-up: independent dual-tip stamp stream
 
 Dual metadata gains backward-compatible optional fields: independent (default false), relative spacing (default 1.0), scatter, follow-stroke rotation and angle jitter. Legacy ABR dual presets continue to use the existing mask-intersection renderer. Users can opt into an independent secondary dab stream in Brush Studio; it has its own spacing multiplier, scale, scatter and deterministic angle jitter, and can follow stroke direction. The shared ordered raster path composites both streams for preview/export and wet pickup, while preserving the primary tip's normal renderer for legacy presets. Dry Studio preview uses the same stream. This is not yet a full Photoshop/Krita dual-brush implementation: secondary blend modes, separate tip collections, count/jitter controls and live wet mixing remain unsupported. Raster path bounds remain in force. Existing JSON metadata deserializes with legacy behavior.
+
+## Dual stream verification
+
+The dual stream has dedicated regression coverage: legacy JSON defaults to mask mode; new metadata round-trips; independent secondary stamps preserve a stable seed across redraw/export; and reducing its spacing multiplier increases dab count without changing the primary spacing. Wet pickup now consumes both primary and independent secondary stamps in the same ordered stream.

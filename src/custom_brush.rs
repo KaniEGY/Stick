@@ -3526,10 +3526,50 @@ mod dual_tests{
         assert_eq!(dual.source_mode,"Mltp");
     }
     #[test]
-    fn old_metadata_defaults_dual_to_none_and_new_metadata_round_trips(){
+    fn old_metadata_defaults_to_legacy_mask_and_new_metadata_round_trips(){
+        let old=r#"{"path":"dual_tip.png","scale":0.5,"angle_deg":90.0,"strength":0.8,"source_mode":"Mltp"}"#;
+        let legacy: DualMeta=serde_json::from_str(old).unwrap();
+        assert!(!legacy.independent);assert_eq!(legacy.spacing,1.0);assert_eq!(legacy.scatter,0.0);
+        assert!(!legacy.follow_stroke);assert_eq!(legacy.angle_jitter,0.0);
         let d=DualMeta{independent:true,spacing:0.7,scatter:0.25,follow_stroke:true,angle_jitter:12.0,
             path:"dual_tip.png".into(),scale:0.5,angle_deg:90.0,strength:0.8,source_mode:"Mltp".into()};
         assert_eq!(serde_json::from_str::<DualMeta>(&serde_json::to_string(&d).unwrap()).unwrap(),d);
+    }
+    fn dual_test_meta(spacing:f32)->CustomBrushMeta{
+        CustomBrushMeta{color_dynamics:ColorDynamics::default(),wet_mix:0.0,
+            dual:Some(DualMeta{independent:true,spacing,scatter:0.4,follow_stroke:true,angle_jitter:20.0,
+                path:"dual.png".into(),scale:0.5,angle_deg:15.0,strength:0.8,source_mode:"Mltp".into()}),
+            grain:None,pressure_curves:PressureCurves::default(),id:"dual-test".into(),name:"Dual test".into(),
+            source_format:"test".into(),source_path:"dual.abr".into(),icon_path:"".into(),tip_paths:vec![],
+            default_size:24.0,spacing:0.2,opacity:1.0,flow:1.0,size_pressure:0.0,opacity_pressure:0.0,
+            angle_deg:0.0,follow_stroke:false,scatter:0.0,random_tip:false,tip_scale:1.0,
+            render_mode:CustomBrushRenderMode::Stamp,engine_version:CUSTOM_BRUSH_ENGINE_VERSION,
+            disabled_reason:String::new(),compatibility_note:String::new()}
+    }
+    fn dual_test_stroke()->Stroke{
+        Stroke{points:vec![crate::project::StrokePoint{x:10.0,y:20.0,pressure:1.0},
+            crate::project::StrokePoint{x:70.0,y:20.0,pressure:1.0}],color:[30,80,150,255],fill_color:None,
+            base_width:20.0,is_vector:false,brush_preset:crate::project::KritaBrushPreset::GPenInk,
+            opacity:1.0,brush_texture_id:Some("custom:dual-test:fixed-seed".into()),
+            tip_shape:crate::project::BrushTipShape::Round}
+    }
+    #[test]
+    fn independent_secondary_stream_has_own_spacing_and_stable_jitter(){
+        let stroke=dual_test_stroke();
+        let make=|spacing|{
+            let meta=dual_test_meta(spacing);
+            RuntimeBrush{fixed_grain:None,dual_tip:Some(round_tip(12,0.9)),meta,
+                tips:vec![round_tip(24,0.9)],icon:None,hokusai:None}
+        };
+        let mut normal=Vec::new();emit_dual_stamps(&stroke,&make(1.0),Some(8000),|s|normal.push(s));
+        let mut dense=Vec::new();emit_dual_stamps(&stroke,&make(0.5),Some(8000),|s|dense.push(s));
+        assert!(!normal.is_empty());assert!(normal.iter().all(|s|s.is_dual));
+        assert!(dense.len()>normal.len());
+        let mut repeat=Vec::new();emit_dual_stamps(&stroke,&make(1.0),Some(8000),|s|repeat.push(s));
+        assert_eq!(normal.len(),repeat.len());
+        for (a,b) in normal.iter().zip(repeat.iter()){
+            assert_eq!(a.center,b.center);assert_eq!(a.along,b.along);assert_eq!(a.across,b.across);
+        }
     }
 }
 
@@ -3577,7 +3617,7 @@ pub fn wet_mix_patch(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32)->Result<Stro
         return Err("Wet mix layer exceeds replay budget".into());
     }
     let mut stamps=Vec::new();
-    emit_stamps(stroke,&brush,Some(8000),|stamp|stamps.push(stamp));
+    emit_all_stamps(stroke,&brush,Some(8000),|stamp|stamps.push(stamp));
     if stamps.is_empty(){return Err("Empty wet stroke".into());}
     let (mut min_x,mut min_y,mut max_x,mut max_y)=(f32::INFINITY,f32::INFINITY,f32::NEG_INFINITY,f32::NEG_INFINITY);
     let mut work=0u64;
