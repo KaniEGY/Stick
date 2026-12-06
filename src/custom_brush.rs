@@ -1150,7 +1150,7 @@ fn dual_spacing_ratio(brush:&RuntimeBrush,dual:&DualMeta)->f32{
         CustomBrushRenderMode::Continuous=>brush.meta.spacing.clamp(0.04,0.35),
         CustomBrushRenderMode::Stamp=>brush.meta.spacing,
     };
-    (spacing*2.0*brush.meta.tip_scale*dual.spacing.clamp(0.1,4.0)).clamp(0.01,2.0)
+    (spacing*2.0*brush.meta.tip_scale*dual.scale*dual.spacing.clamp(0.1,4.0)).clamp(0.01,2.0)
 }
 fn emit_dual_stamps(stroke:&Stroke,brush:&RuntimeBrush,live_budget:Option<usize>,mut emit:impl FnMut(Stamp)){
     let (Some(dual),Some(tip))=(brush.meta.dual.as_ref(),brush.dual_tip.as_ref()) else{return;};
@@ -3754,6 +3754,14 @@ mod dual_tests{
         assert!(count(&with_pix)>count(&primary_pix));
     }
     #[test]
+    fn secondary_spacing_scales_with_its_own_tip_size(){
+        let mut meta=dual_test_meta(1.0);meta.spacing=0.2;
+        let brush=RuntimeBrush{fixed_grain:None,dual_tip:Some(round_tip(12,0.9)),meta,
+            tips:vec![round_tip(24,0.9)],icon:None,hokusai:None};
+        let dual=brush.meta.dual.as_ref().unwrap();
+        assert!((dual_spacing_ratio(&brush,dual)-0.2).abs()<0.001);
+    }
+    #[test]
     fn independent_secondary_count_and_pressure_are_applied_deterministically(){
         let stroke=dual_test_stroke();
         let make=|pressure_count:bool,count:u8|{
@@ -3773,7 +3781,9 @@ mod dual_tests{
     fn independent_secondary_stream_has_own_spacing_and_stable_jitter(){
         let stroke=dual_test_stroke();
         let make=|spacing|{
-            let meta=dual_test_meta(spacing);
+            let mut meta=dual_test_meta(spacing);
+            let d=meta.dual.as_mut().unwrap();d.size_jitter=0.25;d.scatter_both_axes=true;
+            d.scatter_pressure=true;d.flip_x=true;d.flip_y=true;
             RuntimeBrush{fixed_grain:None,dual_tip:Some(round_tip(12,0.9)),meta,
                 tips:vec![round_tip(24,0.9)],icon:None,hokusai:None}
         };
