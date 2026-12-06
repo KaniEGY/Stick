@@ -4,6 +4,7 @@ mod brushes;
 mod brush_engine;
 mod texture_brush;
 mod custom_brush;
+mod hokusai_engine;
 mod stroke_geometry;
 mod sculpt_tools;
 mod stylus;
@@ -4427,7 +4428,7 @@ impl StickApp {
             opacity: if vector { self.vector_pen_opacity } else { self.brush_opacity },
             brush_preset: if vector { KritaBrushPreset::SmoothInk } else { self.active_krita_brush },
             brush_texture_id: if vector { None } else {
-                self.active_custom_brush.as_ref().map(|id| format!("custom:{id}"))
+                self.active_custom_brush.as_ref().map(|id| custom_brush::stroke_reference(id))
             },
             tip_shape: if vector { self.vector_pen_cap } else { self.brush_tip_shape },
         });

@@ -28,6 +28,7 @@ base64 = "0.22"
 getrandom = "0.2"
 keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
 brushkit-preview = { version = "0.14.1", default-features = false }
+hokusai = { version = "0.3.0", default-features = false, features = ["myb-json", "tile-mem"] }
 flate2 = "1.0"
 rusqlite = { version = "0.32", features = ["bundled"] }
 blend = "0.9"

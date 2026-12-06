@@ -1,0 +1,72 @@
+# Stick brush-engine research and integration plan
+
+Research snapshot: 6 December 2026.
+
+## Decision
+
+Use Hokusai 0.3.0 as Stick's native dynamic engine for MyPaint .myb presets. Keep Stick's current import adapters and raster-stamp fallback for other vendor formats. Do not replace the whole drawing renderer with ProCraft or a second GPU framework in this pass.
+
+## Hokusai
+
+Repository: https://github.com/reearth/hokusai
+Crate: https://crates.io/crates/hokusai
+License: MIT OR Apache-2.0
+Minimum Rust version in the upstream workspace: 1.88.
+
+Hokusai is a pure-Rust brush engine inspired by libmypaint. The umbrella crate provides the MyPaint JSON parser and a reference in-memory tiled surface. Its parser preserves unknown settings for round-tripping. Upstream documents close brush-pack compatibility, but not perfect parity: 188 of 196 tested presets match the current reference suite.
+
+Stick uses the memory-tiled backend and its existing tiny-skia renderer. The adapter converts Hokusai's premultiplied linear-light tiles into Stick's existing premultiplied sRGB pixmap. This avoids pulling in Hokusai's separate tiny-skia backend and avoids a second tiny-skia version.
+
+Current integration:
+- MyPaint .myb files are parsed by Hokusai and rendered dynamically in both canvas preview and raster export.
+- Pressure mappings, hardness, spacing, shape, scatter, smudge settings and supported libmypaint dynamics remain part of the preset rather than being reduced to one static stamp.
+- Existing importers still create a raster preview tip, which is retained as a safe fallback if a preset cannot be parsed or exceeds the renderer's safety limits.
+- Stick's current StrokePoint stores position and pressure only. Hokusai speed is therefore estimated from sampled point distance; stylus tilt and exact event timestamps are not yet persisted.
+- Hokusai's upstream notes that its legacy stroke_to path does not yet provide full parity for the spectral pigment-mixing paint mode. Do not advertise all MyPaint wet-pigment presets as perfectly identical to MyPaint.
+
+## ProCraft study
+
+Repository: https://github.com/bearcraft-studios/procraft
+License declared by the project: MIT OR Apache-2.0.
+
+The most useful architectural separation is:
+- engine: brush data model, settings, pressure curves, textures, shape/grain resources and brush-file parsing.
+- GPU: tiled canvas rendering, stamp submission and specialized smudge processing.
+- core: brush-library organization, presets and application-level orchestration.
+- bundled plugins: optional engine-specific integrations, including a Krita-brush plugin.
+
+The brush-file model is particularly useful: it keeps shape, grain, metallic and roughness resources separate from settings; stores pressure curves for individual controls; and represents dual brushes explicitly. The library model groups brushes into named sets and preserves the selected paint, smudge and erase brushes. This is a better long-term direction than treating every imported brush as only a PNG tip plus a handful of scalar values.
+
+What Stick should adopt from the study:
+1. A versioned BrushPreset model with grouped settings for Stroke, Shape, Texture/Grain, Dynamics, Color, Wet Mix and Rendering.
+2. Brush resources stored beside the preset with safe relative paths, hashes, thumbnails and import provenance.
+3. Brush sets and packs with stable IDs, names, author metadata and deterministic import results.
+4. A Brush Studio preview canvas so users can test pressure ramps, spacing, tilt, texture and wet blending before saving.
+5. A renderer interface that lets Hokusai, Stick's raster-stamp engine and future GPU engines coexist without changing project-file semantics.
+6. Tile-level caching and bounded smudge buffers before attempting a wholesale GPU rewrite.
+
+What not to transplant now:
+- Do not port ProCraft's complete engine and wgpu canvas wholesale. It is a much larger rendering subsystem than Stick needs for the first Hokusai integration.
+- Do not copy ProCraft code without preserving its MIT/Apache notices and attribution.
+- Do not promise native parity for every Krita, Photoshop or Clip Studio preset. Their proprietary or application-specific dynamics need format-specific adapters or dedicated engine integrations.
+
+## Format compatibility strategy
+
+| Format | Stick strategy |
+|---|---|
+| MyPaint .myb | Hokusai dynamic engine; raster fallback retained |
+| Photoshop .abr | Existing tip importer and supported metadata mapping; not full Photoshop engine parity |
+| Krita .kpp / .bundle | Existing parser and resource resolution; some brush engines remain partial |
+| Clip Studio .sut / .sutg | Existing importer; unsupported vendor dynamics must be reported |
+| GIMP .gbr / .gih / .vbr | Existing native tip and generated-brush importers |
+| PNG and other image tips | Raster stamp brushes |
+
+Future work should add explicit .brush, .brushset and .brushlibrary readers only after their archive/resource semantics and licensing are tested. A successful file selection must never silently turn an unsupported preset into a generic round brush.
+
+## Validation gates
+
+- Canvas preview and PNG/video export must use the same Hokusai stroke path.
+- Old project files and old custom-brush metadata must continue to load.
+- Invalid JSON, NaN settings, excessive curve points, oversized files and pathological render bounds must fail safely and fall back to the existing raster tip.
+- Test pressure ramps, single taps, short strokes, long curves, large brushes, erasing, transparency and repeated save/reopen.
+- Measure live frame time on low-end integrated graphics and on a midrange desktop before enabling expensive presets by default.

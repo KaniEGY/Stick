@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
@@ -111,6 +112,7 @@ struct RuntimeBrush {
     meta: CustomBrushMeta,
     tips: Vec<TipMask>,
     icon: Option<IconImage>,
+    hokusai: Option<hokusai::Brush>,
 }
 
 static RUNTIME: OnceLock<RwLock<HashMap<String, RuntimeBrush>>> = OnceLock::new();
@@ -340,8 +342,13 @@ pub fn install_draft(
 fn register_meta(meta: &CustomBrushMeta) {
     let tips: Vec<_> = meta.tip_paths.iter().filter_map(|p| load_tip(Path::new(p))).collect();
     let icon = load_icon(Path::new(&meta.icon_path));
+    let is_myb = Path::new(&meta.source_path).extension().and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("myb"));
+    let hokusai = if is_myb {
+        crate::hokusai_engine::load_brush(Path::new(&meta.source_path)).ok()
+    } else { None };
     if let Ok(mut map) = runtime().write() {
-        map.insert(meta.id.clone(), RuntimeBrush { meta: meta.clone(), tips, icon });
+        map.insert(meta.id.clone(), RuntimeBrush { meta: meta.clone(), tips, icon, hokusai });
     }
 }
 
@@ -366,7 +373,38 @@ pub fn recommended_sample_spacing(meta:&CustomBrushMeta, width:f32, zoom:f32)->f
 }
 
 pub fn stroke_custom_id(stroke: &Stroke) -> Option<&str> {
-    stroke.brush_texture_id.as_deref()?.strip_prefix("custom:")
+    let rest = stroke.brush_texture_id.as_deref()?.strip_prefix("custom:")?;
+    Some(rest.split(":").next().unwrap_or(rest))
+}
+
+static NEXT_STROKE_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// Give each imported-brush stroke a stable cache identity in the project file.
+pub fn stroke_reference(id: &str) -> String {
+    let mut random = [0u8; 8];
+    let token = if getrandom::getrandom(&mut random).is_ok() {
+        u64::from_le_bytes(random)
+    } else {
+        NEXT_STROKE_TOKEN.fetch_add(1, Ordering::Relaxed)
+    };
+    format!("custom:{id}:{token:016x}")
+}
+
+pub fn stroke_cache_token(stroke: &Stroke) -> String {
+    if let Some(rest) = stroke.brush_texture_id.as_deref().and_then(|v| v.strip_prefix("custom:")) {
+        if let Some((_, token)) = rest.split_once(":") {
+            return token.to_owned();
+        }
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    stroke.base_width.to_bits().hash(&mut hasher);
+    stroke.opacity.to_bits().hash(&mut hasher);
+    for point in &stroke.points {
+        point.x.to_bits().hash(&mut hasher);
+        point.y.to_bits().hash(&mut hasher);
+        point.pressure.to_bits().hash(&mut hasher);
+    }
+    format!("legacy-{:016x}", hasher.finish())
 }
 
 pub fn draw_icon(painter: &egui::Painter, rect: egui::Rect, id: &str) -> bool {
@@ -402,6 +440,12 @@ pub fn preview(
     let Ok(map)=runtime().read() else { return false };
     let Some(brush)=map.get(id) else { return false };
     if !brush.meta.disabled_reason.is_empty() { return true; }
+    if let Some(hokusai) = brush.hokusai.as_ref() {
+        let cache_id = format!("{}:{}", id, stroke_cache_token(stroke));
+        if crate::hokusai_engine::preview(painter, stroke, rgba, to_screen, hokusai, &cache_id) {
+            return true;
+        }
+    }
     if brush.tips.is_empty() { return true; }
 
     let ctx=painter.ctx();
@@ -459,6 +503,11 @@ pub fn export(
     let Ok(map)=runtime().read() else {return false};
     let Some(brush)=map.get(id) else {return false};
     if !brush.meta.disabled_reason.is_empty(){return true;}
+    if let Some(hokusai) = brush.hokusai.as_ref() {
+        if crate::hokusai_engine::export(target, stroke, alpha, transform, hokusai) {
+            return true;
+        }
+    }
     if brush.tips.is_empty(){return true;}
 
     let mut pixmaps=Vec::with_capacity(brush.tips.len());
@@ -2230,9 +2279,10 @@ mod tests {
         let stroke=Stroke{
             points:vec![],color:[0,0,0,255],fill_color:None,base_width:10.0,is_vector:false,
             brush_preset:crate::project::KritaBrushPreset::GPenInk,opacity:1.0,
-            brush_texture_id:Some("custom:abc123".into()),tip_shape:crate::project::BrushTipShape::Round,
+            brush_texture_id:Some("custom:abc123:stroke-token".into()),tip_shape:crate::project::BrushTipShape::Round,
         };
         assert_eq!(stroke_custom_id(&stroke),Some("abc123"));
+        assert_eq!(stroke_cache_token(&stroke),"stroke-token");
     }
 
     #[test]
