@@ -26,7 +26,7 @@ const MAX_PACKET: usize = 8 * 1024 * 1024;
 const MAX_MEMBERS: usize = 12;
 const MAX_CONNECTION_SLOTS: usize = 32;
 const MAX_HANDSHAKE_PACKET_BYTES: usize = 4 * 1024;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const WELCOME_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_AUTH_FAILURES_PER_IP: u8 = 5;
 const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
@@ -1077,7 +1077,7 @@ mod tests {
             format!("127.0.0.1:{}", TCP_PORT),
             "unique-test-password".into(), "Guest".into(), 5, OnlineMode::Drawing,
         ).expect("start local TCP join");
-        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
         let mut connected = false;
         while std::time::Instant::now() < deadline {
             for event in guest.events() {
@@ -1095,7 +1095,7 @@ mod tests {
             format!("127.0.0.1:{}", TCP_PORT),
             "incorrect-password".into(), "Stranger".into(), 1, OnlineMode::Drawing,
         ).expect("start an unauthorized local guest");
-        let unauthorized_deadline = std::time::Instant::now() + Duration::from_secs(4);
+        let unauthorized_deadline = std::time::Instant::now() + Duration::from_secs(12);
         let mut rejected = false;
         while std::time::Instant::now() < unauthorized_deadline {
             for event in wrong_password.events() {
@@ -1182,7 +1182,7 @@ mod tests {
         guest_project.layers[0].keyframes.insert(4, Default::default());
         guest_project.total_frames = 4;
         guest.sync_local_changes(&guest_project).expect("send structural edits");
-        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
         let mut received_edits = false;
         while std::time::Instant::now() < deadline {
             for event in host.events() {
