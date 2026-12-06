@@ -2502,6 +2502,7 @@ mod tests {
 #[cfg(test)]
 mod myb_zip_pack_tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn myb_inside_zip_keeps_native_hokusai_source() {
