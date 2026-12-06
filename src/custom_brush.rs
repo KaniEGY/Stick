@@ -147,6 +147,8 @@ fn apply_dual(tip:&mut TipMask,secondary:&TipMask,scale:f32,angle_deg:f32,streng
 /// in tip-local coordinates, not canvas coordinates. Both renderers share it.
 #[derive(Serialize,Deserialize,Clone,Debug,PartialEq)]
 pub struct GrainMeta {
+    #[serde(default)]
+    pub canvas_fixed:bool,
     pub path:String,
     pub scale:f32,
     pub depth:f32,
@@ -154,6 +156,7 @@ pub struct GrainMeta {
 }
 #[derive(Clone,Debug)]
 pub struct GrainDraft{
+    pub canvas_fixed:bool,
     pub mask:TipMask,
     pub scale:f32,
     pub depth:f32,
@@ -168,15 +171,37 @@ fn grain_from_mask(mask:TipMask,scale:f32,depth:f32,invert:bool)->Option<GrainDr
         (mask.width as usize).checked_mul(mask.height as usize)!=Some(mask.data.len()){return None;}
     if !scale.is_finite() || !depth.is_finite(){return None;}
     let mask=downsample_tip(mask);
-    grain_mask_valid(&mask).then_some(GrainDraft{mask,scale:scale.clamp(0.05,4.0),depth:depth.clamp(0.0,1.0),invert})
+    grain_mask_valid(&mask).then_some(GrainDraft{canvas_fixed:false,mask,scale:scale.clamp(0.05,4.0),depth:depth.clamp(0.0,1.0),invert})
 }
 fn save_grain(grain:Option<&GrainDraft>,dir:&Path)->Result<Option<GrainMeta>,String>{
     let Some(g)=grain else{return Ok(None);};
     if !grain_mask_valid(&g.mask){return Err("Invalid grain mask".into());}
     let path=dir.join("grain.png");
     save_tip_png(&g.mask,&path)?;
-    Ok(Some(GrainMeta{path:path.to_string_lossy().to_string(),scale:g.scale,depth:g.depth,invert:g.invert}))
+    Ok(Some(GrainMeta{canvas_fixed:g.canvas_fixed,path:path.to_string_lossy().to_string(),scale:g.scale,depth:g.depth,invert:g.invert}))
 }
+
+// Sample repeating paper in project pixels, not in rotating/scaling tip
+// coordinates. The texture's native pixel size is the scale=1 tile size.
+fn fixed_grain_coverage(grain:Option<&GrainDraft>,x:f32,y:f32)->f32{
+    let Some(g)=grain else{return 1.0;};
+    if g.depth<=0.0{return 1.0;}
+    let (w,h)=(g.mask.width as usize,g.mask.height as usize);
+    if w==0||h==0||w.checked_mul(h)!=Some(g.mask.data.len())||!x.is_finite()||!y.is_finite(){return 1.0;}
+    let scale=g.scale.clamp(0.05,4.0);
+    let gx=(x/scale-0.5).rem_euclid(w as f32);
+    let gy=(y/scale-0.5).rem_euclid(h as f32);
+    let (x0,y0)=(gx.floor() as usize%w,gy.floor() as usize%h);
+    let (x1,y1)=((x0+1)%w,(y0+1)%h);
+    let (fx,fy)=(gx.fract(),gy.fract());
+    let a=g.mask.data[y0*w+x0] as f32*(1.0-fx)+g.mask.data[y0*w+x1] as f32*fx;
+    let b=g.mask.data[y1*w+x0] as f32*(1.0-fx)+g.mask.data[y1*w+x1] as f32*fx;
+    let light=(a*(1.0-fy)+b*fy)/255.0;
+    let coverage=if g.invert{1.0-light}else{light};
+    let depth=g.depth.clamp(0.0,1.0);
+    1.0-depth+depth*coverage
+}
+
 fn apply_grain(tip:&mut TipMask,grain:&TipMask,scale:f32,depth:f32,invert:bool){
     if !grain_mask_valid(tip) || !grain_mask_valid(grain) || !scale.is_finite() || !depth.is_finite(){return;}
     let depth=depth.clamp(0.0,1.0);
@@ -332,6 +357,7 @@ pub struct IconImage {
 
 #[derive(Clone)]
 struct RuntimeBrush {
+    fixed_grain:Option<GrainDraft>,
     meta: CustomBrushMeta,
     tips: Vec<TipMask>,
     icon: Option<IconImage>,
@@ -585,9 +611,12 @@ pub fn install_draft(
 
 fn register_meta(meta: &CustomBrushMeta) {
     let mut tips: Vec<_> = meta.tip_paths.iter().take(MAX_TIPS).filter_map(|p| load_tip(Path::new(p))).collect();
+    let mut fixed_grain=None;
     if let Some(g)=meta.grain.as_ref(){
         if let Some(mask)=load_tip(Path::new(&g.path)){
-            for tip in &mut tips{apply_grain(tip,&mask,g.scale,g.depth,g.invert);}
+            if g.canvas_fixed{
+                fixed_grain=grain_from_mask(mask,g.scale,g.depth,g.invert).map(|mut grain|{grain.canvas_fixed=true;grain});
+            }else{for tip in &mut tips{apply_grain(tip,&mask,g.scale,g.depth,g.invert);}}
         }
     }
     if let Some(d)=meta.dual.as_ref(){
@@ -605,7 +634,7 @@ fn register_meta(meta: &CustomBrushMeta) {
         let mut meta=meta.clone();
         meta.pressure_curves=meta.pressure_curves.normalized();
         meta.color_dynamics=meta.color_dynamics.normalized();
-        map.insert(meta.id.clone(), RuntimeBrush { meta, tips, icon, hokusai });
+        map.insert(meta.id.clone(), RuntimeBrush { fixed_grain,meta, tips, icon, hokusai });
     }
 }
 
@@ -726,7 +755,8 @@ fn dynamic_color_raster(stroke:&Stroke,brush:&RuntimeBrush,rgba:[u8;4])->Option<
             let u=(dx*by-dy*bx)/det;let v=(ax*dy-ay*dx)/det;
             if u.abs()>1.0||v.abs()>1.0{continue;}
             let cov=sample_mask(tip,(u+1.0)*0.5*tip.width as f32-0.5,(v+1.0)*0.5*tip.height as f32-0.5);
-            let a=(alpha*cov).clamp(0.0,1.0);if a<=0.0{continue;}
+            let paper=fixed_grain_coverage(brush.fixed_grain.as_ref(),x as f32+px as f32+0.5,y as f32+py as f32+0.5);
+            let a=(alpha*cov*paper).clamp(0.0,1.0);if a<=0.0{continue;}
             let i=(py as usize*w as usize+px as usize)*4;
             over_pixel(&mut pix.data_mut()[i..i+4],rgb,a);
         }}
@@ -757,6 +787,18 @@ fn dynamic_color_preview(painter:&egui::Painter,stroke:&Stroke,brush:&RuntimeBru
         ctx.data_mut(|d|d.insert_temp(key,(signature,tex.clone(),x,y,w,h)));
         (tex,x,y,w,h)
     };
+    // Bounded LRU for generated raster preview textures. The handle in the
+    // current mesh is kept alive by the local texture until submission.
+    let order_id=egui::Id::new("stick_dynamic_raster_lru");
+    ctx.data_mut(|data|{
+        let mut entries=data.get_temp::<Vec<(egui::Id,u64)>>(order_id).unwrap_or_default();
+        entries.retain(|(id,_)|*id!=key);
+        entries.push((key,u64::from(w)*u64::from(h)*4));
+        while entries.len()>1 && (entries.len()>12 || entries.iter().map(|(_,n)|*n).sum::<u64>()>32*1024*1024){
+            let (old,_)=entries.remove(0);data.remove::<Cache>(old);
+        }
+        data.insert_temp(order_id,entries);
+    });
     let mut mesh=egui::Mesh::with_texture(texture.id());
     let (x,y)=(x as f32,y as f32);let (r,b)=(x+w as f32,y+h as f32);
     for (px,py,u,v) in [(x,y,0.,0.),(r,y,1.,0.),(r,b,1.,1.),(x,b,0.,1.)]{
@@ -782,7 +824,7 @@ pub fn preview(
         }
     }
     if brush.tips.is_empty() { return true; }
-    if brush.meta.color_dynamics.active() && dynamic_color_preview(painter,stroke,brush,rgba,&to_screen){return true;}
+    if (brush.meta.color_dynamics.active()||brush.fixed_grain.is_some()) && dynamic_color_preview(painter,stroke,brush,rgba,&to_screen){return true;}
 
     let ctx=painter.ctx();
     let mut meshes=Vec::with_capacity(brush.tips.len());
@@ -845,7 +887,7 @@ pub fn export(
         }
     }
     if brush.tips.is_empty(){return true;}
-    if let Some((pix,x,y))=brush.meta.color_dynamics.active().then(||dynamic_color_raster(stroke,brush,[stroke.color[0],stroke.color[1],stroke.color[2],alpha])).flatten(){
+    if let Some((pix,x,y))=(brush.meta.color_dynamics.active()||brush.fixed_grain.is_some()).then(||dynamic_color_raster(stroke,brush,[stroke.color[0],stroke.color[1],stroke.color[2],alpha])).flatten(){
         target.draw_pixmap(0,0,pix.as_ref(),&PixmapPaint{quality:FilterQuality::Bilinear,..Default::default()},
             Transform::from_translate(x as f32,y as f32).post_concat(transform),None);
         return true;
@@ -1665,10 +1707,10 @@ fn map_abr_preset(brush:crate::procraft_abr::AbrBrush,path:&Path)->Option<Import
     let opacity_pressure=if d.paint && d.opacity_control==BY_PRESSURE{1.0-d.opacity_min.clamp(0.0,1.0)}else{0.0};
     let scatter=brush.scatter.map(|s|s.amount.clamp(0.0,3.0)).unwrap_or(0.0);
     let mut unsupported=Vec::new();
-    let grain=brush.texture.as_ref().and_then(|t|grain_from_mask(TipMask{width:t.width,height:t.height,data:t.pixels.clone()},finite(t.scale,1.0),finite(t.depth,1.0),t.invert));
+    let grain=brush.texture.as_ref().and_then(|t|grain_from_mask(TipMask{width:t.width,height:t.height,data:t.pixels.clone()},finite(t.scale,1.0),finite(t.depth,1.0),t.invert).map(|mut g|{g.canvas_fixed=!t.each_tip;g}));
     if let Some(t)=brush.texture.as_ref(){
         if grain.is_none(){unsupported.push("invalid grain resource");}
-        else{unsupported.push("canvas-fixed grain and advanced texture dynamics");}
+        else{unsupported.push("advanced texture dynamics");}
         if t.depth_control!=0 || t.depth_jitter>0.0 || t.brightness!=0 || t.contrast!=0 {unsupported.push("texture modulation");}
     }
     let dual=brush.dual.as_ref().and_then(|second|{
@@ -1709,7 +1751,7 @@ fn map_abr_preset(brush:crate::procraft_abr::AbrBrush,path:&Path)->Option<Import
         size_pressure,opacity_pressure,angle_deg:if brush.angle.is_finite(){brush.angle.to_degrees().rem_euclid(360.0)}else{0.0},
         follow_stroke:d.tip && d.angle_control==ANGLE_BY_DIRECTION,
         scatter,random_tip:false,tip_scale:1.0,render_mode:CustomBrushRenderMode::Stamp,auxiliary_resource_path:None,
-        compatibility_note:format!("ABR descriptor settings mapped to Stick's stamp engine. Embedded grain uses tip-local repeat; secondary tips use local multiply masks. Pressure, scattering and HSV color variation are approximate. {limitations} Original ABR retained."),
+        compatibility_note:format!("ABR descriptor settings mapped to Stick's stamp engine. Embedded grain uses tip-local or canvas-fixed repeat; secondary tips use local multiply masks. Pressure, scattering and HSV color variation are approximate. {limitations} Original ABR retained."),
     })
 }
 
@@ -3164,7 +3206,7 @@ mod tests {
             disabled_reason:String::new(),
             compatibility_note:String::new(),
         };
-        let brush=RuntimeBrush{meta,tips:vec![round_tip(64,0.9)],icon:None,hokusai:None};
+        let brush=RuntimeBrush{fixed_grain:None,meta,tips:vec![round_tip(64,0.9)],icon:None,hokusai:None};
         let stroke=Stroke{
             points:vec![
                 crate::project::StrokePoint{x:0.0,y:0.0,pressure:1.0},
@@ -3227,7 +3269,7 @@ mod tests {
             engine_version:CUSTOM_BRUSH_ENGINE_VERSION,disabled_reason:String::new(),
             compatibility_note:String::new(),
         };
-        let brush=RuntimeBrush{meta,tips:vec![round_tip(64,0.9)],icon:None,hokusai:None};
+        let brush=RuntimeBrush{fixed_grain:None,meta,tips:vec![round_tip(64,0.9)],icon:None,hokusai:None};
         let stroke=Stroke{
             points:vec![
                 crate::project::StrokePoint{x:0.0,y:0.0,pressure:1.0},
@@ -3367,7 +3409,7 @@ mod grain_tests{
     }
     #[test]
     fn grain_metadata_round_trips(){
-        let g=GrainMeta{path:"grain.png".into(),scale:0.4,depth:0.75,invert:true};
+        let g=GrainMeta{canvas_fixed:false,path:"grain.png".into(),scale:0.4,depth:0.75,invert:true};
         assert_eq!(serde_json::from_str::<GrainMeta>(&serde_json::to_string(&g).unwrap()).unwrap(),g);
     }
 }
@@ -3499,7 +3541,8 @@ pub fn wet_mix_patch(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32)->Result<Stro
             let u=(dx*by-dy*bx)/det;let v=(ax*dy-ay*dx)/det;
             if u.abs()>1.0||v.abs()>1.0{continue;}
             let cov=sample_mask(tip,(u+1.0)*0.5*tip.width as f32-0.5,(v+1.0)*0.5*tip.height as f32-0.5);
-            let a=(alpha*stamp.flow*cov).clamp(0.0,1.0);
+            let paper=fixed_grain_coverage(brush.fixed_grain.as_ref(),x0 as f32+x as f32+0.5,y0 as f32+y as f32+0.5);
+            let a=(alpha*stamp.flow*cov*paper).clamp(0.0,1.0);
             if a<=0.0{continue;}
             let i=(y as usize*cw as usize+x as usize)*4;
             over_pixel(&mut back.data_mut()[i..i+4],rgb,a);
@@ -3581,7 +3624,7 @@ fn studio_draft(meta:&CustomBrushMeta)->Result<ImportedBrushDraft,String>{
     if tips.is_empty(){return Err("No brush tips".into());}
     let grain=if let Some(g)=&meta.grain{
         let mask=load_tip(Path::new(&g.path)).ok_or("Grain resource missing")?;
-        Some(grain_from_mask(mask,g.scale,g.depth,g.invert).ok_or("Invalid grain resource")?)
+        Some(grain_from_mask(mask,g.scale,g.depth,g.invert).map(|mut grain|{grain.canvas_fixed=g.canvas_fixed;grain}).ok_or("Invalid grain resource")?)
     }else{None};
     let dual=if let Some(d)=&meta.dual{
         let mask=load_tip(Path::new(&d.path)).ok_or("Secondary tip missing")?;
@@ -3626,10 +3669,10 @@ pub fn studio_freehand(meta:&CustomBrushMeta,paths:&[Vec<crate::project::StrokeP
     let draft=studio_draft(meta)?;
     let mut tips=draft.tips;
     for tip in &mut tips{
-        if let Some(g)=&draft.grain{apply_grain(tip,&g.mask,g.scale,g.depth,g.invert);}
+        if let Some(g)=&draft.grain{if !g.canvas_fixed{apply_grain(tip,&g.mask,g.scale,g.depth,g.invert);}}
         if let Some(d)=&draft.dual{apply_dual(tip,&d.mask,d.scale,d.angle_deg,d.strength);}
     }
-    let brush=RuntimeBrush{meta:meta.clone(),tips,icon:None,hokusai:None};
+    let brush=RuntimeBrush{fixed_grain:draft.grain.filter(|g|g.canvas_fixed),meta:meta.clone(),tips,icon:None,hokusai:None};
     let mut canvas=Pixmap::new(360,168).ok_or("Preview allocation failed")?;
     canvas.fill(tiny_skia::Color::from_rgba8(250,250,250,255));
     for (i,points) in paths.iter().enumerate(){
@@ -3647,4 +3690,42 @@ pub fn studio_freehand(meta:&CustomBrushMeta,paths:&[Vec<crate::project::StrokeP
     }
     let pixels=canvas.pixels().iter().map(|p|egui::Color32::from_rgb(p.red(),p.green(),p.blue())).collect();
     Ok(egui::ColorImage{size:[360,168],pixels})
+}
+
+
+#[cfg(test)]
+mod canvas_grain_tests{
+    use super::*;
+    #[test]
+    fn fixed_paper_repeats_in_project_coordinates_including_negative_crops(){
+        let mut g=grain_from_mask(TipMask{width:2,height:1,data:vec![0,255]},1.0,1.0,false).unwrap();
+        g.canvas_fixed=true;
+        assert_eq!(fixed_grain_coverage(Some(&g),0.5,0.5),0.0);
+        assert_eq!(fixed_grain_coverage(Some(&g),1.5,0.5),1.0);
+        assert_eq!(fixed_grain_coverage(Some(&g),-0.5,0.5),1.0);
+        assert_eq!(fixed_grain_coverage(Some(&g),2.5,0.5),0.0);
+        g.invert=true;
+        assert_eq!(fixed_grain_coverage(Some(&g),0.5,0.5),1.0);
+        g.depth=0.0;
+        assert_eq!(fixed_grain_coverage(Some(&g),1.5,0.5),1.0);
+    }
+    #[test]
+    fn legacy_metadata_keeps_tip_local_mode(){
+        let old=r#"{"path":"grain.png","scale":1.0,"depth":0.5,"invert":false}"#;
+        let mut g:GrainMeta=serde_json::from_str(old).unwrap();
+        assert!(!g.canvas_fixed);
+        g.canvas_fixed=true;
+        assert!(serde_json::from_str::<GrainMeta>(&serde_json::to_string(&g).unwrap()).unwrap().canvas_fixed);
+    }
+    #[test]
+    fn abr_each_tip_flag_selects_grain_coordinates(){
+        use crate::procraft_abr::{AbrBrush,AbrTexture};
+        for each_tip in [true,false]{
+            let b=AbrBrush{texture:Some(AbrTexture{name:"Paper".into(),width:2,height:1,pixels:vec![0,255],
+                scale:Some(1.0),depth:Some(1.0),invert:false,min_depth:None,depth_control:0,depth_jitter:0.0,
+                brightness:0,contrast:0,blend:None,each_tip}),..Default::default()};
+            let g=map_abr_preset(b,Path::new("paper.abr")).unwrap().grain.unwrap();
+            assert_eq!(g.canvas_fixed,!each_tip);
+        }
+    }
 }

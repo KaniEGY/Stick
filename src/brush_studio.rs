@@ -63,6 +63,8 @@ impl BrushStudio{
                             slider(ui,&mut g.scale,0.05..=4.0,tr(lang,"Scale","الحجم"));
                             slider(ui,&mut g.depth,0.0..=1.0,tr(lang,"Depth","القوة"));
                             ui.checkbox(&mut g.invert,tr(lang,"Invert grain","اعكس الخامة"));
+                            ui.checkbox(&mut g.canvas_fixed,tr(lang,"Lock texture to canvas","ثبّت الخامة على اللوحة"));
+                            ui.small(tr(lang,"Canvas mode uses document-pixel scale; tip mode follows brush size.","وضع اللوحة يستخدم مقياس بكسلات المشروع؛ وضع الرأس يتبع حجم الفرشة."));
                         });
                     }
                     if let Some(d)=&mut self.edited.dual{
