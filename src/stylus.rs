@@ -44,7 +44,11 @@ pub struct NativePenMonitor{
     pub latest:Option<NativePenSample>,
 }
 impl NativePenMonitor{
-    pub fn update(&mut self,frame:&eframe::Frame,enabled:bool){
+    pub fn update(&mut self,frame:&eframe::Frame,enabled:bool)->Option<NativePenSample>{
+        #[cfg(windows)]
+        let mut fresh=None;
+        #[cfg(not(windows))]
+        let fresh=None;
         #[cfg(windows)]
         {
             use raw_window_handle::{HasWindowHandle,RawWindowHandle};
@@ -61,12 +65,13 @@ impl NativePenMonitor{
                 let (active,sample)=native_windows::take_sample(self.installed);
                 self.active=active;
                 if !active{self.installed=0;self.latest=None;}
-                if let Some(sample)=sample{self.latest=Some(sample);}
+                if let Some(sample)=sample{self.latest=Some(sample);fresh=Some(sample);}
             }
         }
         #[cfg(not(windows))]
         {let _=(frame,enabled);self.active=false;self.latest=None;}
         if self.latest.is_some_and(|s|s.received.elapsed()>MAX_NATIVE_AGE){self.latest=None;}
+        fresh.filter(|s|s.received.elapsed()<=MAX_NATIVE_AGE)
     }
     #[cfg(windows)]
     fn detach(&mut self){

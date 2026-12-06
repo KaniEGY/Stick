@@ -7244,10 +7244,11 @@ impl eframe::App for StickApp {
         // Best-effort tablet pressure delivered by egui Touch events.
         // A pressure-capable pen that reports zero/missing pressure on lift
         // stays at zero for that contact instead of becoming a 100% mouse dab.
-        self.native_pen.update(_frame,self.config.native_tablet_enabled);
+        let native_sample=self.native_pen.update(_frame,self.config.native_tablet_enabled);
+        let pixels_per_point=ctx.pixels_per_point();
         let raw_drawing_pressure =
             ctx.input(|i| self.stylus_tracker.update_with_native(&i.events,pointer_pos,pointer_down,
-                self.native_pen.latest,ctx.pixels_per_point()));
+                native_sample,pixels_per_point));
         let pressure_available = self.stylus_tracker.pressure_is_available();
         let drawing_pressure = if self.config.tablet_pressure_enabled && pressure_available {
             if raw_drawing_pressure <= 0.001 {
