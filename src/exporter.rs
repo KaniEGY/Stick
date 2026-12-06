@@ -1070,6 +1070,26 @@ pub fn extract_video_frames(video_path: &Path, fps: u32, max_frames: usize) -> R
     result
 }
 
+/// Remove only a video-import directory created by Stick. Every file must be
+/// one of the generated frame names and the canonical directory must remain
+/// under Stick's dedicated ImportedVideo root.
+pub fn discard_imported_video_frames(frames:&[PathBuf]){
+    let Some(parent)=frames.first().and_then(|path|path.parent()) else{return;};
+    if frames.is_empty()||frames.iter().any(|path|{
+        path.parent()!=Some(parent)||
+        !path.file_name().and_then(|name|name.to_str()).is_some_and(|name|{
+            name.starts_with("vid_")&&name.ends_with(".png")
+        })
+    }){return;}
+    let root=std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir).join("Stick").join("ImportedVideo");
+    let (Ok(root),Ok(directory))=(fs::canonicalize(&root),fs::canonicalize(parent)) else{return;};
+    if directory.starts_with(&root)&&directory.parent()==Some(root.as_path())&&
+        directory.file_name().and_then(|name|name.to_str()).is_some_and(|name|name.starts_with("video_")){
+        let _=fs::remove_dir_all(directory);
+    }
+}
+
 #[cfg(test)]
 mod layer_opacity_tests {
     use super::*;
