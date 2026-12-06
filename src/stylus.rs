@@ -5,8 +5,154 @@
 //! if the window backend does not forward pen pressure, the brush remains
 //! fully usable as a mouse with pressure 1.0.
 //! We do not guess pressure from cursor speed or synthesize pen hardware data.
+//! Optional Windows Ink monitoring enriches matching native pen contacts
+//! without consuming or replacing the backend's window messages.
 
 use eframe::egui;
+
+use std::time::{Duration,Instant};
+
+const MAX_NATIVE_AGE:Duration=Duration::from_millis(250);
+const MAX_NATIVE_MATCH_DISTANCE:f32=16.0;
+
+#[derive(Clone,Copy,Debug)]
+pub struct NativePenSample{
+    pointer_id:u64,
+    position_px:[f32;2],
+    received:Instant,
+    pub pressure:Option<f32>,
+    pub tilt_x:Option<i32>,
+    pub tilt_y:Option<i32>,
+    pub rotation:Option<u32>,
+}
+impl NativePenSample{
+    fn matches(&self,id:u64,pos:egui::Pos2,pixels_per_point:f32,now:Instant)->bool{
+        if id!=self.pointer_id||!pixels_per_point.is_finite()||pixels_per_point<=0.0||
+            now.saturating_duration_since(self.received)>MAX_NATIVE_AGE{return false;}
+        let sample=egui::pos2(self.position_px[0]/pixels_per_point,self.position_px[1]/pixels_per_point);
+        sample.distance(pos)<=MAX_NATIVE_MATCH_DISTANCE
+    }
+}
+
+#[derive(Default)]
+pub struct NativePenMonitor{
+    #[cfg(windows)]
+    attempted:usize,
+    #[cfg(windows)]
+    installed:usize,
+    pub active:bool,
+    pub latest:Option<NativePenSample>,
+}
+impl NativePenMonitor{
+    pub fn update(&mut self,frame:&eframe::Frame,enabled:bool){
+        #[cfg(windows)]
+        {
+            use raw_window_handle::{HasWindowHandle,RawWindowHandle};
+            let hwnd=if enabled{
+                frame.window_handle().ok().and_then(|h|match h.as_raw(){
+                    RawWindowHandle::Win32(win)=>Some(win.hwnd.get() as usize),_=>None
+                }).unwrap_or(0)
+            }else{0};
+            if hwnd!=self.attempted{
+                self.detach();self.attempted=hwnd;
+                if hwnd!=0&&native_windows::attach(hwnd){self.installed=hwnd;self.active=true;}
+            }
+            if self.installed!=0{
+                let (active,sample)=native_windows::take_sample(self.installed);
+                self.active=active;
+                if !active{self.installed=0;self.latest=None;}
+                if let Some(sample)=sample{self.latest=Some(sample);}
+            }
+        }
+        #[cfg(not(windows))]
+        {let _=(frame,enabled);self.active=false;self.latest=None;}
+        if self.latest.is_some_and(|s|s.received.elapsed()>MAX_NATIVE_AGE){self.latest=None;}
+    }
+    #[cfg(windows)]
+    fn detach(&mut self){
+        if self.installed!=0{native_windows::detach(self.installed);}
+        self.installed=0;self.active=false;self.latest=None;
+    }
+}
+#[cfg(windows)]
+impl Drop for NativePenMonitor{fn drop(&mut self){self.detach();}}
+
+#[cfg(windows)]
+mod native_windows{
+    use super::NativePenSample;
+    use std::{cell::Cell,mem::MaybeUninit,time::Instant};
+    use windows_sys::Win32::{
+        Foundation::{HWND,LPARAM,LRESULT,WPARAM},
+        Graphics::Gdi::ScreenToClient,
+        UI::{
+            Input::Pointer::{GetPointerPenInfo,POINTER_PEN_INFO},
+            Shell::{DefSubclassProc,RemoveWindowSubclass,SetWindowSubclass},
+            WindowsAndMessaging::{WM_NCDESTROY,WM_POINTERDOWN,WM_POINTERUPDATE,WM_POINTERUP,
+                WM_POINTERCAPTURECHANGED,WM_KILLFOCUS},
+        },
+    };
+    const SUBCLASS_ID:usize=0x53544943;
+    const CONTACT:u32=0x4;
+    const CANCELED:u32=0x8000;
+    const PRIMARY:u32=0x2000;
+    const PRESSURE:u32=1;
+    const ROTATION:u32=2;
+    const TILT_X:u32=4;
+    const TILT_Y:u32=8;
+    thread_local!{
+        static WINDOW:Cell<usize>=const{Cell::new(0)};
+        static SAMPLE:Cell<Option<NativePenSample>>=const{Cell::new(None)};
+    }
+    // All calls are on the owning UI thread. No heap pointer is passed
+    // through dwRefData, and every message continues to the original chain.
+    unsafe extern "system" fn observe(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_id:usize,_data:usize)->LRESULT{
+        if msg==WM_NCDESTROY{
+            let _=RemoveWindowSubclass(hwnd,Some(observe),SUBCLASS_ID);
+            let _=WINDOW.try_with(|cell|cell.set(0));
+            let _=SAMPLE.try_with(|cell|cell.set(None));
+        }else if matches!(msg,WM_POINTERUP|WM_POINTERCAPTURECHANGED|WM_KILLFOCUS){
+            let _=SAMPLE.try_with(|cell|cell.set(None));
+        }else if matches!(msg,WM_POINTERDOWN|WM_POINTERUPDATE){
+            let id=(w&0xffff) as u32;
+            let mut raw=MaybeUninit::<POINTER_PEN_INFO>::uninit();
+            if GetPointerPenInfo(id,raw.as_mut_ptr())!=0{
+                let pen=raw.assume_init();
+                let flags=pen.pointerInfo.pointerFlags;
+                if flags&CONTACT!=0&&flags&CANCELED==0&&flags&PRIMARY!=0{
+                    let mut pos=pen.pointerInfo.ptPixelLocation;
+                    if ScreenToClient(hwnd,&mut pos)!=0{
+                        let mask=pen.penMask;
+                        let sample=NativePenSample{pointer_id:u64::from(id),
+                            position_px:[pos.x as f32,pos.y as f32],received:Instant::now(),
+                            pressure:(mask&PRESSURE!=0&&pen.pressure<=1024).then_some(pen.pressure as f32/1024.0),
+                            tilt_x:(mask&TILT_X!=0&&(-90..=90).contains(&pen.tiltX)).then_some(pen.tiltX),
+                            tilt_y:(mask&TILT_Y!=0&&(-90..=90).contains(&pen.tiltY)).then_some(pen.tiltY),
+                            rotation:(mask&ROTATION!=0&&pen.rotation<360).then_some(pen.rotation),
+                        };
+                        let _=SAMPLE.try_with(|cell|cell.set(Some(sample)));
+                    }
+                }else{let _=SAMPLE.try_with(|cell|cell.set(None));}
+            }
+        }
+        DefSubclassProc(hwnd,msg,w,l)
+    }
+    pub fn attach(hwnd:usize)->bool{
+        let ok=unsafe{SetWindowSubclass(hwnd as HWND,Some(observe),SUBCLASS_ID,0)!=0};
+        if ok{WINDOW.with(|cell|cell.set(hwnd));SAMPLE.with(|cell|cell.set(None));}
+        ok
+    }
+    pub fn detach(hwnd:usize){
+        if WINDOW.try_with(|cell|cell.get()==hwnd).unwrap_or(false){
+            unsafe{RemoveWindowSubclass(hwnd as HWND,Some(observe),SUBCLASS_ID);}
+            let _=WINDOW.try_with(|cell|cell.set(0));
+            let _=SAMPLE.try_with(|cell|cell.set(None));
+        }
+    }
+    pub fn take_sample(hwnd:usize)->(bool,Option<NativePenSample>){
+        let active=WINDOW.with(|cell|cell.get()==hwnd);
+        (active,if active{SAMPLE.with(Cell::take)}else{None})
+    }
+}
 
 const MAX_TOUCH_POINTER_DISTANCE: f32 = 64.0;
 const MAX_STALE_PRESSURE_DISTANCE: f32 = 256.0;
@@ -98,11 +244,17 @@ impl TouchPressureTracker {
     /// Process raw input once per frame, before drawing a brush point.
     /// Only pressure associated with the active primary pointer is accepted.
     /// The fallback remains 1.0 for all mice and unsupported tablets.
-    pub fn update(
+    #[cfg(test)]
+    pub fn update(&mut self,events:&[egui::Event],pointer_pos:Option<egui::Pos2>,pointer_down:bool)->f32{
+        self.update_with_native(events,pointer_pos,pointer_down,None,1.0)
+    }
+    pub fn update_with_native(
         &mut self,
         events: &[egui::Event],
         pointer_pos: Option<egui::Pos2>,
         pointer_down: bool,
+        native:Option<NativePenSample>,
+        pixels_per_point:f32,
     ) -> f32 {
         self.lifted_this_frame = false;
         if !pointer_down {
@@ -122,9 +274,20 @@ impl TouchPressureTracker {
             return if was_pressure_contact {0.0} else {1.0};
         };
 
-        for event in events {
+        // Use native force only on the latest matching active touch event,
+        // never as a substitute for a mouse press or an end/cancel event.
+        let now=Instant::now();
+        let matched=native.and_then(|sample|events.iter().rposition(|event|{
+            match event{
+                egui::Event::Touch{id,phase,pos,..} if matches!(phase,egui::TouchPhase::Start|egui::TouchPhase::Move)=>
+                    sample.matches(id.0,*pos,pixels_per_point,now)&&pos.distance(pointer)<=MAX_NATIVE_MATCH_DISTANCE,
+                _=>false,
+            }
+        }));
+        for (index,event) in events.iter().enumerate() {
             if let egui::Event::Touch { phase, pos, force, .. } = event {
-                self.apply_touch_event(*phase, *pos, *force, pointer);
+                let force=if matched==Some(index){native.and_then(|s|s.pressure).or(*force)}else{*force};
+                self.apply_touch_event(*phase, *pos, force, pointer);
             }
         }
 
@@ -158,6 +321,23 @@ mod tests {
         egui::pos2(x, y)
     }
 
+    #[test]
+    fn native_force_requires_matching_contact_id_position_and_freshness(){
+        let now=Instant::now();
+        let sample=NativePenSample{pointer_id:7,position_px:[40.0,20.0],received:now,
+            pressure:Some(0.25),tilt_x:Some(-10),tilt_y:None,rotation:None};
+        assert!(sample.matches(7,pos(20.0,10.0),2.0,now));
+        assert!(!sample.matches(8,pos(20.0,10.0),2.0,now));
+        assert!(!sample.matches(7,pos(200.0,10.0),2.0,now));
+        assert!(!sample.matches(7,pos(20.0,10.0),2.0,now+Duration::from_millis(251)));
+        let event=egui::Event::Touch{device_id:egui::TouchDeviceId(0),id:egui::TouchId(7),
+            phase:egui::TouchPhase::Start,pos:pos(20.0,10.0),force:None};
+        let mut tracker=TouchPressureTracker::default();
+        assert_eq!(tracker.update_with_native(&[event],Some(pos(20.0,10.0)),true,Some(sample),2.0),0.25);
+        tracker.reset();
+        assert_eq!(tracker.update_with_native(&[],Some(pos(20.0,10.0)),true,Some(sample),2.0),1.0);
+        assert!(!tracker.pressure_is_available());
+    }
     #[test]
     fn mouse_defaults_to_full_pressure() {
         let mut tracker = TouchPressureTracker::default();

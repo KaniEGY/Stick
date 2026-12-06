@@ -811,6 +811,8 @@ struct AppConfig {
     symmetry_axis_guide: bool,
     #[serde(default = "default_true_val")]
     tablet_pressure_enabled: bool,
+    #[serde(default)]
+    native_tablet_enabled:bool,
     #[serde(default = "default_tablet_pressure_sensitivity")]
     tablet_pressure_sensitivity: f32,
     #[serde(default = "default_tablet_min_pressure")]
@@ -1035,6 +1037,7 @@ impl Default for AppConfig {
             ui_style_preset: 0,
             symmetry_axis_guide: false,
             tablet_pressure_enabled: true,
+            native_tablet_enabled:false,
             tablet_pressure_sensitivity: 1.0,
             tablet_min_pressure: 0.02,
             autosave_interval_minutes: 5,
@@ -2249,6 +2252,7 @@ struct StickApp {
     allow_close: bool,
     current_stroke: Option<Stroke>,
     stylus_tracker: TouchPressureTracker,
+    native_pen:stylus::NativePenMonitor,
     texture_cache: HashMap<String, egui::TextureHandle>,
     layer_preview_cache: HashMap<usize, LayerPreviewCacheEntry>,
     status_message: String,
@@ -2489,6 +2493,7 @@ impl StickApp {
             allow_close: false,
             current_stroke: None,
             stylus_tracker: TouchPressureTracker::default(),
+            native_pen:Default::default(),
             texture_cache: HashMap::new(),
             layer_preview_cache: HashMap::new(),
             status_message: "Stick Studio Ready".to_string(),
@@ -7239,8 +7244,10 @@ impl eframe::App for StickApp {
         // Best-effort tablet pressure delivered by egui Touch events.
         // A pressure-capable pen that reports zero/missing pressure on lift
         // stays at zero for that contact instead of becoming a 100% mouse dab.
+        self.native_pen.update(_frame,self.config.native_tablet_enabled);
         let raw_drawing_pressure =
-            ctx.input(|i| self.stylus_tracker.update(&i.events, pointer_pos, pointer_down));
+            ctx.input(|i| self.stylus_tracker.update_with_native(&i.events,pointer_pos,pointer_down,
+                self.native_pen.latest,ctx.pixels_per_point()));
         let pressure_available = self.stylus_tracker.pressure_is_available();
         let drawing_pressure = if self.config.tablet_pressure_enabled && pressure_available {
             if raw_drawing_pressure <= 0.001 {
@@ -9237,6 +9244,24 @@ impl eframe::App for StickApp {
                 tablet_changed |= ui.add(egui::Slider::new(
                     &mut self.config.tablet_min_pressure, 0.0..=0.35)
                     .text(tr(lang, "Minimum pressure", "أقل ضغط"))).changed();
+                #[cfg(windows)]
+                {
+                    tablet_changed|=ui.checkbox(&mut self.config.native_tablet_enabled,
+                        tr(lang,"Experimental Windows Ink input","إدخال Windows Ink التجريبي")).changed();
+                    if self.config.native_tablet_enabled{
+                        ui.small(if self.native_pen.active{tr(lang,"Native window monitor attached","مراقب القلم متصل بالنافذة")}
+                            else{tr(lang,"Native input unavailable or not attached yet","الإدخال الأصلي غير متاح أو لم يتصل بعد")});
+                        if let Some(sample)=self.native_pen.latest{
+                            let pressure=sample.pressure.map(|p|format!("{:.0}%",p*100.0)).unwrap_or_else(||"—".into());
+                            let tilt_x=sample.tilt_x.map(|v|format!("{v}°")).unwrap_or_else(||"—".into());
+                            let tilt_y=sample.tilt_y.map(|v|format!("{v}°")).unwrap_or_else(||"—".into());
+                            let rotation=sample.rotation.map(|v|format!("{v}°")).unwrap_or_else(||"—".into());
+                            ui.label(format!("Pressure: {pressure} · Tilt X/Y: {tilt_x} / {tilt_y} · Rotation: {rotation}"));
+                        }
+                        ui.small(tr(lang,"Tilt and rotation are diagnostic only; pressure uses matching contacts.",
+                            "الميل والدوران للمعاينة التشخيصية فقط؛ الضغط يستخدم نقاط اللمس المتطابقة."));
+                    }
+                }
                 if tablet_changed { self.config.save(); }
                 let detected = self.stylus_tracker.pressure_is_available();
                 ui.label(if detected {
