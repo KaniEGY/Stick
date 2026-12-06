@@ -7,7 +7,7 @@ use crate::project::Stroke;
 use eframe::egui;
 use hokusai::tile::TILE_SIZE;
 use hokusai::tile_mem::MemSurface;
-use hokusai::{Brush, BrushSetting, BrushState, TiledSurface};
+use hokusai::{Brush, BrushSetting, BrushState};
 use std::collections::VecDeque;
 use std::fs;
 use std::hash::{Hash, Hasher};

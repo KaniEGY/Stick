@@ -195,7 +195,7 @@ pub fn ensure_ffmpeg_installed(target_dir: &Path) -> Result<PathBuf, String> {
     }
 
     for index in 0..archive.len() {
-        let Ok(mut file) = archive.by_index(index) else { continue };
+        let Ok(file) = archive.by_index(index) else { continue };
         let normalized_name = file.name().replace('\\', "/");
         let components: Vec<&str> = normalized_name.split('/').collect();
         if components.len() < 2
