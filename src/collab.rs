@@ -228,8 +228,12 @@ fn packet_read_until(
     serde_json::from_slice(&body).map_err(|e|io::Error::new(io::ErrorKind::InvalidData,e))
 }
 
-fn valid_challenge_nonce(value:&str)->bool{
+fn valid_hex_digest(value:&str)->bool{
     value.len()==64&&value.bytes().all(|byte|byte.is_ascii_hexdigit())
+}
+
+fn valid_challenge_nonce(value:&str)->bool{
+    valid_hex_digest(value)
 }
 
 fn packet_read(stream: &mut TcpStream, running: &AtomicBool) -> io::Result<Packet> {
@@ -426,7 +430,8 @@ fn host_peer(mut stream: TcpStream, host: Arc<HostShared>) -> io::Result<()> {
         Packet::Auth { proof } => proof,
         _ => String::new(),
     };
-    if !constant_time_eq(&supplied, &proof(&host.password, &challenge)) {
+    if !valid_hex_digest(&supplied)
+        || !constant_time_eq(&supplied, &proof(&host.password, &challenge)) {
         host.auth_failures.record_failure(guest_ip);
         packet_write(&mut stream, &Packet::Rejected { reason: "Incorrect room password".into() })?;
         return Ok(());
@@ -991,6 +996,9 @@ mod tests {
         assert_ne!(a, proof("different-pass", "challenge-a"));
         assert!(!a.contains("private-pass"));
         assert!(constant_time_eq(&a, &a));
+        assert!(valid_hex_digest(&a));
+        assert!(!valid_hex_digest("short"));
+        assert!(!valid_hex_digest(&"g".repeat(64)));
         assert!(!constant_time_eq(&a, &proof("different-pass", "challenge-a")));
     }
     #[test]
