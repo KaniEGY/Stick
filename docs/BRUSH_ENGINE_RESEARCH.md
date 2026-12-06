@@ -123,3 +123,7 @@ Dual metadata gains backward-compatible optional fields: independent (default fa
 ## Dual stream verification
 
 The dual stream has dedicated regression coverage: legacy JSON defaults to mask mode; new metadata round-trips; independent secondary stamps preserve a stable seed across redraw/export; and reducing its spacing multiplier increases dab count without changing the primary spacing. Wet pickup now consumes both primary and independent secondary stamps in the same ordered stream.
+
+## ProCraft secondary brush settings
+
+The ProCraft BrushFile format stores the secondary as a complete `Sub01` brush file, including its own shape, spacing and scatter settings, while dual blend mode belongs to the parent. The ABR mapping now retains the secondary's relative spacing and scatter in the normalized dual metadata. It deliberately leaves independent stamping disabled by default, preserving the existing Photoshop-style mask behavior; users can opt into the independent stream in Brush Studio. The mapping test verifies relative spacing and scatter preservation.

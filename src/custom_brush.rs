@@ -1841,9 +1841,15 @@ fn map_abr_preset(brush:crate::procraft_abr::AbrBrush,path:&Path)->Option<Import
         // Reuse the same tip mapping, but do not recurse into a malformed nested dual.
         let mut secondary=(**second).clone();secondary.dual=None;
         let mapped=map_abr_preset(secondary,path)?;
-        dual_from_mask(mapped.tips.into_iter().next()?,mapped.default_size/diameter,
+        let primary_spacing=finite(brush.spacing,0.10).clamp(0.02,2.0);
+        let mut dual=dual_from_mask(mapped.tips.into_iter().next()?,mapped.default_size/diameter,
             mapped.angle_deg-brush.angle.to_degrees(),mapped.opacity,
-            brush.dual_mode.clone().unwrap_or_else(||"unspecified".into()))
+            brush.dual_mode.clone().unwrap_or_else(||"unspecified".into()))?;
+        // ProCraft's BrushFile stores the secondary as its own brush file.
+        // Retain its shape spacing and scatter for the optional independent stream.
+        dual.spacing=(mapped.spacing/primary_spacing).clamp(0.1,4.0);
+        dual.scatter=mapped.scatter.clamp(0.0,3.0);
+        Some(dual)
     });
     if brush.dual.is_some(){
         unsupported.push(if dual.is_some(){"independent dual-stroke dynamics and proprietary dual blend modes"}else{"invalid secondary tip"});
@@ -3563,13 +3569,16 @@ mod dual_tests{
     #[test]
     fn abr_secondary_tip_and_source_mode_are_retained(){
         use crate::procraft_abr::{AbrBrush,AbrTip};
-        let secondary=AbrBrush{diameter:Some(20.0),tip:Some(AbrTip{name:"secondary".into(),spacing:None,
-            width:2,height:1,pixels:vec![0,255]}),..Default::default()};
-        let primary=AbrBrush{name:"Dual".into(),diameter:Some(40.0),dual:Some(Box::new(secondary)),
+        use crate::procraft_abr::AbrScatter;
+        let secondary=AbrBrush{diameter:Some(20.0),spacing:Some(0.20),
+            scatter:Some(AbrScatter{amount:0.4,both_axes:false,control:0,count:1,count_jitter:0.0,count_control:0}),
+            tip:Some(AbrTip{name:"secondary".into(),spacing:None,width:2,height:1,pixels:vec![0,255]}),..Default::default()};
+        let primary=AbrBrush{name:"Dual".into(),diameter:Some(40.0),spacing:Some(0.10),dual:Some(Box::new(secondary)),
             dual_mode:Some("Mltp".into()),..Default::default()};
         let draft=map_abr_preset(primary,Path::new("dual.abr")).unwrap();
         let dual=draft.dual.unwrap();assert_eq!(dual.scale,0.5);assert_eq!(dual.mask.data,vec![0,255]);
         assert_eq!(dual.source_mode,"Mltp");
+        assert_eq!(dual.spacing,2.0);assert_eq!(dual.scatter,0.4);assert!(!dual.independent);
     }
     #[test]
     fn old_metadata_defaults_to_legacy_mask_and_new_metadata_round_trips(){
