@@ -4,6 +4,7 @@ mod brushes;
 mod brush_engine;
 mod texture_brush;
 mod custom_brush;
+mod brush_studio;
 mod hokusai_engine;
 mod procraft_abr;
 mod stroke_geometry;
@@ -2089,6 +2090,7 @@ struct StickApp {
     active_krita_brush: KritaBrushPreset,
     custom_brushes: Vec<custom_brush::CustomBrushMeta>,
     active_custom_brush: Option<String>,
+    brush_studio: Option<brush_studio::BrushStudio>,
     pending_brush_imports: Vec<custom_brush::ImportedBrushDraft>,
     pending_brush_name: String,
     pending_brush_icon_path: Option<PathBuf>,
@@ -2321,6 +2323,7 @@ impl StickApp {
             active_krita_brush: KritaBrushPreset::GPenInk,
             custom_brushes: custom_brush::load_saved_library(),
             active_custom_brush: None,
+            brush_studio: None,
             pending_brush_imports: Vec::new(),
             pending_brush_name: String::new(),
             pending_brush_icon_path: None,
@@ -6380,6 +6383,9 @@ impl StickApp {
                 if let Some(id)=self.active_custom_brush.as_deref() {
                     if let Some(meta)=self.custom_brushes.iter().find(|b|b.id==id) {
                         ui.small(format!("{} • {} • {:.0}px",meta.name,meta.source_format,meta.default_size));
+                        if ui.add_enabled(custom_brush::studio_supported(meta),egui::Button::new(tr(lang,"Brush Studio","استوديو الفرش"))).clicked(){
+                            self.brush_studio=Some(brush_studio::BrushStudio::new(meta));
+                        }
                         if !meta.disabled_reason.is_empty() {
                             ui.colored_label(egui::Color32::from_rgb(255,120,110),
                                 &meta.disabled_reason);
@@ -12750,6 +12756,20 @@ impl eframe::App for StickApp {
                     self.pending_brush_name.clear();
                 }
             }
+        }
+
+        if let Some(mut studio)=self.brush_studio.take(){
+            let (save,close)=studio.show(ctx,lang);
+            if save{
+                match custom_brush::save_studio_copy(&studio.edited,&self.custom_brushes){
+                    Ok(meta)=>{
+                        self.active_custom_brush=Some(meta.id.clone());self.active_krita_brush=KritaBrushPreset::GPenInk;
+                        self.brush_size=meta.default_size.clamp(1.0,120.0);self.brush_opacity=meta.opacity;
+                        self.custom_brushes.push(meta);self.brush_import_message=tr(lang,"Studio copy saved.","تم حفظ نسخة الفرشة.").to_owned();
+                    }
+                    Err(err)=>{self.brush_import_message=err;self.brush_studio=Some(studio);}
+                }
+            }else if !close{self.brush_studio=Some(studio);}
         }
 
         // Relay all document mutations after each UI frame, including erasing,

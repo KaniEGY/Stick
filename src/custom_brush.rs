@@ -414,7 +414,7 @@ fn write_library_file(list:&[CustomBrushMeta])->Result<(),String>{
     let dst=library_path();
     let tmp=dst.with_extension("json.tmp");
     fs::write(&tmp,data).map_err(|e|e.to_string())?;
-    if dst.exists(){let _=fs::remove_file(&dst);}
+    // rename replaces an existing file; never delete the old library first.
     fs::rename(tmp,dst).map_err(|e|e.to_string())
 }
 
@@ -691,7 +691,7 @@ pub fn draw_icon(painter: &egui::Painter, rect: egui::Rect, id: &str) -> bool {
 // Bounded shared raster path for variable-color strokes. Rendering in one
 // ordered surface avoids changing the order of differently colored dabs.
 fn dynamic_color_raster(stroke:&Stroke,brush:&RuntimeBrush,rgba:[u8;4])->Option<(Pixmap,i32,i32)>{
-    if !brush.meta.color_dynamics.active()||stroke.points.is_empty()||stroke.points.len()>20_000{return None;}
+    if stroke.points.is_empty()||stroke.points.len()>20_000{return None;}
     if !stroke.base_width.is_finite()||!(0.25..=2000.0).contains(&stroke.base_width)||
         stroke.points.iter().any(|p|!p.x.is_finite()||!p.y.is_finite()||!p.pressure.is_finite()||p.x.abs()>1e6||p.y.abs()>1e6){return None;}
     let mut stamps=Vec::new();emit_stamps(stroke,brush,Some(8000),|s|stamps.push(s));
@@ -782,7 +782,7 @@ pub fn preview(
         }
     }
     if brush.tips.is_empty() { return true; }
-    if dynamic_color_preview(painter,stroke,brush,rgba,&to_screen){return true;}
+    if brush.meta.color_dynamics.active() && dynamic_color_preview(painter,stroke,brush,rgba,&to_screen){return true;}
 
     let ctx=painter.ctx();
     let mut meshes=Vec::with_capacity(brush.tips.len());
@@ -845,7 +845,7 @@ pub fn export(
         }
     }
     if brush.tips.is_empty(){return true;}
-    if let Some((pix,x,y))=dynamic_color_raster(stroke,brush,[stroke.color[0],stroke.color[1],stroke.color[2],alpha]){
+    if let Some((pix,x,y))=brush.meta.color_dynamics.active().then(||dynamic_color_raster(stroke,brush,[stroke.color[0],stroke.color[1],stroke.color[2],alpha])).flatten(){
         target.draw_pixmap(0,0,pix.as_ref(),&PixmapPaint{quality:FilterQuality::Bilinear,..Default::default()},
             Transform::from_translate(x as f32,y as f32).post_concat(transform),None);
         return true;
@@ -3562,4 +3562,77 @@ mod color_dynamics_tests{
             assert_eq!(if per_tip{d.color_dynamics.dab}else{d.color_dynamics.stroke},[0.2,0.4,0.3]);
         }
     }
+}
+
+/// Studio edits normalized stamp presets only. Native Hokusai settings
+/// require a separate editor; never pretend these sliders modify its engine.
+pub fn studio_supported(meta:&CustomBrushMeta)->bool{
+    meta.disabled_reason.is_empty() && !Path::new(&meta.source_path).extension()
+        .and_then(|e|e.to_str()).is_some_and(|e|e.eq_ignore_ascii_case("myb"))
+}
+fn studio_draft(meta:&CustomBrushMeta)->Result<ImportedBrushDraft,String>{
+    if !studio_supported(meta){return Err("Native MyPaint editing is not yet supported.".into());}
+    let mut tips=Vec::new();
+    for path in meta.tip_paths.iter().take(MAX_TIPS){
+        let tip=load_tip(Path::new(path)).ok_or("Brush tip missing")?;
+        if !grain_mask_valid(&tip){return Err("Invalid brush tip".into());}
+        tips.push(tip);
+    }
+    if tips.is_empty(){return Err("No brush tips".into());}
+    let grain=if let Some(g)=&meta.grain{
+        let mask=load_tip(Path::new(&g.path)).ok_or("Grain resource missing")?;
+        Some(grain_from_mask(mask,g.scale,g.depth,g.invert).ok_or("Invalid grain resource")?)
+    }else{None};
+    let dual=if let Some(d)=&meta.dual{
+        let mask=load_tip(Path::new(&d.path)).ok_or("Secondary tip missing")?;
+        Some(dual_from_mask(mask,d.scale,d.angle_deg,d.strength,d.source_mode.clone()).ok_or("Invalid secondary resource")?)
+    }else{None};
+    Ok(ImportedBrushDraft{
+        color_dynamics:meta.color_dynamics.clone().normalized(),wet_mix:meta.wet_mix.clamp(0.0,1.0),
+        dual,grain,pressure_curves:meta.pressure_curves.clone().normalized(),
+        suggested_name:meta.name.clone(),source_format:format!("{} / Studio copy",meta.source_format),
+        source_path:PathBuf::from(&meta.source_path),tips,icon:load_icon(Path::new(&meta.icon_path)),
+        default_size:meta.default_size.clamp(1.0,120.0),spacing:meta.spacing.clamp(0.02,2.0),
+        opacity:meta.opacity.clamp(0.05,1.0),flow:meta.flow.clamp(0.02,1.0),
+        size_pressure:meta.size_pressure.clamp(0.0,1.0),opacity_pressure:meta.opacity_pressure.clamp(0.0,1.0),
+        angle_deg:meta.angle_deg.rem_euclid(360.0),follow_stroke:meta.follow_stroke,scatter:meta.scatter.clamp(0.0,3.0),
+        random_tip:meta.random_tip,tip_scale:meta.tip_scale.clamp(0.05,8.0),render_mode:meta.render_mode,
+        auxiliary_resource_path:None,compatibility_note:format!("Studio copy. {}",meta.compatibility_note),
+    })
+}
+pub fn save_studio_copy(meta:&CustomBrushMeta,library:&[CustomBrushMeta])->Result<CustomBrushMeta,String>{
+    let draft=studio_draft(meta)?;
+    let installed=install_draft(&draft,&meta.name,None)?;
+    let mut updated=library.to_vec();updated.push(installed.clone());
+    if let Err(e)=save_library(&updated){
+        delete_brush(&installed.id);
+        return Err(e);
+    }
+    Ok(installed)
+}
+/// Fixed pressure-ramp sample on a small local surface, with no runtime
+/// registration or edits to the original preset.
+pub fn studio_sample(meta:&CustomBrushMeta)->Result<egui::ColorImage,String>{
+    let draft=studio_draft(meta)?;
+    let mut tips=draft.tips;
+    for tip in &mut tips{
+        if let Some(g)=&draft.grain{apply_grain(tip,&g.mask,g.scale,g.depth,g.invert);}
+        if let Some(d)=&draft.dual{apply_dual(tip,&d.mask,d.scale,d.angle_deg,d.strength);}
+    }
+    let brush=RuntimeBrush{meta:meta.clone(),tips,icon:None,hokusai:None};
+    let points=(0..=48).map(|i|{
+        let t=i as f32/48.0;
+        crate::project::StrokePoint{x:40.0+280.0*t,y:84.0+(t*std::f32::consts::TAU).sin()*23.0,
+            pressure:0.15+0.85*(t*std::f32::consts::PI).sin()}
+    }).collect();
+    let stroke=Stroke{points,color:[30,95,210,255],fill_color:None,base_width:meta.default_size.clamp(1.0,64.0),
+        is_vector:false,brush_preset:crate::project::KritaBrushPreset::GPenInk,opacity:meta.opacity,
+        brush_texture_id:Some(format!("custom:{}:studio-sample",meta.id)),tip_shape:crate::project::BrushTipShape::Round};
+    let (pix,x,y)=dynamic_color_raster(&stroke,&brush,[30,95,210,(meta.opacity*255.0).round() as u8])
+        .ok_or("Preview exceeds its render budget")?;
+    let mut canvas=Pixmap::new(360,168).ok_or("Preview allocation failed")?;
+    canvas.fill(tiny_skia::Color::from_rgba8(250,250,250,255));
+    canvas.draw_pixmap(x,y,pix.as_ref(),&PixmapPaint::default(),Transform::identity(),None);
+    let pixels=canvas.pixels().iter().map(|p|egui::Color32::from_rgb(p.red(),p.green(),p.blue())).collect();
+    Ok(egui::ColorImage{size:[360,168],pixels})
 }
