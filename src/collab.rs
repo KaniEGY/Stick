@@ -7,6 +7,8 @@ use crate::cursor_sync::{CursorPosition, CursorSender, RemoteCursors};
 use crate::project_sync::{self, ProjectEdit};
 use crate::remote_access::{self, TailnetInfo};
 use serde::{Deserialize, Serialize};
+use hmac::{Hmac, Mac};
+use pbkdf2::pbkdf2_hmac;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
@@ -114,46 +116,25 @@ pub enum OnlineEvent {
 
 const ROOM_PASSWORD_KDF_ROUNDS: u32 = 100_000;
 
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    let mut key_block = [0u8; 64];
-    if key.len() > 64 {
-        let digest = Sha256::digest(key);
-        key_block[..digest.len()].copy_from_slice(&digest);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-    let mut inner_pad = [0x36u8; 64];
-    let mut outer_pad = [0x5cu8; 64];
-    for i in 0..64 {
-        inner_pad[i] ^= key_block[i];
-        outer_pad[i] ^= key_block[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(inner_pad);
-    inner.update(message);
-    let inner_digest = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(outer_pad);
-    outer.update(inner_digest);
-    let digest = outer.finalize();
-    let mut output = [0u8; 32];
+type HmacSha256 = Hmac<Sha256>;
+
+fn hmac_sha256(key:&[u8],message:&[u8])->[u8;32]{
+    let mut mac=HmacSha256::new_from_slice(key).expect("HMAC accepts arbitrary key lengths");
+    mac.update(message);
+    let digest=mac.finalize().into_bytes();
+    let mut output=[0u8;32];
     output.copy_from_slice(&digest);
     output
 }
 
-fn pbkdf2_sha256(password: &[u8], salt: &[u8]) -> [u8; 32] {
-    let mut salt_block = Vec::with_capacity(salt.len() + 4);
-    salt_block.extend_from_slice(salt);
-    salt_block.extend_from_slice(&1u32.to_be_bytes());
-    let mut u = hmac_sha256(password, &salt_block);
-    let mut output = u;
-    for _ in 1..ROOM_PASSWORD_KDF_ROUNDS {
-        u = hmac_sha256(password, &u);
-        for i in 0..output.len() {
-            output[i] ^= u[i];
-        }
-    }
+fn pbkdf2_sha256_rounds(password:&[u8],salt:&[u8],rounds:u32)->[u8;32]{
+    let mut output=[0u8;32];
+    pbkdf2_hmac::<Sha256>(password,salt,rounds,&mut output);
     output
+}
+
+fn pbkdf2_sha256(password:&[u8],salt:&[u8])->[u8;32]{
+    pbkdf2_sha256_rounds(password,salt,ROOM_PASSWORD_KDF_ROUNDS)
 }
 
 fn proof(password: &str, nonce: &str) -> String {
@@ -993,6 +974,16 @@ mod tests {
         assert_eq!(find_room_by_code(&listings,&code).unwrap().title,"Art");
         assert!(find_room_by_code(&listings,"123").is_none());
     }
+    #[test]
+    fn hmac_and_pbkdf2_match_standard_sha256_vectors(){
+        let hmac=hmac_sha256(b"key",b"The quick brown fox jumps over the lazy dog");
+        let hmac_hex:String=hmac.iter().map(|byte|format!("{byte:02x}")).collect();
+        assert_eq!(hmac_hex,"f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8");
+        let derived=pbkdf2_sha256_rounds(b"password",b"salt",1);
+        let derived_hex:String=derived.iter().map(|byte|format!("{byte:02x}")).collect();
+        assert_eq!(derived_hex,"120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17");
+    }
+
     #[test]
     fn challenge_changes_proof_and_does_not_contain_password() {
         let a = proof("private-pass", "challenge-a");
