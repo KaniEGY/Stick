@@ -72,6 +72,14 @@ impl BrushStudio{
                             slider(ui,&mut d.scale,0.05..=4.0,tr(lang,"Scale","الحجم"));
                             slider(ui,&mut d.angle_deg,0.0..=360.0,tr(lang,"Angle","الدوران"));
                             slider(ui,&mut d.strength,0.0..=1.0,tr(lang,"Strength","القوة"));
+                            ui.checkbox(&mut d.independent,tr(lang,"Independent secondary stamps","أختام مستقلة للرأس الثاني"));
+                            if d.independent{
+                                slider(ui,&mut d.spacing,0.1..=4.0,tr(lang,"Secondary spacing","تباعد الرأس الثاني"));
+                                slider(ui,&mut d.scatter,0.0..=3.0,tr(lang,"Secondary scatter","تشتت الرأس الثاني"));
+                                ui.checkbox(&mut d.follow_stroke,tr(lang,"Follow stroke direction","اتبع اتجاه الضربة"));
+                                slider(ui,&mut d.angle_jitter,0.0..=180.0,tr(lang,"Angle jitter","عشوائية الزاوية"));
+                                ui.small(tr(lang,"Legacy mask mode remains the default for imported brushes.","وضع القناع القديم يظل الافتراضي للفرش المستوردة."));
+                            }
                         });
                     }
                     ui.collapsing(tr(lang,"Color dynamics","تغير الألوان"),|ui|{
