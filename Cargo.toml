@@ -32,6 +32,7 @@ hokusai = { version = "0.3.0", default-features = false, features = ["myb-json",
 flate2 = "1.0"
 rusqlite = { version = "0.32", features = ["bundled"] }
 blend = "0.9"
+plist = "1.8"
 
 [build-dependencies]
 winres = "0.1"

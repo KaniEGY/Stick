@@ -125,7 +125,7 @@ fn runtime() -> &'static RwLock<HashMap<String, RuntimeBrush>> {
 pub fn accepted_extensions() -> &'static [&'static str] {
     &[
         "kpp", "bundle", "myb", "gbr", "gih", "vbr", "abr",
-        "sut", "sutg", "blend", "brush", "brushset", "zip",
+        "sut", "sutg", "blend", "brush", "brushset", "brushlibrary", "zip",
         "afbrushes", "brushpack",
         "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "tga", "gif",
         "pbm", "pgm", "ppm", "pnm", "pam",
@@ -706,7 +706,8 @@ fn import_file_inner(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
         "sut"=>import_sut_file(path),
         "sutg"=>import_sutg_file(path),
         "blend"=>import_blend_file(path),
-        "brush"|"brushset"|"zip"=>return import_zip_brush_pack(path),
+        "brush"|"brushset"|"brushlibrary"=>return import_keyed_brush_pack(path,&ext),
+        "zip"=>return import_zip_brush_pack(path),
         "afbrushes"|"brushpack"=>import_archive_or_embedded_image_pack(path,&ext),
         _=>import_file_by_magic(path,&ext),
     };
@@ -969,6 +970,206 @@ fn import_zip_brush_pack(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
     if out.is_empty() {
         Err("The brush archive contained no readable brush presets or image tips.".into())
     } else {Ok(out)}
+}
+
+
+// Procreate-compatible keyed archives, as used by ProCraft. Independently
+// implemented adapter: import only fields Stick's stamp renderer can express.
+// Never execute archived classes or external brush engines.
+const MAX_KEYED_ARCHIVE: u64 = 4 * 1024 * 1024;
+const MAX_KEYED_IMAGE: u64 = 32 * 1024 * 1024;
+const MAX_KEYED_ENTRIES: usize = 8192;
+const MAX_KEYED_EXPANDED: u64 = 256 * 1024 * 1024;
+
+struct KeyedPreset {
+    plist: plist::Value,
+}
+impl KeyedPreset {
+    fn parse(bytes: &[u8]) -> Result<Self,String> {
+        if bytes.len() as u64 > MAX_KEYED_ARCHIVE { return Err("Brush.archive exceeds the metadata limit.".into()); }
+        let plist = plist::Value::from_reader(Cursor::new(bytes)).map_err(|e|format!("Brush.archive: {e}"))?;
+        let p = Self { plist };
+        p.root().ok_or("Invalid keyed brush archive root.")?;
+        Ok(p)
+    }
+    fn resolve<'a>(&'a self, value: &'a plist::Value) -> Option<&'a plist::Value> {
+        if let Some(uid) = value.as_uid() {
+            let index = usize::try_from(uid.get()).ok()?;
+            if index == 0 { return None; }
+            return self.plist.as_dictionary()?.get("$objects")?.as_array()?.get(index);
+        }
+        Some(value)
+    }
+    fn root(&self) -> Option<&plist::Dictionary> {
+        let top = self.plist.as_dictionary()?;
+        if top.get("$archiver")?.as_string()? != "NSKeyedArchiver" { return None; }
+        if top.get("$objects")?.as_array()?.len() > 65536 { return None; }
+        self.resolve(top.get("$top")?.as_dictionary()?.get("root")?)?.as_dictionary()
+    }
+    fn field(&self, name:&str) -> Option<&plist::Value> {
+        self.resolve(self.root()?.get(name)?)
+    }
+    fn number(&self,name:&str) -> Option<f32> {
+        let v=self.field(name)?;
+        let n=v.as_real().or_else(||v.as_signed_integer().map(|n|n as f64))
+            .or_else(||v.as_boolean().map(|b|if b {1.0}else{0.0}))? as f32;
+        n.is_finite().then_some(n)
+    }
+    fn string(&self,name:&str) -> Option<&str> {
+        let v=self.field(name)?;
+        v.as_string().or_else(||self.resolve(v.as_dictionary()?.get("NS.string")?)?.as_string())
+            .filter(|s| !s.is_empty() && s.len()<=1024 && *s!="$null")
+    }
+}
+
+fn keyed_member<R:Read+std::io::Seek>(zip:&mut zip::ZipArchive<R>,name:&str,limit:u64,budget:&mut u64)->Result<Option<Vec<u8>>,String>{
+    let mut entry=match zip.by_name(name){
+        Ok(e)=>e,
+        Err(zip::result::ZipError::FileNotFound)=>return Ok(None),
+        Err(e)=>return Err(e.to_string()),
+    };
+    let size=entry.size();
+    if size>limit || size>*budget { return Err("Brush pack exceeds the safe expanded-data budget.".into()); }
+    let mut bytes=Vec::new();
+    entry.by_ref().take(size+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+    if bytes.len() as u64!=size {return Err("Invalid brush archive member size.".into());}
+    *budget-=size;
+    Ok(Some(bytes))
+}
+
+fn keyed_shape_path(name:&str)->Option<&str>{
+    // Only allow safe archive member names. No filesystem extraction.
+    if name.is_empty() || name.len()>1024 || name.contains('\\') || name.contains(':')
+        || name.split('/').any(|s|s.is_empty()||s=="."||s=="..") {return None;}
+    Some(name)
+}
+
+fn keyed_draft<R:Read+std::io::Seek>(zip:&mut zip::ZipArchive<R>,prefix:&str,source:&Path,budget:&mut u64)
+    ->Result<ImportedBrushDraft,String>{
+    let bytes=keyed_member(zip,&format!("{prefix}Brush.archive"),MAX_KEYED_ARCHIVE,budget)?
+        .ok_or("Brush.archive is missing.")?;
+    let p=KeyedPreset::parse(&bytes)?;
+    let shape_path=p.string("bundledShapePath");
+    let mut shape=None;
+    if let Some(name)=shape_path.and_then(keyed_shape_path) {
+        shape=keyed_member(zip,&format!("{prefix}{name}"),MAX_KEYED_IMAGE,budget)?;
+        if shape.is_none(){
+            if let Some(base)=name.rsplit('/').next(){
+                if base!=name { shape=keyed_member(zip,&format!("{prefix}{base}"),MAX_KEYED_IMAGE,budget)?; }
+            }
+        }
+    }
+    if shape.is_none(){shape=keyed_member(zip,&format!("{prefix}Shape.png"),MAX_KEYED_IMAGE,budget)?;}
+    let shape=shape.ok_or("Brush shape is not embedded; its stock resource must be provided. No generic replacement was created.")?;
+    let img=decode_brush_bytes(&shape)?;
+    let mask=img.to_luma_alpha8();
+    let inverted=p.number("shapeInverted").unwrap_or(0.0)>=0.5;
+    let tip=downsample_tip(TipMask{width:mask.width(),height:mask.height(),data:mask.pixels().map(|px|{
+        let lum=if inverted {255-px[0]}else{px[0]};
+        ((u16::from(lum)*u16::from(px[1])+127)/255) as u8
+    }).collect()});
+    let max_size=p.number("maxSize").map(|s|s*256.0).unwrap_or(tip.width.max(tip.height) as f32).clamp(1.0,2000.0);
+    let min_ratio=p.number("minSize").map(|s|(s*256.0/max_size).clamp(0.0,1.0)).unwrap_or(0.0);
+    let size_pressure=p.number("dynamicsPressureSize").unwrap_or(1.0).clamp(0.0,1.0)*(1.0-min_ratio);
+    let shape_turn=match p.number("shapeOrientation").unwrap_or(1.0).round() as i32{2=>180.0,3=>90.0,4=>-90.0,_=>0.0};
+    let name=p.string("name").unwrap_or_else(||source.file_stem().and_then(|s|s.to_str()).unwrap_or("Imported Brush"));
+    let author=p.string("authorName").unwrap_or("Unknown");
+    let icon=keyed_member(zip,&format!("{prefix}QuickLook/Thumbnail.png"),MAX_KEYED_IMAGE,budget)?
+        .and_then(|b|decode_brush_bytes(&b).ok()).map(icon_from_image);
+    Ok(ImportedBrushDraft{
+        suggested_name:name.to_owned(),source_format:"ProCraft / Procreate keyed brush (mapped)".into(),source_path:source.to_path_buf(),
+        default_size:max_size,tips:vec![tip],icon,
+        spacing:p.number("plotSpacing").unwrap_or(0.10).clamp(0.02,2.0),
+        opacity:p.number("maxOpacity").unwrap_or(1.0).clamp(0.05,1.0),
+        flow:p.number("dynamicsGlazedFlow").unwrap_or(1.0).clamp(0.02,1.0),
+        size_pressure,opacity_pressure:p.number("dynamicsPressureOpacity").unwrap_or(0.0).clamp(0.0,1.0),
+        angle_deg:(p.number("shapeAngle").unwrap_or(0.0).to_degrees()+shape_turn).rem_euclid(360.0),
+        follow_stroke:p.number("shapeRollMode").unwrap_or(0.0)>=0.5,
+        scatter:p.number("plotJitter").unwrap_or(0.0).clamp(0.0,3.0),
+        random_tip:false,tip_scale:1.0,render_mode:CustomBrushRenderMode::Stamp,auxiliary_resource_path:None,
+        compatibility_note:format!("Author: {author}. Embedded shape and supported scalar settings imported. Size, spacing, pressure and jitter are approximate; grain, wet mix, dual brushes, custom curves and external engines are not rendered by this adapter. Original source retained."),
+    })
+}
+
+fn import_keyed_brush_pack(path:&Path,ext:&str)->Result<Vec<ImportedBrushDraft>,String>{
+    let f=fs::File::open(path).map_err(|e|e.to_string())?;
+    let mut zip=zip::ZipArchive::new(f).map_err(|e|format!("Brush archive: {e}"))?;
+    if zip.len()>MAX_KEYED_ENTRIES {return Err("Too many brush archive entries.".into());}
+    let mut budget=MAX_KEYED_EXPANDED;
+    let mut out=Vec::new();
+    let mut errors=Vec::new();
+    if ext=="brushlibrary" {
+        let mut names:Vec<String>=zip.file_names().filter(|n|{
+            n.ends_with(".brush") && n.split('/').count()==2 && keyed_shape_path(n).is_some()
+        }).map(str::to_owned).collect();
+        names.sort();
+        names.dedup();
+        for name in names.into_iter().take(MAX_IMPORT_BRUSHES){
+            let Some(bytes)=keyed_member(&mut zip,&name,MAX_KEYED_IMAGE,&mut budget)? else{continue};
+            let result=(||{
+                let mut nested=zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e|e.to_string())?;
+                if nested.len()>MAX_KEYED_ENTRIES{return Err("Too many nested brush archive entries.".into());}
+                let mut d=keyed_draft(&mut nested,"",path,&mut budget)?;
+                let set=name.split('/').next().unwrap_or("Imported");
+                d.suggested_name=format!("{set} / {}",d.suggested_name);
+                Ok::<_,String>(d)
+            })();
+            match result{Ok(d)=>out.push(d),Err(e)=>errors.push(format!("{name}: {e}"))}
+        }
+    }else{
+        let mut prefixes:Vec<String>=zip.file_names().filter_map(|n|{
+            let prefix=n.strip_suffix("Brush.archive")?;
+            if prefix.is_empty() || (prefix.ends_with('/') && prefix.trim_end_matches('/').split('/').count()==1
+                && keyed_shape_path(prefix.trim_end_matches('/')).is_some()) {Some(prefix.to_owned())}else{None}
+        }).collect();
+        prefixes.sort();
+        prefixes.dedup();
+        if prefixes.is_empty(){return import_zip_brush_pack(path);}
+        for prefix in prefixes.into_iter().take(MAX_IMPORT_BRUSHES){
+            match keyed_draft(&mut zip,&prefix,path,&mut budget){
+                Ok(d)=>out.push(d),Err(e)=>errors.push(format!("{prefix}: {e}")),
+            }
+        }
+    }
+    if out.is_empty(){return Err(format!("No compatible embedded brush shapes found. {}",errors.first().map(String::as_str).unwrap_or("")));}
+    if !errors.is_empty(){
+        let note=format!(" {} preset(s) skipped (missing resources or invalid metadata).",errors.len());
+        for d in &mut out {d.compatibility_note.push_str(&note);}
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod keyed_brush_tests{
+    use super::*;
+    use std::io::Write;
+    #[test]
+    fn keyed_brush_maps_settings_and_rejects_missing_shape(){
+        use plist::{Dictionary,Value,Uid};
+        let mut fields=Dictionary::new();
+        fields.insert("name".into(),Value::Uid(Uid::new(2)));
+        fields.insert("maxSize".into(),Value::Real(0.25));
+        fields.insert("plotSpacing".into(),Value::Real(0.2));
+        fields.insert("dynamicsPressureOpacity".into(),Value::Real(0.7));
+        let mut top=Dictionary::new();top.insert("root".into(),Value::Uid(Uid::new(1)));
+        let mut root=Dictionary::new();
+        root.insert("$archiver".into(),Value::String("NSKeyedArchiver".into()));
+        root.insert("$top".into(),Value::Dictionary(top));
+        root.insert("$objects".into(),Value::Array(vec![Value::String("$null".into()),Value::Dictionary(fields),Value::String("Test Ink".into())]));
+        let mut metadata=Vec::new();Value::Dictionary(root).to_writer_binary(&mut metadata).unwrap();
+        let mut png=Cursor::new(Vec::new());
+        DynamicImage::ImageLuma8(GrayImage::from_pixel(16,16,image::Luma([255]))).write_to(&mut png,ImageFormat::Png).unwrap();
+        for include_shape in [true,false]{
+            let mut w=zip::ZipWriter::new(Cursor::new(Vec::new()));
+            w.start_file("Brush.archive",zip::write::SimpleFileOptions::default()).unwrap();w.write_all(&metadata).unwrap();
+            if include_shape{w.start_file("Shape.png",zip::write::SimpleFileOptions::default()).unwrap();w.write_all(png.get_ref()).unwrap();}
+            let mut z=zip::ZipArchive::new(w.finish().unwrap()).unwrap();
+            let mut budget=MAX_KEYED_EXPANDED;
+            let result=keyed_draft(&mut z,"",Path::new("test.brush"),&mut budget);
+            if include_shape{let d=result.unwrap();assert_eq!(d.suggested_name,"Test Ink");assert_eq!(d.default_size,64.0);assert!((d.spacing-0.2).abs()<0.001);assert!((d.opacity_pressure-0.7).abs()<0.001);}
+            else{assert!(result.is_err());}
+        }
+    }
 }
 
 fn import_abr_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
