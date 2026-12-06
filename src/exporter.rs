@@ -2,10 +2,12 @@ use crate::project::{AniProject, BrushTipShape};
 use image::codecs::gif::{GifEncoder, Repeat};
 use image::{Delay, Frame, ImageFormat, RgbaImage};
 use rayon::prelude::*;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::Duration;
 use std::process::{Command, Stdio};
 use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
@@ -80,15 +82,49 @@ impl ImageExportFormat {
     }
 }
 
+const MAX_FFMPEG_ARCHIVE_BYTES: usize = 180 * 1024 * 1024;
+const MAX_FFMPEG_EXE_BYTES: u64 = 350 * 1024 * 1024;
+const MAX_FFMPEG_ZIP_ENTRIES: usize = 20_000;
+
+fn parse_sha256_checksum(text: &str) -> Option<[u8; 32]> {
+    let token = text.split_whitespace().next()?;
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut digest = [0u8; 32];
+    for (i, pair) in token.as_bytes().chunks_exact(2).enumerate() {
+        let pair = std::str::from_utf8(pair).ok()?;
+        digest[i] = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(digest)
+}
+
+fn is_valid_pe_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
+        return false;
+    }
+    let offset = u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
+    bytes.get(offset..offset.saturating_add(4)) == Some(&b"PE\0\0"[..])
+}
+
+fn is_valid_pe_file(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else { return false };
+    let mut header = [0u8; 4096];
+    let Ok(read) = file.read(&mut header) else { return false };
+    is_valid_pe_bytes(&header[..read])
+}
+
 pub fn find_ffmpeg_executable() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         let local_ffmpeg = exe.with_file_name("ffmpeg.exe");
-        if local_ffmpeg.exists() {
+        if is_valid_pe_file(&local_ffmpeg) {
             return Some(local_ffmpeg);
         }
     }
-    if Command::new("ffmpeg").arg("-version").output().is_ok() {
-        return Some(PathBuf::from("ffmpeg"));
+    if let Ok(output) = Command::new("ffmpeg").arg("-version").output() {
+        if output.status.success() {
+            return Some(PathBuf::from("ffmpeg"));
+        }
     }
     let common_paths = [
         r"C:\ffmpeg\bin\ffmpeg.exe",
@@ -96,9 +132,9 @@ pub fn find_ffmpeg_executable() -> Option<PathBuf> {
         r"C:\Program Files (x86)\ffmpeg\bin\ffmpeg.exe",
     ];
     for p in common_paths {
-        let pb = PathBuf::from(p);
-        if pb.exists() {
-            return Some(pb);
+        let path = PathBuf::from(p);
+        if is_valid_pe_file(&path) {
+            return Some(path);
         }
     }
     None
@@ -110,37 +146,115 @@ pub fn ensure_ffmpeg_installed(target_dir: &Path) -> Result<PathBuf, String> {
     }
     let target_exe = target_dir.join("ffmpeg.exe");
     if target_exe.exists() {
+        return if is_valid_pe_file(&target_exe) {
+            Ok(target_exe)
+        } else {
+            Err("The existing ffmpeg.exe failed Windows PE validation. Move it aside and retry.".into())
+        };
+    }
+
+    const ARCHIVE_URL: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+    const CHECKSUM_URL: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256";
+
+    let checksum_response = ureq::get(CHECKSUM_URL)
+        .set("User-Agent", "Stick-Studio")
+        .timeout(Duration::from_secs(30))
+        .call()
+        .map_err(|e| format!("تعذر جلب بصمة FFmpeg الرسمية: {e}"))?;
+    let mut checksum_text = String::new();
+    checksum_response.into_reader().take(1024)
+        .read_to_string(&mut checksum_text)
+        .map_err(|e| format!("تعذر قراءة بصمة FFmpeg: {e}"))?;
+    let expected_digest = parse_sha256_checksum(&checksum_text)
+        .ok_or("The FFmpeg provider returned an invalid SHA-256 checksum.")?;
+
+    let response = ureq::get(ARCHIVE_URL)
+        .set("User-Agent", "Stick-Studio")
+        .timeout(Duration::from_secs(120))
+        .call()
+        .map_err(|e| format!("فشل الاتصال لتحميل FFmpeg: {e}"))?;
+    let mut zip_bytes = Vec::new();
+    response.into_reader()
+        .take(MAX_FFMPEG_ARCHIVE_BYTES as u64 + 1)
+        .read_to_end(&mut zip_bytes)
+        .map_err(|e| format!("خطأ أثناء تحميل FFmpeg: {e}"))?;
+    if zip_bytes.len() > MAX_FFMPEG_ARCHIVE_BYTES {
+        return Err("FFmpeg archive exceeds the 180 MiB download limit.".into());
+    }
+
+    let actual_digest = Sha256::digest(&zip_bytes);
+    if actual_digest[..] != expected_digest[..] {
+        return Err("FFmpeg archive SHA-256 verification failed; the download was rejected.".into());
+    }
+
+    let cursor = Cursor::new(zip_bytes);
+    let mut archive = zip::ZipArchive::new(cursor)
+        .map_err(|e| format!("فشل فتح أرشيف FFmpeg: {e}"))?;
+    if archive.len() > MAX_FFMPEG_ZIP_ENTRIES {
+        return Err("FFmpeg archive contains too many entries.".into());
+    }
+
+    for index in 0..archive.len() {
+        let Ok(mut file) = archive.by_index(index) else { continue };
+        let normalized_name = file.name().replace('\\', "/");
+        let components: Vec<&str> = normalized_name.split('/').collect();
+        if components.len() < 2
+            || components[components.len() - 2] != "bin"
+            || components.last().copied() != Some("ffmpeg.exe")
+        {
+            continue;
+        }
+        let expected_size = file.size();
+        if expected_size == 0 || expected_size > MAX_FFMPEG_EXE_BYTES {
+            return Err("The FFmpeg executable entry exceeds the safe extraction limit.".into());
+        }
+        let mut exe_bytes = Vec::with_capacity(expected_size.min(32 * 1024 * 1024) as usize);
+        file.take(MAX_FFMPEG_EXE_BYTES + 1)
+            .read_to_end(&mut exe_bytes)
+            .map_err(|e| format!("تعذر فك ملف FFmpeg التنفيذي: {e}"))?;
+        if exe_bytes.len() as u64 != expected_size || exe_bytes.len() as u64 > MAX_FFMPEG_EXE_BYTES {
+            return Err("The extracted FFmpeg executable has an unexpected size.".into());
+        }
+        if !is_valid_pe_bytes(&exe_bytes) {
+            return Err("The extracted FFmpeg file is not a valid Windows PE executable.".into());
+        }
+
+        fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_nanos();
+        let temp_path = target_dir.join(format!(".ffmpeg-{}-{nonce}.tmp", std::process::id()));
+        let write_result = (|| -> Result<(), String> {
+            let mut output = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)
+                .map_err(|e| format!("تعذر إنشاء ملف FFmpeg المؤقت: {e}"))?;
+            output.write_all(&exe_bytes).map_err(|e| e.to_string())?;
+            output.sync_all().map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            return Err(error);
+        }
+
+        if target_exe.exists() {
+            let _ = fs::remove_file(&temp_path);
+            if is_valid_pe_file(&target_exe) {
+                return Ok(target_exe);
+            }
+            return Err("A conflicting ffmpeg.exe appeared and failed PE validation.".into());
+        }
+        if let Err(error) = fs::rename(&temp_path, &target_exe) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(format!("تعذر تثبيت FFmpeg بعد التحقق: {error}"));
+        }
         return Ok(target_exe);
     }
 
-    let url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
-    let resp = ureq::get(url)
-        .set("User-Agent", "Stick-Studio")
-        .call()
-        .map_err(|e| format!("فشل الاتصال لتحميل FFmpeg: {}", e))?;
-
-    let mut zip_bytes = Vec::new();
-    resp.into_reader()
-        .read_to_end(&mut zip_bytes)
-        .map_err(|e| format!("خطأ أثناء تحميل FFmpeg: {}", e))?;
-
-    let cursor = Cursor::new(zip_bytes);
-    let mut archive = zip::ZipArchive::new(cursor).map_err(|e| format!("فشل فك ضغط FFmpeg: {}", e))?;
-
-    fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
-    for i in 0..archive.len() {
-        if let Ok(mut file) = archive.by_index(i) {
-            if file.name().ends_with("bin/ffmpeg.exe") || file.name().ends_with("bin\\ffmpeg.exe") {
-                let mut out_file = fs::File::create(&target_exe).map_err(|e| format!("فشل حفظ ffmpeg.exe: {}", e))?;
-                std::io::copy(&mut file, &mut out_file).map_err(|e| e.to_string())?;
-                return Ok(target_exe);
-            }
-        }
-    }
-
-    Err("لم يتم العثور على ffmpeg.exe داخل الحزمة المحملة.".to_string())
+    Err("لم يتم العثور على ffmpeg.exe داخل حزمة FFmpeg الموثقة.".into())
 }
-
 pub fn render_frame_pixmap(project: &AniProject, frame_idx: usize, transparent_bg: bool, bg_rgba: [u8; 4]) -> Pixmap {
     let w = project.width.max(1);
     let h = project.height.max(1);
@@ -1225,5 +1339,32 @@ mod layer_opacity_tests {
         project.layers[0].visible = true;
         project.layers[0].is_guide = true;
         assert_eq!(center_alpha(&project), 0);
+    }
+}
+
+
+#[cfg(test)]
+mod ffmpeg_security_tests {
+    use super::*;
+
+    #[test]
+    fn checksum_parser_requires_64_hex_characters() {
+        let valid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  ffmpeg.zip";
+        assert!(parse_sha256_checksum(valid).is_some());
+        assert!(parse_sha256_checksum("not-a-checksum").is_none());
+        assert!(parse_sha256_checksum("0123").is_none());
+    }
+
+    #[test]
+    fn pe_validation_requires_both_mz_and_pe_headers() {
+        let mut bytes = vec![0u8; 256];
+        bytes[0..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&(0x80u32).to_le_bytes());
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        assert!(is_valid_pe_bytes(&bytes));
+        bytes[0x80..0x84].copy_from_slice(b"NOPE");
+        assert!(!is_valid_pe_bytes(&bytes));
+        bytes[0..2].copy_from_slice(b"NO");
+        assert!(!is_valid_pe_bytes(&bytes));
     }
 }

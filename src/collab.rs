@@ -20,8 +20,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const TCP_PORT: u16 = 47554;
 const DISCOVERY_PORT: u16 = 47553;
 const DISCOVER_REQUEST: &[u8] = b"STICK_STUDIO_LAN_DISCOVER_V1";
-// v5 adds transient cursor packets and the new brush presets.
-const PROTOCOL: u16 = 5;
+// v6 hardens room-password challenge authentication.
+const PROTOCOL: u16 = 6;
 const MAX_PACKET: usize = 8 * 1024 * 1024;
 const MAX_MEMBERS: usize = 12;
 const MAX_FRAME: usize = 20_000;
@@ -105,13 +105,69 @@ pub enum OnlineEvent {
     Notice(String),
 }
 
-fn proof(password: &str, nonce: &str) -> String {
-    format!("{:x}", Sha256::digest(format!("{}:{}", nonce, password).as_bytes()))
+const ROOM_PASSWORD_KDF_ROUNDS: u32 = 100_000;
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        key_block[..digest.len()].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner_pad = [0x36u8; 64];
+    let mut outer_pad = [0x5cu8; 64];
+    for i in 0..64 {
+        inner_pad[i] ^= key_block[i];
+        outer_pad[i] ^= key_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(inner_pad);
+    inner.update(message);
+    let inner_digest = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(outer_pad);
+    outer.update(inner_digest);
+    let digest = outer.finalize();
+    let mut output = [0u8; 32];
+    output.copy_from_slice(&digest);
+    output
 }
-fn nonce() -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    format!("{:x}-{:x}", t, NEXT.fetch_add(1, Ordering::Relaxed))
+
+fn pbkdf2_sha256(password: &[u8], salt: &[u8]) -> [u8; 32] {
+    let mut salt_block = Vec::with_capacity(salt.len() + 4);
+    salt_block.extend_from_slice(salt);
+    salt_block.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256(password, &salt_block);
+    let mut output = u;
+    for _ in 1..ROOM_PASSWORD_KDF_ROUNDS {
+        u = hmac_sha256(password, &u);
+        for i in 0..output.len() {
+            output[i] ^= u[i];
+        }
+    }
+    output
+}
+
+fn proof(password: &str, nonce: &str) -> String {
+    let derived = pbkdf2_sha256(password.as_bytes(), nonce.as_bytes());
+    let digest = hmac_sha256(&derived, b"stick-online-room-auth-v2");
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn constant_time_eq(left: &str, right: &str) -> bool {
+    if left.len() != right.len() { return false; }
+    let mut difference = 0u8;
+    for (a, b) in left.bytes().zip(right.bytes()) {
+        difference |= a ^ b;
+    }
+    difference == 0
+}
+
+fn nonce() -> io::Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes).map_err(io::Error::other)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn packet_write(stream: &mut TcpStream, msg: &Packet) -> io::Result<()> {
@@ -261,13 +317,13 @@ fn host_peer(mut stream: TcpStream, host: Arc<HostShared>) -> io::Result<()> {
         return Ok(());
     }
     // Each connection gets a fresh nonce; the raw password is never transmitted.
-    let challenge = nonce();
+    let challenge = nonce()?;
     packet_write(&mut stream, &Packet::Challenge { nonce: challenge.clone() })?;
     let supplied = match packet_read(&mut stream, &host.running)? {
         Packet::Auth { proof } => proof,
         _ => String::new(),
     };
-    if supplied != proof(&host.password, &challenge) {
+    if !constant_time_eq(&supplied, &proof(&host.password, &challenge)) {
         packet_write(&mut stream, &Packet::Rejected { reason: "Incorrect room password".into() })?;
         return Ok(());
     }
@@ -807,7 +863,17 @@ mod tests {
     fn challenge_changes_proof_and_does_not_contain_password() {
         let a = proof("private-pass", "challenge-a");
         assert_ne!(a, proof("private-pass", "challenge-b"));
+        assert_ne!(a, proof("different-pass", "challenge-a"));
         assert!(!a.contains("private-pass"));
+        assert!(constant_time_eq(&a, &a));
+        assert!(!constant_time_eq(&a, &proof("different-pass", "challenge-a")));
+    }
+    #[test]
+    fn room_challenge_uses_cryptographic_randomness() {
+        let a = nonce().expect("OS randomness should be available");
+        let b = nonce().expect("OS randomness should be available");
+        assert_eq!(a.len(), 64);
+        assert_ne!(a, b);
     }
     #[test]
     fn remote_strokes_reject_out_of_range_indices() {

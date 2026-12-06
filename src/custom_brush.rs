@@ -14,6 +14,7 @@ use rusqlite::{types::Value, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};

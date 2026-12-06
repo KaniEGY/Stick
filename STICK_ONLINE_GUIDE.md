@@ -1,6 +1,6 @@
 # Stick Online — friends over the Internet and LAN
 
-Stick is **hosted on the creator's own computer**. It listens on TCP 47554 for collaborators and uses UDP 47553 to discover rooms. Protocol v5 carries document edits and live canvas pointers through the host.
+Stick is **hosted on the creator's own computer**. It listens on TCP 47554 for collaborators and uses UDP 47553 to discover rooms. Protocol v6 carries document edits and live canvas pointers through the host.
 
 While viewing the same frame, you see each artist's name and roster color beside their pointer. Each viewer can zoom, pan, rotate or flip the canvas independently. The pointer hides when the artist leaves the stage, switches frames or disconnects. Stick also hides a pointer after six seconds without a fresh position. Pointers exist only during the session.
 
@@ -44,7 +44,7 @@ Stick is provider-neutral here. If an external service gives the host a reachabl
 - TCP **47554** carries all edits and the joining snapshot.
 - UDP **47553** advertises rooms using LAN broadcast or unicast to visible Tailscale peers.
 - Two instances on the same PC can test `127.0.0.1:47554`.
-- Everyone in the room needs a protocol v5 build. Update together when moving from v4.
+- Everyone in the room needs a protocol v6 build. Update together when moving from v4.
 
 ## Troubleshooting
 
@@ -63,6 +63,7 @@ Stick is provider-neutral here. If an external service gives the host a reachabl
 - The host serializes edits, including legacy stroke packets and structural document edits, under the same ordering gate, so a stroke cannot overtake a simultaneous layer/frame edit. Actual cross-network two-PC latency and reconnect behavior still need GUI QA.
 - Concurrent edits to the same array position can still conflict. The host can use **Sync full project** to restore participants to the same document.
 - External image/audio **file contents are not transferred** through Stick; absolute local asset paths are deliberately suppressed. Saving and reopening a legacy project needs its original files.
+- Room-password verification now uses a cryptographically random 256-bit challenge and a PBKDF2-HMAC-SHA256 proof (100,000 rounds). This hardens password authentication and avoids sending the raw password, but it does **not** encrypt the collaboration stream.
 - There is no dedicated reconnect/replay service, global player directory or end-to-end transport encryption **inside Stick**. Tailscale encrypts its transport when used; plain LAN/direct TCP is not independently encrypted by Stick.
 - Keep a unique password for private rooms, limit device sharing to trusted friends and review what tailnet access you grant.
 
