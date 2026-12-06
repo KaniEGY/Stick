@@ -5482,10 +5482,11 @@ impl StickApp {
     }
 
     fn import_video_dialog(&mut self,ctx:&egui::Context){
-        let busy=!matches!(
-            *self.video_import_task_state.lock().unwrap_or_else(|poison|poison.into_inner()),
-            VideoImportTaskState::Idle
-        );
+        let busy={
+            let state=self.video_import_task_state.lock()
+                .unwrap_or_else(|poison|poison.into_inner());
+            !matches!(&*state,VideoImportTaskState::Idle)
+        };
         if busy{
             self.status_message=tr(self.config.lang,"A video import is already running.","هناك عملية استيراد فيديو جارية بالفعل.").to_string();
             return;
