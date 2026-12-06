@@ -166,7 +166,8 @@ fn constant_time_eq(left: &str, right: &str) -> bool {
 
 fn nonce() -> io::Result<String> {
     let mut bytes = [0u8; 32];
-    getrandom::getrandom(&mut bytes).map_err(io::Error::other)?;
+    getrandom::getrandom(&mut bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 

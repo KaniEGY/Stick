@@ -443,7 +443,7 @@ pub fn preview(
     if !brush.meta.disabled_reason.is_empty() { return true; }
     if let Some(hokusai) = brush.hokusai.as_ref() {
         let cache_id = format!("{}:{}", id, stroke_cache_token(stroke));
-        if crate::hokusai_engine::preview(painter, stroke, rgba, to_screen, hokusai, &cache_id) {
+        if crate::hokusai_engine::preview(painter, stroke, rgba, &to_screen, hokusai, &cache_id) {
             return true;
         }
     }
@@ -2377,7 +2377,7 @@ mod tests {
             disabled_reason:String::new(),
             compatibility_note:String::new(),
         };
-        let brush=RuntimeBrush{meta,tips:vec![round_tip(64,0.9)],icon:None};
+        let brush=RuntimeBrush{meta,tips:vec![round_tip(64,0.9)],icon:None,hokusai:None};
         let stroke=Stroke{
             points:vec![
                 crate::project::StrokePoint{x:0.0,y:0.0,pressure:1.0},
@@ -2435,7 +2435,7 @@ mod tests {
             engine_version:CUSTOM_BRUSH_ENGINE_VERSION,disabled_reason:String::new(),
             compatibility_note:String::new(),
         };
-        let brush=RuntimeBrush{meta,tips:vec![round_tip(64,0.9)],icon:None};
+        let brush=RuntimeBrush{meta,tips:vec![round_tip(64,0.9)],icon:None,hokusai:None};
         let stroke=Stroke{
             points:vec![
                 crate::project::StrokePoint{x:0.0,y:0.0,pressure:1.0},
