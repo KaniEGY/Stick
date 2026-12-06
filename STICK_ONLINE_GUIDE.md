@@ -38,6 +38,8 @@ Stick is provider-neutral here. If an external service gives the host a reachabl
 
 **Internet direct TCP caution:** Opening the host's port or exposing it through a public tunnel increases exposure and Stick does not add end-to-end encrypted transport. For normal friend sessions, prefer an authorized private overlay such as Tailscale/ZeroTier.
 
+**Room-password note:** Protocol v6 uses a fresh random challenge and a PBKDF2-based proof, so the raw room password is not sent over TCP. This is not a password-authenticated key exchange (PAKE), however; a captured handshake can still be used for offline guesses against a weak password. Use a long, unique room password and a private encrypted overlay. The challenge protects the password from direct plaintext disclosure; it does not encrypt edits, snapshots, or media.
+
 ## Same home / LAN
 
 - Host creates a room; friend selects it from the LAN discovery list or uses host's **LAN IPv4:47554**.
