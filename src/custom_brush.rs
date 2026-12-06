@@ -3609,6 +3609,20 @@ mod dual_tests{
             tip_shape:crate::project::BrushTipShape::Round}
     }
     #[test]
+    fn independent_dual_raster_contains_primary_and_secondary_coverage(){
+        let stroke=dual_test_stroke();
+        let mut with_meta=dual_test_meta(1.0);
+        let with_dual=RuntimeBrush{fixed_grain:None,dual_tip:Some(round_tip(12,0.9)),
+            meta:with_meta.clone(),tips:vec![round_tip(24,0.9)],icon:None,hokusai:None};
+        let (with_pix,_,_)=dynamic_color_raster(&stroke,&with_dual,[30,80,150,255]).unwrap();
+        with_meta.dual=None;
+        let primary=RuntimeBrush{fixed_grain:None,dual_tip:None,meta:with_meta,
+            tips:vec![round_tip(24,0.9)],icon:None,hokusai:None};
+        let (primary_pix,_,_)=dynamic_color_raster(&stroke,&primary,[30,80,150,255]).unwrap();
+        let count=|p:&Pixmap|p.data().chunks_exact(4).filter(|px|px[3]>0).count();
+        assert!(count(&with_pix)>count(&primary_pix));
+    }
+    #[test]
     fn independent_secondary_stream_has_own_spacing_and_stable_jitter(){
         let stroke=dual_test_stroke();
         let make=|spacing|{

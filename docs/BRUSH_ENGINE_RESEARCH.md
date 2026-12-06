@@ -127,3 +127,7 @@ The dual stream has dedicated regression coverage: legacy JSON defaults to mask 
 ## ProCraft secondary brush settings
 
 The ProCraft BrushFile format stores the secondary as a complete `Sub01` brush file, including its own shape, spacing and scatter settings, while dual blend mode belongs to the parent. The ABR mapping now retains the secondary's relative spacing and scatter in the normalized dual metadata. It deliberately leaves independent stamping disabled by default, preserving the existing Photoshop-style mask behavior; users can opt into the independent stream in Brush Studio. The mapping test verifies relative spacing and scatter preservation.
+
+## Dual preview and export paths
+
+For ordinary dual-only strokes, preview uses separate GPU meshes for the primary and secondary streams, and export stamps both masks directly into the target pixmap. This avoids the 4-megapixel temporary-raster ceiling for long dual-only strokes. When color dynamics or canvas-fixed grain are also active, the ordered bounded raster path composites both streams. Wet pickup likewise replays both streams inside its bounded crop. A regression test confirms that the shared raster path contains the secondary coverage in addition to the primary.
