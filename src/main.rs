@@ -9262,9 +9262,28 @@ impl eframe::App for StickApp {
                             let rotation=sample.rotation.map(|v|format!("{v}°")).unwrap_or_else(||"—".into());
                             ui.label(format!("Pressure: {pressure} · Tilt X/Y: {tilt_x} / {tilt_y} · Rotation: {rotation}"));
                         }
-                        ui.small(tr(lang,"Tilt and rotation are diagnostic only; pressure uses matching contacts.",
-                            "الميل والدوران للمعاينة التشخيصية فقط؛ الضغط يستخدم نقاط اللمس المتطابقة."));
+                        ui.small(tr(lang,"Matching pen pose is available to compatible brush dynamics.",
+                            "بيانات ميل ودوران القلم المتطابقة متاحة لديناميكيات الفرش المتوافقة."));
                     }
+                    ui.separator();
+                    use stylus::WinTabStatus;
+                    let status=self.native_pen.wintab.status();
+                    if ui.add_enabled(status!=WinTabStatus::Checking,egui::Button::new(
+                        tr(lang,"Check WinTab driver","فحص تعريف WinTab"))).clicked(){
+                        self.native_pen.wintab.request(ui.ctx());
+                    }
+                    let status_text=match status{
+                        WinTabStatus::NotChecked=>tr(lang,"WinTab not checked","لم يتم فحص WinTab"),
+                        WinTabStatus::Checking=>tr(lang,"Checking driver in background…","جارٍ فحص التعريف في الخلفية…"),
+                        WinTabStatus::LibraryUnavailable=>tr(lang,"System WinTab library unavailable or blocked","مكتبة WinTab في النظام غير متاحة أو محظورة"),
+                        WinTabStatus::MissingExports=>tr(lang,"WinTab library is missing required functions","مكتبة WinTab تفتقد وظائف مطلوبة"),
+                        WinTabStatus::InterfaceUnavailable=>tr(lang,"WinTab interface reports unavailable","واجهة WinTab غير متاحة"),
+                        WinTabStatus::InterfaceAvailable=>tr(lang,"WinTab interface detected (input not enabled)","تم اكتشاف واجهة WinTab (الإدخال غير مفعّل)"),
+                        WinTabStatus::WorkerFailed=>tr(lang,"WinTab diagnostic could not complete","تعذر إكمال فحص WinTab"),
+                    };
+                    ui.small(status_text);
+                    ui.small(tr(lang,"Detection only; no WinTab context is opened. Windows Ink and mouse input are unchanged.",
+                        "فحص فقط؛ لا يتم فتح سياق WinTab. إدخال Windows Ink والماوس بدون تغيير."));
                 }
                 if tablet_changed { self.config.save(); }
                 let detected = self.stylus_tracker.pressure_is_available();

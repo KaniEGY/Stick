@@ -42,6 +42,8 @@ pub struct NativePenMonitor{
     installed:usize,
     pub active:bool,
     pub latest:Option<NativePenSample>,
+    #[cfg(windows)]
+    pub wintab:WinTabProbe,
 }
 impl NativePenMonitor{
     pub fn update(&mut self,frame:&eframe::Frame,enabled:bool)->Option<NativePenSample>{
@@ -81,6 +83,129 @@ impl NativePenMonitor{
 }
 #[cfg(windows)]
 impl Drop for NativePenMonitor{fn drop(&mut self){self.detach();}}
+
+// WinTab discovery is explicit and independent of Windows Ink. No context
+// is opened, no packets are consumed, and the UI thread never calls the driver.
+#[cfg(windows)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub enum WinTabStatus {
+    #[default]
+    NotChecked,
+    Checking,
+    LibraryUnavailable,
+    MissingExports,
+    InterfaceUnavailable,
+    InterfaceAvailable,
+    WorkerFailed,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+pub struct WinTabProbe {
+    status: WinTabStatus,
+    pending: Option<std::sync::mpsc::Receiver<WinTabStatus>>,
+}
+
+#[cfg(windows)]
+impl WinTabProbe {
+    pub fn status(&mut self) -> WinTabStatus {
+        if let Some(receiver) = &self.pending {
+            match receiver.try_recv() {
+                Ok(status) => { self.status = status; self.pending = None; }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.status = WinTabStatus::WorkerFailed;
+                    self.pending = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        self.status
+    }
+
+    pub fn request(&mut self, ctx: &egui::Context) {
+        if self.status() == WinTabStatus::Checking { return; }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        match std::thread::Builder::new().name("stick-wintab-probe".into()).spawn(move || {
+            let _ = tx.send(wintab_probe::detect());
+            ctx.request_repaint();
+        }) {
+            Ok(_) => {
+                self.pending = Some(rx);
+                self.status = WinTabStatus::Checking;
+            }
+            Err(_) => { self.status = WinTabStatus::WorkerFailed; }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod wintab_probe {
+    use super::WinTabStatus;
+    use std::ffi::c_void;
+    use windows_sys::Win32::{
+        Foundation::{FreeLibrary, HMODULE},
+        System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+    };
+
+    // Only search the Windows system directory, never the project's current
+    // directory or an arbitrary PATH location. No driver is bundled.
+    struct Module(HMODULE);
+    impl Drop for Module {
+        fn drop(&mut self) { unsafe { FreeLibrary(self.0); } }
+    }
+
+    const REQUIRED: &[&[u8]] = &[
+        b"WTInfoA\0", b"WTOpenA\0", b"WTClose\0", b"WTPacketsGet\0", b"WTEnable\0",
+    ];
+
+    fn classify(
+        mut has_export: impl FnMut(&[u8]) -> bool,
+        query_interface: impl FnOnce() -> bool,
+    ) -> WinTabStatus {
+        if !REQUIRED.iter().all(|name| has_export(name)) {
+            return WinTabStatus::MissingExports;
+        }
+        if query_interface() { WinTabStatus::InterfaceAvailable }
+        else { WinTabStatus::InterfaceUnavailable }
+    }
+
+    pub(super) fn detect() -> WinTabStatus {
+        let name: Vec<u16> = "Wintab32.dll".encode_utf16().chain(Some(0)).collect();
+        let handle = unsafe {
+            LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+        };
+        if handle.is_null() { return WinTabStatus::LibraryUnavailable; }
+        let module = Module(handle);
+        classify(
+            |name| unsafe { GetProcAddress(module.0, name.as_ptr()).is_some() },
+            || {
+                let Some(raw) = (unsafe { GetProcAddress(module.0, b"WTInfoA\0".as_ptr()) })
+                    else { return false; };
+                // WinTab reference: UINT WINAPI WTInfoA(UINT, UINT, LPVOID).
+                // WTInfoA(0, 0, NULL) queries availability without writing a buffer.
+                let query: unsafe extern "system" fn(u32, u32, *mut c_void) -> u32 =
+                    unsafe { std::mem::transmute(raw) };
+                unsafe { query(0, 0, std::ptr::null_mut()) != 0 }
+            },
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn missing_exports_never_call_driver_query() {
+            assert_eq!(classify(|name| name != b"WTClose\0", || panic!("must not query")),
+                WinTabStatus::MissingExports);
+        }
+        #[test]
+        fn interface_availability_is_not_inferred_from_exports_alone() {
+            assert_eq!(classify(|_| true, || false), WinTabStatus::InterfaceUnavailable);
+            assert_eq!(classify(|_| true, || true), WinTabStatus::InterfaceAvailable);
+        }
+    }
+}
 
 #[cfg(windows)]
 mod native_windows{
