@@ -165,6 +165,9 @@ const PRESSURE_NEW_SAMPLE_WEIGHT: f32 = 0.45;
 
 #[derive(Default, Debug)]
 pub struct TouchPressureTracker {
+    // Keep the selected touch contact for the entire primary-pointer press.
+    // A second finger or pen must not overwrite its pressure or end it.
+    active_touch:Option<(u64,u64)>,
     pressure: Option<f32>,
     sample_position: Option<egui::Pos2>,
     /// Latched only for the current contact. Once a real pressure sample
@@ -180,6 +183,7 @@ impl TouchPressureTracker {
     }
 
     pub fn reset(&mut self) {
+        self.active_touch=None;
         self.pressure = None;
         self.sample_position = None;
         self.sensed_this_contact = false;
@@ -264,6 +268,7 @@ impl TouchPressureTracker {
         self.lifted_this_frame = false;
         if !pointer_down {
             let was_pressure_contact=self.sensed_this_contact;
+            self.active_touch=None;
             self.pressure=None;
             self.sample_position=None;
             self.sensed_this_contact=false;
@@ -272,6 +277,7 @@ impl TouchPressureTracker {
         }
         let Some(pointer) = pointer_pos.filter(|p| p.x.is_finite() && p.y.is_finite()) else {
             let was_pressure_contact=self.sensed_this_contact;
+            self.active_touch=None;
             self.pressure=None;
             self.sample_position=None;
             self.sensed_this_contact=false;
@@ -279,20 +285,58 @@ impl TouchPressureTracker {
             return if was_pressure_contact {0.0} else {1.0};
         };
 
-        // Use native force only on the latest matching active touch event,
-        // never as a substitute for a mouse press or an end/cancel event.
+        // Lock the closest eligible contact to the primary pointer once.
+        // Subsequent touches, even nearby ones, cannot hijack pressure.
+        // Prefer the matching fresh native pen when available.
         let now=Instant::now();
+        if self.active_touch.is_none(){
+            let mut best:Option<((u64,u64),bool,f32)>=None;
+            for event in events{
+                if let egui::Event::Touch{device_id,id,phase,pos,..}=event{
+                    if !matches!(phase,egui::TouchPhase::Start|egui::TouchPhase::Move)||
+                        !pos.x.is_finite()||!pos.y.is_finite(){continue;}
+                    let distance=pos.distance(pointer);
+                    if distance>MAX_TOUCH_POINTER_DISTANCE{continue;}
+                    let native_match=native.is_some_and(|sample|
+                        distance<=MAX_NATIVE_MATCH_DISTANCE&&sample.matches(id.0,*pos,pixels_per_point,now));
+                    if best.as_ref().is_none_or(|(_,old_native,old_distance)|
+                        (native_match&&!*old_native)||(native_match==*old_native&&distance<*old_distance)){
+                        best=Some(((device_id.0,id.0),native_match,distance));
+                    }
+                }
+            }
+            self.active_touch=best.map(|(contact,_,_)|contact);
+        }
+        // Use native force only on the latest matching event of the locked
+        // contact, never as a substitute for a mouse press or lift event.
         let matched=native.and_then(|sample|events.iter().rposition(|event|{
             match event{
-                egui::Event::Touch{id,phase,pos,..} if matches!(phase,egui::TouchPhase::Start|egui::TouchPhase::Move)=>
-                    sample.matches(id.0,*pos,pixels_per_point,now)&&pos.distance(pointer)<=MAX_NATIVE_MATCH_DISTANCE,
+                egui::Event::Touch{device_id,id,phase,pos,..} if matches!(phase,egui::TouchPhase::Start|egui::TouchPhase::Move)=>
+                    self.active_touch==Some((device_id.0,id.0))&&sample.matches(id.0,*pos,pixels_per_point,now)&&pos.distance(pointer)<=MAX_NATIVE_MATCH_DISTANCE,
                 _=>false,
             }
         }));
         for (index,event) in events.iter().enumerate() {
-            if let egui::Event::Touch { phase, pos, force, .. } = event {
+            if let egui::Event::Touch { device_id,id,phase,pos,force } = event {
+                if self.active_touch!=Some((device_id.0,id.0)){continue;}
+                if matches!(phase,egui::TouchPhase::End|egui::TouchPhase::Cancel){
+                    // A release can be far from the last emulated pointer
+                    // (focus loss, capture cancellation). Its identity, not
+                    // distance, determines which contact ended.
+                    if self.sensed_this_contact{
+                        self.pressure=Some(0.0);
+                        self.sample_position=Some(pointer);
+                    }
+                    // Keep the lock until the primary button is released.
+                    // Do not hand off the current stroke to another finger.
+                    break;
+                }
+                if matches!(phase,egui::TouchPhase::Start){
+                    self.pressure=None;self.sample_position=None;
+                    self.sensed_this_contact=false;
+                }
                 let force=if matched==Some(index){native.and_then(|s|s.pressure).or(*force)}else{*force};
-                self.apply_touch_event(*phase, *pos, force, pointer);
+                self.apply_touch_event(*phase,*pos,force,pointer);
             }
         }
 
@@ -343,6 +387,40 @@ mod tests {
         assert_eq!(tracker.update_with_native(&[],Some(pos(20.0,10.0)),true,Some(sample),2.0),1.0);
         assert!(!tracker.pressure_is_available());
     }
+    fn touch(device:u64,id:u64,phase:egui::TouchPhase,x:f32,y:f32,force:Option<f32>)->egui::Event{
+        egui::Event::Touch{device_id:egui::TouchDeviceId(device),id:egui::TouchId(id),phase,pos:pos(x,y),force}
+    }
+    #[test]
+    fn pressure_contact_is_not_hijacked_by_nearby_fingers_or_devices(){
+        use egui::TouchPhase::{Start,Move,End};
+        let mut tracker=TouchPressureTracker::default();
+        let events=[touch(1,2,Start,14.0,10.0,Some(0.95)),
+                    touch(1,7,Start,10.0,10.0,Some(0.25))];
+        assert_eq!(tracker.update(&events,Some(pos(10.0,10.0)),true),0.25);
+        assert_eq!(tracker.active_touch,Some((1,7)));
+        let unrelated=[touch(2,7,Move,10.0,10.0,Some(1.0)),
+                       touch(1,2,End,10.0,10.0,None)];
+        assert_eq!(tracker.update(&unrelated,Some(pos(10.0,10.0)),true),0.25);
+        // The real contact ends far away; a second finger cannot keep the
+        // pressure alive during the same primary-pointer press.
+        let end=[touch(1,7,End,500.0,500.0,None),
+                 touch(1,2,Move,10.0,10.0,Some(1.0))];
+        assert_eq!(tracker.update(&end,Some(pos(10.0,10.0)),true),0.0);
+        assert_eq!(tracker.update(&[],Some(pos(10.0,10.0)),false),0.0);
+        assert!(tracker.active_touch.is_none());
+        assert_eq!(tracker.update(&[],Some(pos(10.0,10.0)),true),1.0);
+    }
+    #[test]
+    fn fresh_matching_native_pen_wins_over_closer_unrelated_touch(){
+        use egui::TouchPhase::Start;
+        let sample=NativePenSample{pointer_id:7,position_px:[12.0,10.0],received:Instant::now(),
+            pressure:Some(0.4),tilt_x:None,tilt_y:None,rotation:None};
+        let events=[touch(1,2,Start,10.0,10.0,Some(0.9)),touch(1,7,Start,12.0,10.0,None)];
+        let mut tracker=TouchPressureTracker::default();
+        assert_eq!(tracker.update_with_native(&events,Some(pos(10.0,10.0)),true,Some(sample),1.0),0.4);
+        assert_eq!(tracker.active_touch,Some((1,7)));
+    }
+
     #[test]
     fn mouse_defaults_to_full_pressure() {
         let mut tracker = TouchPressureTracker::default();
