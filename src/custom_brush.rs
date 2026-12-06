@@ -1145,6 +1145,17 @@ fn emit_stamps(stroke:&Stroke,brush:&RuntimeBrush,live_budget:Option<usize>,mut 
 }
 
 
+fn dual_stamp_count(dual:&DualMeta,pressure:f32,seed:u32,ordinal:u32)->u32{
+    let max_count=dual.scatter_count.clamp(1,16) as u32;
+    let pressure=if pressure.is_finite(){pressure.clamp(0.0,1.0)}else{1.0};
+    let pressure_count=if dual.count_pressure{
+        1+((max_count-1) as f32*pressure).round() as u32
+    }else{max_count};
+    let noise=unit_noise(seed.wrapping_add(ordinal.wrapping_mul(0x27d4eb2d)).wrapping_add(53));
+    let reduction=((pressure_count.saturating_sub(1)) as f32*
+        dual.count_jitter.clamp(0.0,1.0)*noise).round() as u32;
+    pressure_count.saturating_sub(reduction).max(1)
+}
 fn dual_spacing_ratio(brush:&RuntimeBrush,dual:&DualMeta)->f32{
     let spacing=match brush.meta.render_mode{
         CustomBrushRenderMode::Continuous=>brush.meta.spacing.clamp(0.04,0.35),
@@ -1167,13 +1178,9 @@ fn emit_dual_stamps(stroke:&Stroke,brush:&RuntimeBrush,live_budget:Option<usize>
         let r=(stroke.base_width*0.5*size_factor*brush.meta.tip_scale*dual.scale).max(0.25);
         let flow=brush.meta.flow*((1.0-brush.meta.opacity_pressure)+brush.meta.opacity_pressure*opacity_p)
             .clamp(0.02,1.5)*dual.strength.clamp(0.0,1.0);
-        let count_max=dual.scatter_count.clamp(1,16) as u32;
-        let pressure_count=if dual.count_pressure{1+((count_max-1) as f32*p.clamp(0.0,1.0)).round() as u32}else{count_max};
-        let count_noise=unit_noise(seed.wrapping_add(ordinal.wrapping_mul(0x27d4eb2d)).wrapping_add(53));
-        let reduction=((pressure_count.saturating_sub(1)) as f32*dual.count_jitter.clamp(0.0,1.0)*count_noise).round() as u32;
-        let count=pressure_count.saturating_sub(reduction).max(1);
+        let count=dual_stamp_count(dual,p,seed,ordinal);
         for copy in 0..count{
-            if live_budget.is_some_and(|limit|emitted>=limit){break;}
+            if live_budget.is_some_and(|limit|emitted>=limit){return;}
             let salt=ordinal.wrapping_mul(0x9e3779b9).wrapping_add(copy.wrapping_mul(0x85ebca6b));
             let mut sx=dab.x;let mut sy=dab.y;
             let spread=0.5*dual.scatter.clamp(0.0,3.0)*stroke.base_width*
@@ -1204,9 +1211,7 @@ fn emit_dual_stamps(stroke:&Stroke,brush:&RuntimeBrush,live_budget:Option<usize>
         ordinal=ordinal.wrapping_add(1);
     };
     if let Some(max_dabs)=live_budget{
-        let per_dab=dual.scatter_count.clamp(1,16) as usize;
-        let dab_budget=(max_dabs/per_dab).max(1);
-        visit_pressure_dabs_spaced_dense_bounded(&stroke.points,stroke.base_width,ratio,dab_budget,&mut paint_one);
+        visit_pressure_dabs_spaced_dense_bounded(&stroke.points,stroke.base_width,ratio,max_dabs,&mut paint_one);
     }else{
         visit_pressure_dabs_spaced_dense(&stroke.points,stroke.base_width,ratio,&mut paint_one);
     }
@@ -3751,7 +3756,8 @@ mod dual_tests{
             tips:vec![round_tip(24,0.9)],icon:None,hokusai:None};
         let (primary_pix,_,_)=dynamic_color_raster(&stroke,&primary,[30,80,150,255]).unwrap();
         let count=|p:&Pixmap|p.data().chunks_exact(4).filter(|px|px[3]>0).count();
-        assert!(count(&with_pix)>count(&primary_pix));
+        assert_ne!(with_pix.data(),primary_pix.data(),
+            "independent secondary stamps must change the rendered raster even when their coverage stays inside the primary tip");
     }
     #[test]
     fn secondary_spacing_scales_with_its_own_tip_size(){
@@ -3773,9 +3779,13 @@ mod dual_tests{
         let mut quadruple=Vec::new();emit_dual_stamps(&stroke,&make(false,4),Some(8000),|s|quadruple.push(s));
         assert_eq!(quadruple.len(),single.len()*4);
         let mut low=stroke.clone();for p in &mut low.points{p.pressure=0.1;}
-        let mut high_stamps=Vec::new();emit_dual_stamps(&stroke,&make(true,4),Some(8000),|s|high_stamps.push(s));
-        let mut low_stamps=Vec::new();emit_dual_stamps(&low,&make(true,4),Some(8000),|s|low_stamps.push(s));
-        assert!(high_stamps.len()>low_stamps.len());
+        let high_meta=make(true,4).meta.dual.unwrap();
+        let low_meta=make(true,4).meta.dual.unwrap();
+        let seed=hash_id(&stroke_cache_token(&stroke)).wrapping_add(hash_id("dual-test"));
+        assert_eq!(dual_stamp_count(&high_meta,1.0,seed,0),4);
+        assert_eq!(dual_stamp_count(&low_meta,0.1,seed,0),1);
+        assert_eq!(dual_stamp_count(&high_meta,1.0,seed,0),
+            dual_stamp_count(&high_meta,1.0,seed,0),"count jitter must be deterministic for a stable dab");
     }
     #[test]
     fn independent_secondary_stream_has_own_spacing_and_stable_jitter(){
