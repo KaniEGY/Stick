@@ -981,7 +981,7 @@ mod tests {
         assert_eq!(hmac_hex,"f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8");
         let derived=pbkdf2_sha256_rounds(b"password",b"salt",1);
         let derived_hex:String=derived.iter().map(|byte|format!("{byte:02x}")).collect();
-        assert_eq!(derived_hex,"120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17");
+        assert_eq!(derived_hex,"120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
     }
 
     #[test]
