@@ -228,11 +228,58 @@ fn apply_dual(tip:&mut TipMask,secondary:&TipMask,scale:f32,angle_deg:f32,streng
     }
 }
 
+/// Coverage-only texture blend modes. Never introduce ink outside the
+/// primary tip envelope, even for contrast and difference modes.
+#[derive(Serialize,Deserialize,Clone,Copy,Debug,PartialEq,Eq,Default)]
+pub enum GrainBlendMode{
+    #[default]
+    Multiply,
+    Darken,
+    Subtract,
+    LinearBurn,
+    Overlay,
+    SoftLight,
+    HardLight,
+    ColorBurn,
+    Difference,
+}
+impl GrainBlendMode{
+    fn from_abr(mode:&str)->Option<Self>{
+        Some(match mode{
+            "Mltp"|"multiply"|"Nrml"|"normal"=>Self::Multiply,
+            "Drkn"|"darken"=>Self::Darken,
+            "Sbtr"|"subtract"=>Self::Subtract,
+            "LBrn"|"linearBurn"=>Self::LinearBurn,
+            "Ovrl"|"overlay"=>Self::Overlay,
+            "SftL"|"softLight"=>Self::SoftLight,
+            "HrdL"|"hardLight"=>Self::HardLight,
+            "CBrn"|"colorBurn"=>Self::ColorBurn,
+            "Dfrn"|"difference"=>Self::Difference,
+            _=>return None,
+        })
+    }
+    fn apply(self,base:f32,grain:f32,depth:f32)->f32{
+        let a=base.clamp(0.0,1.0);
+        let b=grain.clamp(0.0,1.0);
+        let depth=depth.clamp(0.0,1.0);
+        if depth==0.0||a==0.0{return a;}
+        // Preserve the original multiply arithmetic for legacy presets.
+        if self==Self::Multiply{return a*(1.0-depth+depth*b);}
+        let key=match self{
+            Self::Multiply=>"Mltp",Self::Darken=>"Drkn",Self::Subtract=>"Sbtr",
+            Self::LinearBurn=>"linearBurn",Self::Overlay=>"Ovrl",Self::SoftLight=>"SftL",
+            Self::HardLight=>"HrdL",Self::ColorBurn=>"CBrn",Self::Difference=>"Dfrn",
+        };
+        let blended=dual_blend_alpha(a,b,key).min(a);
+        a+(blended-a)*depth
+    }
+}
 /// Texture depth modulation and tonal corrections; neutral defaults retain
 /// the old mask-baking path for ordinary tip-local grain.
 #[derive(Serialize,Deserialize,Clone,Debug,PartialEq,Default)]
 #[serde(default)]
 pub struct GrainDynamics{
+    pub blend_mode:GrainBlendMode,
     pub depth_pressure:bool,
     pub depth_min:f32,
     pub depth_jitter:f32,
@@ -311,7 +358,7 @@ fn prepare_grain(mut grain:GrainDraft,tips:&mut [TipMask])->Option<GrainDraft>{
     if grain.canvas_fixed||grain.dynamics.varies_depth(){
         Some(grain)
     }else{
-        for tip in tips{apply_grain(tip,&grain.mask,grain.scale,grain.depth,grain.invert);}
+        for tip in tips{apply_grain(tip,&grain.mask,grain.scale,grain.depth,grain.invert,grain.dynamics.blend_mode);}
         None
     }
 }
@@ -324,10 +371,10 @@ fn grain_from_meta(mask:TipMask,g:&GrainMeta)->Option<GrainDraft>{
 }
 
 // Repeating, bilinear texture sample in native texture pixel coordinates.
-fn grain_sample(g:&GrainDraft,gx:f32,gy:f32,depth:f32)->f32{
-    if depth<=0.0{return 1.0;}
+fn grain_sample(g:&GrainDraft,gx:f32,gy:f32,depth:f32,base:f32)->f32{
+    if depth<=0.0{return base;}
     let (w,h)=(g.mask.width as usize,g.mask.height as usize);
-    if w==0||h==0||w.checked_mul(h)!=Some(g.mask.data.len())||!gx.is_finite()||!gy.is_finite(){return 1.0;}
+    if w==0||h==0||w.checked_mul(h)!=Some(g.mask.data.len())||!gx.is_finite()||!gy.is_finite(){return base;}
     let gx=gx.rem_euclid(w as f32);
     let gy=gy.rem_euclid(h as f32);
     let (x0,y0)=(gx.floor() as usize%w,gy.floor() as usize%h);
@@ -337,12 +384,13 @@ fn grain_sample(g:&GrainDraft,gx:f32,gy:f32,depth:f32)->f32{
     let b=g.mask.data[y1*w+x0] as f32*(1.0-fx)+g.mask.data[y1*w+x1] as f32*fx;
     let light=(a*(1.0-fy)+b*fy)/255.0;
     let coverage=if g.invert{1.0-light}else{light};
-    1.0-depth+depth*coverage
+    g.dynamics.blend_mode.apply(base,coverage,depth)
 }
+#[cfg(test)]
 fn fixed_grain_coverage(grain:Option<&GrainDraft>,x:f32,y:f32)->f32{
     let Some(g)=grain else{return 1.0;};
     let scale=g.scale.clamp(0.05,4.0);
-    grain_sample(g,x/scale-0.5,y/scale-0.5,g.depth.clamp(0.0,1.0))
+    grain_sample(g,x/scale-0.5,y/scale-0.5,g.depth.clamp(0.0,1.0),1.0)
 }
 // Compute depth once per dab, not per pixel. The same seed and stamp ordinal
 // are used by dry preview/export and wet pickup.
@@ -352,18 +400,15 @@ fn grain_stamp_depth(grain:Option<&GrainDraft>,pressure:f32,seed:u32,ordinal:u32
     g.dynamics.depth_for(g.depth,pressure,noise)
 }
 fn stamp_grain_coverage(grain:Option<&GrainDraft>,tip:&TipMask,is_dual:bool,
-    position:[f32;2],uv:[f32;2],depth:f32)->f32{
-    let Some(g)=grain else{return 1.0;};
-    if !g.dynamics.varies_depth()&&g.canvas_fixed{
-        return fixed_grain_coverage(Some(g),position[0],position[1]);
-    }
+    position:[f32;2],uv:[f32;2],depth:f32,base:f32)->f32{
+    let Some(g)=grain else{return base;};
     let scale=g.scale.clamp(0.05,4.0);
     if g.canvas_fixed{
-        grain_sample(g,position[0]/scale-0.5,position[1]/scale-0.5,depth)
+        grain_sample(g,position[0]/scale-0.5,position[1]/scale-0.5,depth,base)
     }else if is_dual{
         // Preserve the existing rule: local primary grain does not texture
         // an independent secondary tip.
-        1.0
+        base
     }else{
         let span=tip.width.max(tip.height) as f32*scale;
         let gmax=g.mask.width.max(g.mask.height).max(1) as f32;
@@ -371,11 +416,11 @@ fn stamp_grain_coverage(grain:Option<&GrainDraft>,tip:&TipMask,is_dual:bool,
         let th=(span*g.mask.height as f32/gmax).max(1.0);
         let gx=(uv[0]+1.0)*0.5*tip.width as f32/tw*g.mask.width as f32-0.5;
         let gy=(uv[1]+1.0)*0.5*tip.height as f32/th*g.mask.height as f32-0.5;
-        grain_sample(g,gx,gy,depth)
+        grain_sample(g,gx,gy,depth,base)
     }
 }
 
-fn apply_grain(tip:&mut TipMask,grain:&TipMask,scale:f32,depth:f32,invert:bool){
+fn apply_grain(tip:&mut TipMask,grain:&TipMask,scale:f32,depth:f32,invert:bool,mode:GrainBlendMode){
     if !grain_mask_valid(tip) || !grain_mask_valid(grain) || !scale.is_finite() || !depth.is_finite(){return;}
     let depth=depth.clamp(0.0,1.0);
     if depth==0.0{return;}
@@ -399,7 +444,7 @@ fn apply_grain(tip:&mut TipMask,grain:&TipMask,scale:f32,depth:f32,invert:bool){
             let light=(a*(1.0-fy)+b*fy)/255.0;
             let coverage=if invert{1.0-light}else{light};
             let idx=y*tip.width as usize+x;
-            tip.data[idx]=(tip.data[idx] as f32*(1.0-depth+depth*coverage)).round() as u8;
+            tip.data[idx]=(mode.apply(tip.data[idx] as f32/255.0,coverage,depth)*255.0).round() as u8;
         }
     }
 }
@@ -1056,9 +1101,9 @@ fn dynamic_color_raster(stroke:&Stroke,brush:&RuntimeBrush,rgba:[u8;4])->Option<
             let u=(dx*by-dy*bx)/det;let v=(ax*dy-ay*dx)/det;
             if u.abs()>1.0||v.abs()>1.0{continue;}
             let cov=sample_mask(tip,(u+1.0)*0.5*tip.width as f32-0.5,(v+1.0)*0.5*tip.height as f32-0.5);
-            let paper=stamp_grain_coverage(brush.fixed_grain.as_ref(),tip,s.is_dual,
-                [x as f32+px as f32+0.5,y as f32+py as f32+0.5],[u,v],depth);
-            let a=(alpha*cov*paper).clamp(0.0,1.0);if a<=0.0{continue;}
+            let coverage=stamp_grain_coverage(brush.fixed_grain.as_ref(),tip,s.is_dual,
+                [x as f32+px as f32+0.5,y as f32+py as f32+0.5],[u,v],depth,cov);
+            let a=(alpha*coverage).clamp(0.0,1.0);if a<=0.0{continue;}
             let i=(py as usize*w as usize+px as usize)*4;
             over_pixel(&mut pix.data_mut()[i..i+4],rgb,a);
         }}
@@ -2246,7 +2291,8 @@ fn map_abr_preset(brush:crate::procraft_abr::AbrBrush,path:&Path)->Option<Import
         TipMask{width:t.width,height:t.height,data:t.pixels.clone()},finite(t.scale,1.0),finite(t.depth,1.0),t.invert
     ).map(|mut g|{
         g.canvas_fixed=!t.each_tip;
-        g.dynamics=GrainDynamics{depth_pressure:t.each_tip&&t.depth_control==BY_PRESSURE,
+        g.dynamics=GrainDynamics{blend_mode:t.blend.as_deref().and_then(GrainBlendMode::from_abr).unwrap_or_default(),
+            depth_pressure:t.each_tip&&t.depth_control==BY_PRESSURE,
             depth_min:finite(t.min_depth,0.0),depth_jitter:if t.each_tip{t.depth_jitter}else{0.0},
             brightness:t.brightness as f32/150.0,contrast:t.contrast as f32/100.0}.normalized();
         g
@@ -2255,7 +2301,7 @@ fn map_abr_preset(brush:crate::procraft_abr::AbrBrush,path:&Path)->Option<Import
         if grain.is_none(){unsupported.push("invalid grain resource");}
         if t.depth_control!=0&&(!t.each_tip||t.depth_control!=BY_PRESSURE){unsupported.push("other texture depth controls");}
         if !t.each_tip&&t.depth_jitter>0.0{unsupported.push("stroke-level texture jitter");}
-        if t.blend.as_deref().is_some_and(|mode|mode!="Mltp"&&mode!="Nrml"){unsupported.push("texture blend mode");}
+        if t.blend.as_deref().is_some_and(|mode|GrainBlendMode::from_abr(mode).is_none()){unsupported.push("texture blend mode (Multiply fallback)");}
     }
     let dual=brush.dual.as_ref().and_then(|second|{
         // Reuse the same tip mapping, but do not recurse into a malformed nested dual.
@@ -3980,13 +4026,13 @@ mod grain_tests{
     fn depth_zero_preserves_tip_and_invert_reverses_grain(){
         let tip=TipMask{width:2,height:1,data:vec![200,100]};
         let grain=TipMask{width:2,height:1,data:vec![0,255]};
-        let mut unchanged=tip.clone();apply_grain(&mut unchanged,&grain,1.0,0.0,false);
+        let mut unchanged=tip.clone();apply_grain(&mut unchanged,&grain,1.0,0.0,false,GrainBlendMode::Multiply);
         assert_eq!(unchanged.data,tip.data);
-        let mut normal=tip.clone();apply_grain(&mut normal,&grain,1.0,1.0,false);
+        let mut normal=tip.clone();apply_grain(&mut normal,&grain,1.0,1.0,false,GrainBlendMode::Multiply);
         assert_eq!(normal.data,vec![0,100]);
-        let mut inverse=tip.clone();apply_grain(&mut inverse,&grain,1.0,1.0,true);
+        let mut inverse=tip.clone();apply_grain(&mut inverse,&grain,1.0,1.0,true,GrainBlendMode::Multiply);
         assert_eq!(inverse.data,vec![200,0]);
-        let mut half=tip;apply_grain(&mut half,&grain,1.0,0.5,false);
+        let mut half=tip;apply_grain(&mut half,&grain,1.0,0.5,false,GrainBlendMode::Multiply);
         assert_eq!(half.data,vec![100,100]);
     }
     #[test]
@@ -4002,7 +4048,7 @@ mod grain_tests{
     }
     #[test]
     fn grain_depth_and_tone_are_bounded_and_preserve_raw_resource(){
-        let d=GrainDynamics{depth_pressure:true,depth_min:0.2,depth_jitter:1.0,brightness:0.1,contrast:0.5};
+        let d=GrainDynamics{depth_pressure:true,depth_min:0.2,depth_jitter:1.0,brightness:0.1,contrast:0.5,..Default::default()};
         assert!((d.depth_for(0.8,0.0,0.0)-0.2).abs()<1e-6);
         assert!((d.depth_for(0.8,1.0,0.0)-0.8).abs()<1e-6);
         assert!((d.depth_for(0.8,1.0,1.0)-0.2).abs()<1e-6);
@@ -4026,11 +4072,11 @@ mod grain_tests{
         let tip=TipMask{width:2,height:1,data:vec![255,255]};
         let low=grain_stamp_depth(Some(&g),0.0,1,0);
         let high=grain_stamp_depth(Some(&g),1.0,1,0);
-        assert_eq!(stamp_grain_coverage(Some(&g),&tip,false,[0.5,0.5],[-0.5,0.0],low),1.0);
-        assert_eq!(stamp_grain_coverage(Some(&g),&tip,false,[0.5,0.5],[-0.5,0.0],high),0.0);
-        assert_eq!(stamp_grain_coverage(Some(&g),&tip,true,[0.5,0.5],[-0.5,0.0],high),1.0);
+        assert_eq!(stamp_grain_coverage(Some(&g),&tip,false,[0.5,0.5],[-0.5,0.0],low,1.0),1.0);
+        assert_eq!(stamp_grain_coverage(Some(&g),&tip,false,[0.5,0.5],[-0.5,0.0],high,1.0),0.0);
+        assert_eq!(stamp_grain_coverage(Some(&g),&tip,true,[0.5,0.5],[-0.5,0.0],high,1.0),1.0);
         g.canvas_fixed=true;
-        assert_eq!(stamp_grain_coverage(Some(&g),&tip,true,[0.5,0.5],[0.5,0.0],high),0.0);
+        assert_eq!(stamp_grain_coverage(Some(&g),&tip,true,[0.5,0.5],[0.5,0.0],high,1.0),0.0);
     }
     #[test]
     fn abr_grain_maps_supported_modulation(){
@@ -4043,6 +4089,49 @@ mod grain_tests{
         assert_eq!(g.dynamics.depth_min,0.2);assert_eq!(g.dynamics.depth_jitter,0.4);
         assert_eq!(g.dynamics.brightness,0.5);assert_eq!(g.dynamics.contrast,-0.25);
         assert_eq!(g.mask.data,vec![0,255]);
+    }
+    #[test]
+    fn grain_blends_have_neutral_depth_and_preserve_tip_envelope(){
+        use GrainBlendMode::*;
+        let modes=[Multiply,Darken,Subtract,LinearBurn,Overlay,SoftLight,HardLight,ColorBurn,Difference];
+        for mode in modes{
+            assert_eq!(mode.apply(0.4,0.2,0.0),0.4);
+            assert_eq!(mode.apply(0.0,0.9,1.0),0.0);
+            for a in [0.1,0.4,0.8,1.0]{for b in [0.0,0.2,0.5,1.0]{
+                assert!((0.0..=a).contains(&mode.apply(a,b,1.0)));
+            }}
+        }
+        assert!((Multiply.apply(0.8,0.4,1.0)-0.32).abs()<1e-6);
+        assert!((Darken.apply(0.8,0.4,1.0)-0.4).abs()<1e-6);
+        assert!((LinearBurn.apply(0.8,0.4,1.0)-0.2).abs()<1e-6);
+        assert!((LinearBurn.apply(0.8,0.4,0.5)-0.5).abs()<1e-6);
+        assert_eq!(serde_json::from_str::<GrainDynamics>("{}").unwrap().blend_mode,Multiply);
+    }
+    #[test]
+    fn static_and_dynamic_texture_blend_match_at_texel_centers(){
+        let original=TipMask{width:2,height:1,data:vec![204,102]};
+        let mut grain=grain_from_mask(TipMask{width:2,height:1,data:vec![102,51]},1.0,0.8,false).unwrap();
+        for mode in [GrainBlendMode::Multiply,GrainBlendMode::Darken,GrainBlendMode::LinearBurn,GrainBlendMode::Overlay]{
+            grain.dynamics.blend_mode=mode;
+            let mut baked=original.clone();
+            apply_grain(&mut baked,&grain.mask,1.0,0.8,false,mode);
+            for (i,u) in [-0.5,0.5].into_iter().enumerate(){
+                let c=stamp_grain_coverage(Some(&grain),&original,false,[0.0,0.0],[u,0.0],0.8,original.data[i] as f32/255.0);
+                assert_eq!(baked.data[i],(c*255.0).round() as u8);
+            }
+        }
+    }
+    #[test]
+    fn abr_texture_blend_maps_known_modes_and_reports_unknown(){
+        use crate::procraft_abr::{AbrBrush,AbrTexture};
+        for (key,mode,unsupported) in [("Ovrl",GrainBlendMode::Overlay,false),("Hght",GrainBlendMode::Multiply,true)]{
+            let b=AbrBrush{texture:Some(AbrTexture{name:"Paper".into(),width:2,height:1,pixels:vec![0,255],
+                scale:Some(1.0),depth:Some(1.0),invert:false,min_depth:None,depth_control:0,depth_jitter:0.0,
+                brightness:0,contrast:0,blend:Some(key.into()),each_tip:true}),..Default::default()};
+            let draft=map_abr_preset(b,Path::new("paper.abr")).unwrap();
+            assert_eq!(draft.grain.unwrap().dynamics.blend_mode,mode);
+            assert_eq!(draft.compatibility_note.contains("texture blend mode (Multiply fallback)"),unsupported);
+        }
     }
     #[test]
     fn grain_metadata_round_trips(){
@@ -4402,9 +4491,9 @@ pub fn wet_mix_patch(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32)->Result<Stro
             let u=(dx*by-dy*bx)/det;let v=(ax*dy-ay*dx)/det;
             if u.abs()>1.0||v.abs()>1.0{continue;}
             let cov=sample_mask(tip,(u+1.0)*0.5*tip.width as f32-0.5,(v+1.0)*0.5*tip.height as f32-0.5);
-            let paper=stamp_grain_coverage(brush.fixed_grain.as_ref(),tip,stamp.is_dual,
-                [x0 as f32+x as f32+0.5,y0 as f32+y as f32+0.5],[u,v],depth);
-            let a=(alpha*stamp.flow*cov*paper).clamp(0.0,1.0);
+            let coverage=stamp_grain_coverage(brush.fixed_grain.as_ref(),tip,stamp.is_dual,
+                [x0 as f32+x as f32+0.5,y0 as f32+y as f32+0.5],[u,v],depth,cov);
+            let a=(alpha*stamp.flow*coverage).clamp(0.0,1.0);
             if a<=0.0{continue;}
             let i=(y as usize*cw as usize+x as usize)*4;
             over_pixel(&mut back.data_mut()[i..i+4],rgb,a);

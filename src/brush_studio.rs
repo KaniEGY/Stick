@@ -98,6 +98,22 @@ impl BrushStudio{
                             slider(ui,&mut g.scale,0.05..=4.0,tr(lang,"Scale","الحجم"));
                             slider(ui,&mut g.depth,0.0..=1.0,tr(lang,"Depth","القوة"));
                             ui.checkbox(&mut g.invert,tr(lang,"Invert grain","اعكس الخامة"));
+                            use custom_brush::GrainBlendMode as G;
+                            let modes=[(G::Multiply,"Multiply","ضرب"),(G::Darken,"Darken","تغميق"),
+                                (G::Subtract,"Subtract","طرح"),(G::LinearBurn,"Linear Burn","حرق خطي"),
+                                (G::Overlay,"Overlay","تراكب"),(G::SoftLight,"Soft Light","ضوء ناعم"),
+                                (G::HardLight,"Hard Light","ضوء قوي"),(G::ColorBurn,"Color Burn","حرق لوني"),
+                                (G::Difference,"Difference","اختلاف")];
+                            let selected=modes.iter().find(|(mode,_,_)|*mode==g.dynamics.blend_mode)
+                                .map(|(_,en,ar)|tr(lang,*en,*ar)).unwrap_or("Multiply");
+                            egui::ComboBox::from_label(tr(lang,"Texture blend","دمج الخامة"))
+                                .selected_text(selected).show_ui(ui,|ui|{
+                                    for (mode,en,ar) in modes{
+                                        ui.selectable_value(&mut g.dynamics.blend_mode,mode,tr(lang,en,ar));
+                                    }
+                                });
+                            ui.small(tr(lang,"Coverage-only blend: texture cannot extend ink outside the tip.",
+                                "دمج لقناع التغطية: الخامة لا تضيف حبرًا خارج حدود الرأس."));
                             ui.checkbox(&mut g.canvas_fixed,tr(lang,"Lock texture to canvas","ثبّت الخامة على اللوحة"));
                             ui.checkbox(&mut g.dynamics.depth_pressure,tr(lang,"Depth follows pressure","عمق الخامة يتبع الضغط"));
                             slider(ui,&mut g.dynamics.depth_min,0.0..=1.0,tr(lang,"Minimum depth","أدنى عمق للخامة"));
