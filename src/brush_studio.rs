@@ -60,6 +60,18 @@ impl BrushStudio{
                             ui.selectable_value(&mut m.render_mode,CustomBrushRenderMode::Continuous,tr(lang,"Continuous","مستمر"));
                         });
                     });
+                    ui.collapsing(tr(lang,"Primary tip dynamics","ديناميكية الرأس الأساسي"),|ui|{
+                        let d=&mut self.edited.primary_dynamics;
+                        slider(ui,&mut d.size_jitter,0.0..=1.0,tr(lang,"Size jitter","عشوائية الحجم"));
+                        slider(ui,&mut d.angle_jitter,0.0..=180.0,tr(lang,"Angle jitter","عشوائية الزاوية"));
+                        ui.add(egui::Slider::new(&mut d.scatter_count,1..=16).text(tr(lang,"Count","العدد")));
+                        slider(ui,&mut d.count_jitter,0.0..=1.0,tr(lang,"Count jitter","عشوائية العدد"));
+                        ui.checkbox(&mut d.scatter_both_axes,tr(lang,"Scatter on both axes","تشتت في الاتجاهين"));
+                        ui.checkbox(&mut d.scatter_pressure,tr(lang,"Scatter follows pressure","التشتت يتبع الضغط"));
+                        ui.checkbox(&mut d.count_pressure,tr(lang,"Count follows pressure","العدد يتبع الضغط"));
+                        ui.checkbox(&mut d.flip_x,tr(lang,"Random horizontal flip","قلب أفقي عشوائي"));
+                        ui.checkbox(&mut d.flip_y,tr(lang,"Random vertical flip","قلب رأسي عشوائي"));
+                    });
                     ui.collapsing(tr(lang,"Pen pressure","ضغط القلم"),|ui|{
                         let m=&mut self.edited;
                         slider(ui,&mut m.size_pressure,0.0..=1.0,tr(lang,"Size response","استجابة الحجم"));

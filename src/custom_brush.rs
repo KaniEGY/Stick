@@ -357,8 +357,47 @@ impl PressureCurves{
     }
 }
 
+/// Additional primary stamp dynamics. Legacy presets deserialize to exactly
+/// one stamp per center and retain their original scatter and tip sequence.
+#[derive(Serialize,Deserialize,Clone,Debug,PartialEq)]
+#[serde(default)]
+pub struct PrimaryDynamics{
+    pub size_jitter:f32,
+    pub angle_jitter:f32,
+    pub scatter_count:u8,
+    pub count_jitter:f32,
+    pub scatter_both_axes:bool,
+    pub scatter_pressure:bool,
+    pub count_pressure:bool,
+    pub flip_x:bool,
+    pub flip_y:bool,
+}
+impl Default for PrimaryDynamics{
+    fn default()->Self{
+        Self{size_jitter:0.0,angle_jitter:0.0,scatter_count:1,count_jitter:0.0,
+            scatter_both_axes:false,scatter_pressure:false,count_pressure:false,flip_x:false,flip_y:false}
+    }
+}
+impl PrimaryDynamics{
+    fn normalized(mut self)->Self{
+        let clamp=|v:f32,max:f32|if v.is_finite(){v.clamp(0.0,max)}else{0.0};
+        self.size_jitter=clamp(self.size_jitter,1.0);
+        self.angle_jitter=clamp(self.angle_jitter,180.0);
+        self.count_jitter=clamp(self.count_jitter,1.0);
+        self.scatter_count=self.scatter_count.clamp(1,16);
+        self
+    }
+    fn count(&self,p:f32,seed:u32,ordinal:u32)->u32{
+        let max=self.scatter_count.clamp(1,16) as u32;
+        let n=if self.count_pressure{1+((max-1) as f32*p.clamp(0.0,1.0)).round() as u32}else{max};
+        let noise=unit_noise(seed.wrapping_add(ordinal.wrapping_mul(0x27d4eb2d)).wrapping_add(53));
+        n.saturating_sub(((n-1) as f32*self.count_jitter*noise).round() as u32).max(1)
+    }
+}
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct CustomBrushMeta {
+    #[serde(default)]
+    pub primary_dynamics:PrimaryDynamics,
     #[serde(default)]
     pub color_dynamics:ColorDynamics,
     #[serde(default)]
@@ -400,6 +439,7 @@ pub struct CustomBrushMeta {
 
 #[derive(Clone, Debug)]
 pub struct ImportedBrushDraft {
+    pub primary_dynamics:PrimaryDynamics,
     pub color_dynamics:ColorDynamics,
     pub wet_mix:f32,
     pub dual:Option<DualDraft>,
@@ -566,6 +606,7 @@ fn rebuild_saved_brush(meta:&mut CustomBrushMeta)->Result<bool,String>{
     meta.grain=save_grain(draft.grain.as_ref(),&dir)?;
     meta.dual=save_dual(draft.dual.as_ref(),&dir)?;
     meta.wet_mix=draft.wet_mix.clamp(0.0,1.0);
+    meta.primary_dynamics=draft.primary_dynamics.clone().normalized();
     meta.color_dynamics=draft.color_dynamics.clone().normalized();
     meta.tip_paths=tip_paths;
     meta.source_format=draft.source_format;
@@ -670,6 +711,7 @@ pub fn install_draft(
     }
 
     let meta = CustomBrushMeta {
+        primary_dynamics:draft.primary_dynamics.clone().normalized(),
         color_dynamics:draft.color_dynamics.clone().normalized(),
         wet_mix:draft.wet_mix.clamp(0.0,1.0),
         dual:save_dual(draft.dual.as_ref(),&dir)?,
@@ -727,6 +769,7 @@ fn register_meta(meta: &CustomBrushMeta) {
     if let Ok(mut map) = runtime().write() {
         let mut meta=meta.clone();
         meta.pressure_curves=meta.pressure_curves.normalized();
+        meta.primary_dynamics=meta.primary_dynamics.normalized();
         meta.color_dynamics=meta.color_dynamics.normalized();
         map.insert(meta.id.clone(), RuntimeBrush { fixed_grain,dual_tip,meta, tips, icon, hokusai });
         invalidate_runtime_textures();
@@ -1132,6 +1175,11 @@ impl Stamp {
 }
 
 fn emit_stamps(stroke:&Stroke,brush:&RuntimeBrush,live_budget:Option<usize>,mut emit:impl FnMut(Stamp)){
+    let dynamics=brush.meta.primary_dynamics.clone().normalized();
+    if dynamics!=PrimaryDynamics::default(){
+        emit_primary_dynamic_stamps(stroke,brush,&dynamics,live_budget,emit);
+        return;
+    }
     // Vendor spacing is stored as a fraction of the brush DIAMETER while the
     // shared sampler expects a fraction of RADIUS. Preserve that distinction:
     // Krita spacing=0.1 must become 0.2 radius, not 2.0.
@@ -1193,6 +1241,58 @@ fn emit_stamps(stroke:&Stroke,brush:&RuntimeBrush,live_budget:Option<usize>,mut 
     }
 }
 
+const MAX_PRIMARY_EXPORT_STAMPS:usize=64_000;
+fn emit_primary_dynamic_stamps(stroke:&Stroke,brush:&RuntimeBrush,d:&PrimaryDynamics,
+    live_budget:Option<usize>,mut emit:impl FnMut(Stamp)){
+    if brush.tips.is_empty()||!stroke.base_width.is_finite()||stroke.base_width<=0.0{return;}
+    let spacing=match brush.meta.render_mode{
+        CustomBrushRenderMode::Continuous=>brush.meta.spacing.clamp(0.04,0.35),
+        CustomBrushRenderMode::Stamp=>brush.meta.spacing,
+    };
+    let ratio=(spacing*2.0*brush.meta.tip_scale).clamp(0.01,2.0);
+    let budget=live_budget.unwrap_or(MAX_PRIMARY_EXPORT_STAMPS).min(MAX_PRIMARY_EXPORT_STAMPS);
+    if budget==0{return;}
+    let copies=(d.scatter_count as usize).min((budget/2).max(1));
+    let centers=(budget/copies).max(2);
+    let seed=hash_id(&stroke_cache_token(stroke)).wrapping_add(hash_id(&brush.meta.id));
+    let mut ordinal=0u32;let mut emitted=0usize;
+    visit_pressure_dabs_spaced_dense_bounded(&stroke.points,stroke.base_width,ratio,centers,|dab,[dx,dy]|{
+        let p=(2.0*dab.radius/stroke.base_width.max(0.001)).clamp(0.0,1.5);
+        let (size_p,opacity_p)=brush.meta.pressure_curves.response(p);
+        let r=(stroke.base_width*0.5*((1.0-brush.meta.size_pressure)+brush.meta.size_pressure*size_p)*brush.meta.tip_scale).max(0.25);
+        let flow=brush.meta.flow*((1.0-brush.meta.opacity_pressure)+brush.meta.opacity_pressure*opacity_p).clamp(0.02,1.5);
+        for copy in 0..d.count(p,seed,ordinal).min(copies as u32){
+            if emitted>=budget{return;}
+            let salt=seed.wrapping_add(ordinal.wrapping_mul(0x9e3779b9)).wrapping_add(copy.wrapping_mul(0x85ebca6b));
+            let noise=|offset:u32|unit_noise(salt.wrapping_add(offset));
+            let mut x=dab.x;let mut y=dab.y;
+            let spread=brush.meta.scatter.clamp(0.0,3.0)*stroke.base_width*if d.scatter_pressure{p.clamp(0.0,1.0)}else{1.0};
+            if spread>0.0{
+                if d.scatter_both_axes{
+                    let theta=noise(17)*std::f32::consts::TAU;
+                    let distance=noise(29).sqrt()*spread;
+                    x+=theta.cos()*distance;y+=theta.sin()*distance;
+                }else{
+                    let offset=(noise(41)*2.0-1.0)*spread;
+                    x-=dy*offset;y+=dx*offset;
+                }
+            }
+            let angle=brush.meta.angle_deg.to_radians()+
+                if brush.meta.follow_stroke{dy.atan2(dx)}else{0.0};
+            let (sin,cos)=(angle+((noise(31)*2.0-1.0)*d.angle_jitter).to_radians()).sin_cos();
+            let size=(r*(1.0+(noise(67)*2.0-1.0)*d.size_jitter)).max(0.25);
+            let idx=if brush.meta.random_tip{
+                (noise(97)*brush.tips.len() as f32).floor() as usize%brush.tips.len()
+            }else{emitted%brush.tips.len()};
+            let tip=&brush.tips[idx];let max_side=tip.width.max(tip.height).max(1) as f32;
+            let hw=size*tip.width as f32/max_side*if d.flip_x&&noise(79)<0.5{-1.0}else{1.0};
+            let hh=size*tip.height as f32/max_side*if d.flip_y&&noise(83)<0.5{-1.0}else{1.0};
+            emit(Stamp{center:[x,y],along:[cos*hw,sin*hw],across:[-sin*hh,cos*hh],flow,tip_index:idx,is_dual:false});
+            emitted+=1;
+        }
+        ordinal=ordinal.wrapping_add(1);
+    });
+}
 
 fn dual_stamp_count(dual:&DualMeta,pressure:f32,seed:u32,ordinal:u32)->u32{
     let max_count=dual.scatter_count.clamp(1,16) as u32;
@@ -1411,6 +1511,7 @@ fn import_embedded_png_pack(path:&Path,label:&str)->Result<Vec<ImportedBrushDraf
         if img.width()<8 || img.height()<8 {continue}
         let tip=tip_from_image(&img);
         out.push(ImportedBrushDraft{
+        primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
@@ -1433,6 +1534,7 @@ fn import_image(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
     let img=decode_brush_path(path)?;
     let tip=tip_from_image(&img);
     Ok(vec![ImportedBrushDraft{
+        primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
@@ -1487,6 +1589,7 @@ fn parse_vbr_text(text:&str,path:&Path)->Result<ImportedBrushDraft,String>{
         _=>round_tip(128,hardness),
     };
     Ok(ImportedBrushDraft{
+        primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
@@ -1571,6 +1674,7 @@ fn import_zip_brush_pack(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
         if ext=="gbr" {
             if let Ok((name,tip,spacing,_))=parse_gbr(&data,0) {
                 out.push(ImportedBrushDraft{
+        primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
@@ -1617,6 +1721,7 @@ fn import_zip_brush_pack(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
                         data:mask.pixels().map(|p|((u16::from(p[0])*u16::from(p[1])+127)/255) as u8).collect() })
                 } else {tip_from_image(&img)};
                 out.push(ImportedBrushDraft{
+        primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
@@ -1799,6 +1904,7 @@ fn keyed_draft<R:Read+std::io::Seek>(zip:&mut zip::ZipArchive<R>,prefix:&str,sou
     let icon=keyed_member(zip,&format!("{prefix}QuickLook/Thumbnail.png"),MAX_KEYED_IMAGE,budget)?
         .and_then(|b|decode_brush_bytes(&b).ok()).map(icon_from_image);
     Ok(ImportedBrushDraft{
+        primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics{
             stroke:[p.number("dynamicsJitterStrokeHue").unwrap_or(0.0),p.number("dynamicsJitterStrokeSaturation").unwrap_or(0.0),
                 p.number("dynamicsJitterStrokeLightness").unwrap_or(0.0).max(p.number("dynamicsJitterStrokeDarkness").unwrap_or(0.0))],
@@ -1928,6 +2034,7 @@ fn parse_abr_preview_fallback(bytes:&[u8],path:&Path)->Result<Vec<ImportedBrushD
     for entry in set.entries.into_iter().take(MAX_IMPORT_BRUSHES) {
         if let TipPreview::Available(bitmap)=entry.tip {
             out.push(ImportedBrushDraft{
+        primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
@@ -1981,6 +2088,20 @@ fn map_abr_preset(brush:crate::procraft_abr::AbrBrush,path:&Path)->Option<Import
     let size_pressure=if d.tip && d.size_control==BY_PRESSURE{1.0-d.min_diameter.clamp(0.0,1.0)}else{0.0};
     let opacity_pressure=if d.paint && d.opacity_control==BY_PRESSURE{1.0-d.opacity_min.clamp(0.0,1.0)}else{0.0};
     let scatter=brush.scatter.map(|s|s.amount.clamp(0.0,3.0)).unwrap_or(0.0);
+    let mut primary_dynamics=PrimaryDynamics::default();
+    if d.tip{
+        primary_dynamics.size_jitter=d.size_jitter;
+        primary_dynamics.angle_jitter=d.angle_jitter*360.0;
+        primary_dynamics.flip_x=d.flip_x;primary_dynamics.flip_y=d.flip_y;
+    }
+    if let Some(s)=brush.scatter{
+        primary_dynamics.scatter_count=s.count.clamp(1,16) as u8;
+        primary_dynamics.count_jitter=s.count_jitter;
+        primary_dynamics.scatter_both_axes=s.both_axes;
+        primary_dynamics.scatter_pressure=s.control==BY_PRESSURE;
+        primary_dynamics.count_pressure=s.count_control==BY_PRESSURE;
+    }
+    let primary_dynamics=primary_dynamics.normalized();
     let mut unsupported=Vec::new();
     let grain=brush.texture.as_ref().and_then(|t|grain_from_mask(TipMask{width:t.width,height:t.height,data:t.pixels.clone()},finite(t.scale,1.0),finite(t.depth,1.0),t.invert).map(|mut g|{g.canvas_fixed=!t.each_tip;g}));
     if let Some(t)=brush.texture.as_ref(){
@@ -2031,13 +2152,14 @@ fn map_abr_preset(brush:crate::procraft_abr::AbrBrush,path:&Path)->Option<Import
     if brush.color.is_some_and(|c|c.background>0.0){unsupported.push("foreground/background color mixing");}
     if brush.noise{unsupported.push("noise");}
     if brush.blend.as_deref().is_some_and(|s|s!="Nrml"){unsupported.push("blend mode");}
-    if d.size_jitter>0.0 || d.angle_jitter>0.0 || d.roundness_jitter>0.0 || d.opacity_jitter>0.0 || d.flow_jitter>0.0 || d.flip_x || d.flip_y{unsupported.push("random dynamics");}
+    if d.roundness_jitter>0.0 || d.opacity_jitter>0.0 || d.flow_jitter>0.0{unsupported.push("roundness/opacity/flow jitter");}
     if d.paint && d.flow_control!=0{unsupported.push("flow pressure");}
     if d.tip && (d.size_control!=0 && d.size_control!=BY_PRESSURE || d.angle_control!=0 && d.angle_control!=ANGLE_BY_DIRECTION || d.roundness_control!=0){unsupported.push("other stylus controls");}
     if d.paint && d.opacity_control!=0 && d.opacity_control!=BY_PRESSURE{unsupported.push("other opacity controls");}
-    if brush.scatter.is_some_and(|s|s.both_axes || s.count>1 || s.count_jitter>0.0 || s.control!=0 || s.count_control!=0){unsupported.push("advanced scatter");}
+    if brush.scatter.is_some_and(|s|(s.control!=0&&s.control!=BY_PRESSURE)||(s.count_control!=0&&s.count_control!=BY_PRESSURE)){unsupported.push("other scatter stylus controls");}
     let limitations=if unsupported.is_empty(){"No additional recognized unsupported settings.".to_owned()}else{format!("Not rendered: {}.",unsupported.join(", "))};
     Some(ImportedBrushDraft{
+        primary_dynamics,
         color_dynamics,
         wet_mix:0.0,
         dual,
@@ -2078,6 +2200,7 @@ fn import_gbr_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
     let data=fs::read(path).map_err(|e|e.to_string())?;
     let (name,tip,spacing,_)=parse_gbr(&data,0)?;
     Ok(vec![ImportedBrushDraft{
+        primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
@@ -2118,6 +2241,7 @@ fn parse_gih_bytes(data:&[u8],path:&Path)->Result<Vec<ImportedBrushDraft>,String
     }
     if tips.is_empty(){return Err("GIH contains no readable tips".into())}
     Ok(vec![ImportedBrushDraft{
+        primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
@@ -2442,6 +2566,7 @@ Stick refused the old round-tip fallback because it changes the brush."
     };
 
     Ok(ImportedBrushDraft{
+        primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
@@ -2550,6 +2675,7 @@ fn parse_myb_bytes(bytes:&[u8],path:&Path)->Result<Vec<ImportedBrushDraft>,Strin
         round_tip(128,hardness)
     };
     Ok(vec![ImportedBrushDraft{
+        primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
         wet_mix:if base("eraser",0.0)>0.01 || base("lock_alpha",0.0)>0.01 {0.0}else{base("smudge",0.0).clamp(0.0,1.0)},
         dual:None,
@@ -2659,6 +2785,7 @@ fn import_sut_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
     }
 
     Ok(vec![ImportedBrushDraft{
+        primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
@@ -2980,6 +3107,7 @@ fn import_blend_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
             };
 
             out.push(ImportedBrushDraft{
+        primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
@@ -3500,6 +3628,7 @@ mod tests {
     #[test]
     fn imported_krita_ten_percent_spacing_is_dense_not_beads() {
         let meta=CustomBrushMeta{
+        primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
@@ -3564,6 +3693,7 @@ mod tests {
     #[test]
     fn continuous_external_brush_preserves_vendor_spacing_at_large_sizes() {
         let meta=CustomBrushMeta{
+        primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
         dual:None,
@@ -3797,7 +3927,8 @@ mod dual_tests{
         assert_eq!(serde_json::from_str::<DualMeta>(&serde_json::to_string(&d).unwrap()).unwrap(),d);
     }
     fn dual_test_meta(spacing:f32)->CustomBrushMeta{
-        CustomBrushMeta{color_dynamics:ColorDynamics::default(),wet_mix:0.0,
+        CustomBrushMeta{primary_dynamics:PrimaryDynamics::default(),
+        color_dynamics:ColorDynamics::default(),wet_mix:0.0,
             dual:Some(DualMeta{independent:true,spacing,scatter:0.4,scatter_count:1,count_jitter:0.0,
                 scatter_both_axes:false,scatter_pressure:false,count_pressure:false,size_jitter:0.0,flip_x:false,flip_y:false,
                 follow_stroke:true,angle_jitter:20.0,path:"dual.png".into(),scale:0.5,angle_deg:15.0,
@@ -3815,6 +3946,43 @@ mod dual_tests{
             base_width:20.0,is_vector:false,brush_preset:crate::project::KritaBrushPreset::GPenInk,
             opacity:1.0,brush_texture_id:Some("custom:dual-test:fixed-seed".into()),
             tip_shape:crate::project::BrushTipShape::Round}
+    }
+    #[test]
+    fn primary_dynamics_preserve_legacy_defaults_and_round_trip(){
+        assert_eq!(serde_json::from_str::<PrimaryDynamics>("{}").unwrap(),PrimaryDynamics::default());
+        let d=PrimaryDynamics{size_jitter:0.4,angle_jitter:45.0,scatter_count:4,count_pressure:true,flip_x:true,..Default::default()};
+        assert_eq!(serde_json::from_str::<PrimaryDynamics>(&serde_json::to_string(&d).unwrap()).unwrap(),d);
+        assert_eq!(d.count(0.0,7,0),1);assert_eq!(d.count(1.0,7,0),4);
+    }
+    #[test]
+    fn primary_stamp_count_and_jitter_are_deterministic_and_bounded(){
+        let mut meta=dual_test_meta(1.0);meta.dual=None;
+        meta.primary_dynamics=PrimaryDynamics{scatter_count:4,..Default::default()};
+        let mut brush=RuntimeBrush{fixed_grain:None,dual_tip:None,meta,tips:vec![round_tip(24,0.9)],icon:None,hokusai:None};
+        let mut stroke=dual_test_stroke();
+        let mut four=Vec::new();emit_stamps(&stroke,&brush,Some(8000),|s|four.push(s));
+        brush.meta.primary_dynamics=PrimaryDynamics::default();
+        let mut one=Vec::new();emit_stamps(&stroke,&brush,Some(8000),|s|one.push(s));
+        assert_eq!(four.len(),one.len()*4);
+        brush.meta.primary_dynamics=PrimaryDynamics{size_jitter:0.5,angle_jitter:60.0,scatter_count:16,flip_x:true,flip_y:true,..Default::default()};
+        stroke.points[1].x=40_010.0;
+        let collect=||{let mut stamps=Vec::new();emit_stamps(&stroke,&brush,Some(128),|s|stamps.push((s.center,s.along,s.across)));stamps};
+        let a=collect();assert_eq!(a,collect());assert!(a.len()<=128);
+        assert!((a.first().unwrap().0[0]-10.0).abs()<0.1);
+        assert!((a.last().unwrap().0[0]-40_010.0).abs()<0.1);
+        assert!(a.windows(2).any(|w|w[0].1!=w[1].1));
+    }
+    #[test]
+    fn primary_abr_dynamics_map_supported_settings(){
+        use crate::procraft_abr::{AbrBrush,AbrDynamics,AbrScatter,BY_PRESSURE};
+        let b=AbrBrush{dynamics:AbrDynamics{tip:true,size_jitter:0.4,angle_jitter:0.25,flip_x:true,..Default::default()},
+            scatter:Some(AbrScatter{amount:0.5,both_axes:true,control:BY_PRESSURE,count:7,count_jitter:0.3,count_control:BY_PRESSURE}),
+            ..Default::default()};
+        let draft=map_abr_preset(b,Path::new("primary.abr")).unwrap();
+        let d=draft.primary_dynamics;
+        assert_eq!(d.size_jitter,0.4);assert_eq!(d.angle_jitter,90.0);assert!(d.flip_x);
+        assert_eq!(d.scatter_count,7);assert_eq!(d.count_jitter,0.3);
+        assert!(d.scatter_both_axes&&d.scatter_pressure&&d.count_pressure);
     }
     #[test]
     fn independent_dual_raster_contains_primary_and_secondary_coverage(){
@@ -4089,6 +4257,7 @@ fn studio_draft(meta:&CustomBrushMeta)->Result<ImportedBrushDraft,String>{
         Some(draft)
     }else{None};
     Ok(ImportedBrushDraft{
+        primary_dynamics:meta.primary_dynamics.clone().normalized(),
         color_dynamics:meta.color_dynamics.clone().normalized(),wet_mix:meta.wet_mix.clamp(0.0,1.0),
         dual,grain,pressure_curves:meta.pressure_curves.clone().normalized(),
         suggested_name:meta.name.clone(),source_format:format!("{} / Studio copy",meta.source_format),
