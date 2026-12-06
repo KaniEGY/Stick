@@ -2097,6 +2097,12 @@ struct StickApp {
     active_tool_ui: ActiveToolUI,
     active_krita_brush: KritaBrushPreset,
     custom_brushes: Vec<custom_brush::CustomBrushMeta>,
+    custom_brush_search:String,
+    custom_brush_group:Option<String>,
+    custom_brush_format:Option<String>,
+    custom_brush_favorites_only:bool,
+    custom_brush_page:usize,
+    custom_brush_group_input:String,
     active_custom_brush: Option<String>,
     brush_studio: Option<brush_studio::BrushStudio>,
     pending_brush_imports: Vec<custom_brush::ImportedBrushDraft>,
@@ -2331,6 +2337,12 @@ impl StickApp {
             active_tool_ui: ActiveToolUI::Brush,
             active_krita_brush: KritaBrushPreset::GPenInk,
             custom_brushes: custom_brush::load_saved_library(),
+            custom_brush_search:String::new(),
+            custom_brush_group:None,
+            custom_brush_format:None,
+            custom_brush_favorites_only:false,
+            custom_brush_page:0,
+            custom_brush_group_input:String::new(),
             active_custom_brush: None,
             brush_studio: None,
             pending_brush_imports: Vec::new(),
@@ -6265,6 +6277,75 @@ impl StickApp {
                 let mut add_brush_requested=false;
                 let mut delete_custom_brush:Option<String>=None;
                 let mut delete_selected_custom_brushes=false;
+                let mut organization_change:Option<(String,custom_brush::LibraryEdit)>=None;
+                let groups=custom_brush::library_groups(&self.custom_brushes);
+                let formats=custom_brush::library_formats(&self.custom_brushes);
+                let mut filter_changed=false;
+                if self.custom_brush_group.as_ref().is_some_and(|g|!g.is_empty()&&!groups.contains(g)){
+                    self.custom_brush_group=None;filter_changed=true;
+                }
+                if self.custom_brush_format.as_ref().is_some_and(|f|!formats.contains(f)){
+                    self.custom_brush_format=None;filter_changed=true;
+                }
+                if !self.custom_brushes.is_empty(){
+                    ui.collapsing(tr(lang,"Imported brush library","مكتبة الفرش المستوردة"),|ui|{
+                        filter_changed|=ui.add(egui::TextEdit::singleline(&mut self.custom_brush_search)
+                            .hint_text(tr(lang,"Search name, group or format","ابحث بالاسم أو المجموعة أو النوع"))
+                            .char_limit(128).desired_width(f32::INFINITY)).changed();
+                        let group_label=match self.custom_brush_group.as_deref(){
+                            None=>tr(lang,"All groups","كل المجموعات"),
+                            Some("")=>tr(lang,"Ungrouped","بدون مجموعة"),
+                            Some(g)=>g.to_owned(),
+                        };
+                        egui::ComboBox::from_id_salt("custom_brush_group_filter").selected_text(group_label).show_ui(ui,|ui|{
+                            filter_changed|=ui.selectable_value(&mut self.custom_brush_group,None,tr(lang,"All groups","كل المجموعات")).changed();
+                            filter_changed|=ui.selectable_value(&mut self.custom_brush_group,Some(String::new()),tr(lang,"Ungrouped","بدون مجموعة")).changed();
+                            for group in &groups{
+                                filter_changed|=ui.selectable_value(&mut self.custom_brush_group,Some(group.clone()),group).changed();
+                            }
+                        });
+                        let format_label=self.custom_brush_format.clone().unwrap_or_else(||tr(lang,"All formats","كل الأنواع"));
+                        egui::ComboBox::from_id_salt("custom_brush_format_filter").selected_text(format_label).show_ui(ui,|ui|{
+                            filter_changed|=ui.selectable_value(&mut self.custom_brush_format,None,tr(lang,"All formats","كل الأنواع")).changed();
+                            for format in &formats{
+                                filter_changed|=ui.selectable_value(&mut self.custom_brush_format,Some(format.clone()),format).changed();
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui|{
+                            filter_changed|=ui.checkbox(&mut self.custom_brush_favorites_only,tr(lang,"Favorites only","المفضلة فقط")).changed();
+                            if ui.small_button(tr(lang,"Clear filters","مسح الفلاتر")).clicked(){
+                                self.custom_brush_search.clear();self.custom_brush_group=None;
+                                self.custom_brush_format=None;self.custom_brush_favorites_only=false;filter_changed=true;
+                            }
+                        });
+                    });
+                }
+                if filter_changed{self.custom_brush_page=0;self.custom_brush_delete_selection.clear();}
+                let matching:Vec<usize>=self.custom_brushes.iter().enumerate().filter_map(|(i,b)|
+                    custom_brush::library_matches(b,&self.custom_brush_search,self.custom_brush_group.as_deref(),
+                        self.custom_brush_format.as_deref(),self.custom_brush_favorites_only).then_some(i)).collect();
+                const BRUSH_PAGE_SIZE:usize=48;
+                let pages=matching.len().div_ceil(BRUSH_PAGE_SIZE).max(1);
+                self.custom_brush_page=self.custom_brush_page.min(pages-1);
+                if !self.custom_brushes.is_empty(){
+                    ui.horizontal_wrapped(|ui|{
+                        ui.small(format!("{} / {}",matching.len(),self.custom_brushes.len()));
+                        if pages>1{
+                            if ui.add_enabled(self.custom_brush_page>0,egui::Button::new("◀")).clicked(){
+                                self.custom_brush_page-=1;self.custom_brush_delete_selection.clear();
+                            }
+                            ui.small(format!("{}/{}",self.custom_brush_page+1,pages));
+                            if ui.add_enabled(self.custom_brush_page+1<pages,egui::Button::new("▶")).clicked(){
+                                self.custom_brush_page+=1;self.custom_brush_delete_selection.clear();
+                            }
+                        }
+                    });
+                    if matching.is_empty(){ui.small(tr(lang,"No imported brushes match these filters.","لا توجد فرش مستوردة مطابقة للفلاتر."));}
+                }
+                let start=self.custom_brush_page*BRUSH_PAGE_SIZE;
+                let visible=&matching[start.min(matching.len())..(start+BRUSH_PAGE_SIZE).min(matching.len())];
+                // A filtered or paged-out brush must never be silently deleted.
+                self.custom_brush_delete_selection.retain(|id|visible.iter().any(|&i|self.custom_brushes[i].id==*id));
                 ui.horizontal_wrapped(|ui| {
                     for (preset, en, ar) in KritaBrushPreset::MENU {
                         if self.workspace_mode == WorkspaceMode::AnimationStudio
@@ -6285,7 +6366,8 @@ impl StickApp {
                         }
                     }
 
-                    for meta in &self.custom_brushes {
+                    for &index in visible {
+                        let meta=&self.custom_brushes[index];
                         let disabled=!meta.disabled_reason.is_empty();
                         let bulk_selected=self.custom_brush_delete_selection.iter()
                             .any(|id|id==&meta.id);
@@ -6301,6 +6383,10 @@ impl StickApp {
                         let icon_area=egui::Rect::from_min_size(btn_rect.min,egui::vec2(44.0,28.0));
                         if !custom_brush::draw_icon(ui.painter(),icon_area,&meta.id) {
                             ui.painter().circle_filled(icon_area.center(),8.0,egui::Color32::LIGHT_GRAY);
+                        }
+                        if meta.favorite{
+                            ui.painter().text(icon_area.left_top()+egui::vec2(3.0,1.0),egui::Align2::LEFT_TOP,
+                                "★",egui::FontId::proportional(12.0),egui::Color32::from_rgb(255,209,92));
                         }
                         if disabled {
                             ui.painter().text(icon_area.right_top()+egui::vec2(-4.0,4.0),
@@ -6346,6 +6432,24 @@ impl StickApp {
                         resp.context_menu(|ui| {
                             ui.strong(&meta.name);
                             ui.small(&meta.source_format);
+                            if !meta.group.is_empty(){ui.small(&meta.group);}
+                            if ui.button(if meta.favorite{tr(lang,"Remove favorite","إزالة من المفضلة")}
+                                else{tr(lang,"Add favorite","إضافة للمفضلة")}).clicked(){
+                                organization_change=Some((meta.id.clone(),custom_brush::LibraryEdit::Favorite(!meta.favorite)));
+                                ui.close_menu();
+                            }
+                            ui.menu_button(tr(lang,"Move to group","نقل إلى مجموعة"),|ui|{
+                                if ui.button(tr(lang,"Ungrouped","بدون مجموعة")).clicked(){
+                                    organization_change=Some((meta.id.clone(),custom_brush::LibraryEdit::Group(String::new())));
+                                    ui.close_menu();
+                                }
+                                for group in &groups{
+                                    if ui.button(group).clicked(){
+                                        organization_change=Some((meta.id.clone(),custom_brush::LibraryEdit::Group(group.clone())));
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
                             if disabled {
                                 ui.colored_label(egui::Color32::from_rgb(255,120,110),
                                     &meta.disabled_reason);
@@ -6519,6 +6623,20 @@ impl StickApp {
                 if let Some(id)=self.active_custom_brush.as_deref() {
                     if let Some(meta)=self.custom_brushes.iter().find(|b|b.id==id) {
                         ui.small(format!("{} • {} • {:.0}px",meta.name,meta.source_format,meta.default_size));
+                        ui.collapsing(tr(lang,"Organize selected brush","تنظيم الفرشة المختارة"),|ui|{
+                            ui.label(if meta.group.is_empty(){tr(lang,"Ungrouped","بدون مجموعة")}else{meta.group.clone()});
+                            ui.add(egui::TextEdit::singleline(&mut self.custom_brush_group_input)
+                                .hint_text(tr(lang,"New or existing group name","اسم مجموعة جديدة أو موجودة"))
+                                .char_limit(64).desired_width(f32::INFINITY));
+                            ui.horizontal_wrapped(|ui|{
+                                if ui.add_enabled(!self.custom_brush_group_input.trim().is_empty(),egui::Button::new(tr(lang,"Assign group","تعيين المجموعة"))).clicked(){
+                                    organization_change=Some((meta.id.clone(),custom_brush::LibraryEdit::Group(self.custom_brush_group_input.clone())));
+                                }
+                                if ui.button(tr(lang,"Ungroup","إزالة المجموعة")).clicked(){
+                                    organization_change=Some((meta.id.clone(),custom_brush::LibraryEdit::Group(String::new())));
+                                }
+                            });
+                        });
                         if ui.add_enabled(custom_brush::studio_supported(meta),egui::Button::new(tr(lang,"Brush Studio","استوديو الفرش"))).clicked(){
                             self.brush_studio=Some(brush_studio::BrushStudio::new(meta));
                         }
@@ -6528,6 +6646,16 @@ impl StickApp {
                         } else if !meta.compatibility_note.is_empty() {
                             ui.small(egui::RichText::new(&meta.compatibility_note).weak());
                         }
+                    }
+                }
+                if let Some((id,edit))=organization_change{
+                    match custom_brush::organize_library(&mut self.custom_brushes,&id,edit){
+                        Ok(())=>{
+                            self.custom_brush_group_input.clear();
+                            self.custom_brush_delete_selection.clear();
+                            self.brush_import_message=tr(lang,"Brush organization saved.","تم حفظ تنظيم الفرش.");
+                        }
+                        Err(err)=>self.brush_import_message=err,
                     }
                 }
                 if !self.brush_import_message.is_empty() {

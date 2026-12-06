@@ -565,6 +565,10 @@ impl PrimaryDynamics{
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct CustomBrushMeta {
     #[serde(default)]
+    pub group:String,
+    #[serde(default)]
+    pub favorite:bool,
+    #[serde(default)]
     pub primary_dynamics:PrimaryDynamics,
     #[serde(default)]
     pub color_dynamics:ColorDynamics,
@@ -804,6 +808,59 @@ fn rebuild_saved_brush(meta:&mut CustomBrushMeta)->Result<bool,String>{
     Ok(true)
 }
 
+/// Organization is metadata-only: no resource reload, no stroke ID changes.
+#[derive(Clone)]
+pub enum LibraryEdit{Favorite(bool),Group(String)}
+fn normalize_group(name:&str)->Result<String,String>{
+    let name=name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.chars().count()>64||name.chars().any(char::is_control){
+        return Err("Group name must be at most 64 characters and contain no control characters.".into());
+    }
+    Ok(name)
+}
+pub fn library_groups(list:&[CustomBrushMeta])->Vec<String>{
+    let mut groups=std::collections::BTreeMap::new();
+    for brush in list{
+        if !brush.group.is_empty(){groups.entry(brush.group.to_lowercase()).or_insert_with(||brush.group.clone());}
+    }
+    groups.into_values().collect()
+}
+pub fn library_formats(list:&[CustomBrushMeta])->Vec<String>{
+    list.iter().map(|b|b.source_format.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+}
+pub fn library_matches(brush:&CustomBrushMeta,search:&str,group:Option<&str>,format:Option<&str>,favorites:bool)->bool{
+    if favorites&&!brush.favorite{return false;}
+    if group.is_some_and(|g|g.to_lowercase()!=brush.group.to_lowercase()){return false;}
+    if format.is_some_and(|f|f!=brush.source_format){return false;}
+    if search.trim().is_empty(){return true;}
+    let haystack=format!("{} {} {}",brush.name,brush.group,brush.source_format).to_lowercase();
+    search.split_whitespace().all(|word|haystack.contains(&word.to_lowercase()))
+}
+fn apply_library_edit(list:&mut [CustomBrushMeta],id:&str,edit:LibraryEdit)->Result<(),String>{
+    let index=list.iter().position(|b|b.id==id).ok_or("Brush no longer exists")?;
+    match edit{
+        LibraryEdit::Favorite(value)=>list[index].favorite=value,
+        LibraryEdit::Group(name)=>{
+            let name=normalize_group(&name)?;
+            let group=if name.is_empty(){name}else{
+                list.iter().find(|b|b.group.to_lowercase()==name.to_lowercase())
+                    .map(|b|b.group.clone()).unwrap_or(name)
+            };
+            list[index].group=group;
+        }
+    }
+    Ok(())
+}
+pub fn organize_library(list:&mut Vec<CustomBrushMeta>,id:&str,edit:LibraryEdit)->Result<(),String>{
+    let mut updated=list.clone();
+    apply_library_edit(&mut updated,id,edit)?;
+    if *list!=updated{
+        write_library_file(&updated)?;
+        *list=updated;
+    }
+    Ok(())
+}
+
 pub fn save_library(list: &[CustomBrushMeta]) -> Result<(), String> {
     write_library_file(list)?;
     refresh_runtime(list);
@@ -886,6 +943,10 @@ pub fn install_draft(
     }
 
     let meta = CustomBrushMeta {
+        group:if draft.source_format.contains("Procreate keyed") && draft.source_path.extension().and_then(|e|e.to_str()).is_some_and(|e|e.eq_ignore_ascii_case("brushlibrary")){
+            draft.suggested_name.split_once(" / ").and_then(|(group,_)|normalize_group(group).ok()).unwrap_or_default()
+        }else{String::new()},
+        favorite:false,
         primary_dynamics:draft.primary_dynamics.clone().normalized(),
         color_dynamics:draft.color_dynamics.clone().normalized(),
         wet_mix:draft.wet_mix.clamp(0.0,1.0),
@@ -3848,6 +3909,7 @@ mod tests {
     #[test]
     fn imported_krita_ten_percent_spacing_is_dense_not_beads() {
         let meta=CustomBrushMeta{
+        group:String::new(),favorite:false,
         primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
@@ -3913,6 +3975,7 @@ mod tests {
     #[test]
     fn continuous_external_brush_preserves_vendor_spacing_at_large_sizes() {
         let meta=CustomBrushMeta{
+        group:String::new(),favorite:false,
         primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
         wet_mix:0.0,
@@ -4234,7 +4297,8 @@ mod dual_tests{
         assert_eq!(serde_json::from_str::<DualMeta>(&serde_json::to_string(&d).unwrap()).unwrap(),d);
     }
     fn dual_test_meta(spacing:f32)->CustomBrushMeta{
-        CustomBrushMeta{primary_dynamics:PrimaryDynamics::default(),
+        CustomBrushMeta{group:String::new(),favorite:false,
+        primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),wet_mix:0.0,
             dual:Some(DualMeta{independent:true,spacing,scatter:0.4,scatter_count:1,count_jitter:0.0,
                 scatter_both_axes:false,scatter_pressure:false,count_pressure:false,size_jitter:0.0,flip_x:false,flip_y:false,
@@ -4253,6 +4317,32 @@ mod dual_tests{
             base_width:20.0,is_vector:false,brush_preset:crate::project::KritaBrushPreset::GPenInk,
             opacity:1.0,brush_texture_id:Some("custom:dual-test:fixed-seed".into()),
             tip_shape:crate::project::BrushTipShape::Round}
+    }
+    #[test]
+    fn library_group_and_favorite_edits_preserve_render_settings_and_legacy_defaults(){
+        let original=dual_test_meta(1.0);
+        let mut json=serde_json::to_value(&original).unwrap();
+        json.as_object_mut().unwrap().remove("group");
+        json.as_object_mut().unwrap().remove("favorite");
+        assert_eq!(serde_json::from_value::<CustomBrushMeta>(json).unwrap(),original);
+        let mut other=original.clone();other.id="other".into();other.name="Charcoal".into();
+        other.source_format="Photoshop ABR".into();
+        let mut list=vec![original.clone(),other];
+        apply_library_edit(&mut list,&original.id,LibraryEdit::Group("  Dry  Media ".into())).unwrap();
+        apply_library_edit(&mut list,"other",LibraryEdit::Group("dry media".into())).unwrap();
+        apply_library_edit(&mut list,"other",LibraryEdit::Favorite(true)).unwrap();
+        assert_eq!(library_groups(&list),vec!["Dry Media".to_owned()]);
+        assert!(library_matches(&list[1],"CHARCOAL abr",Some("DRY MEDIA"),Some("Photoshop ABR"),true));
+        assert!(!library_matches(&list[0],"",None,None,true));
+        assert!(!library_matches(&list[1],"wet",None,None,false));
+        assert!(!library_matches(&list[1],"",Some(""),None,false));
+        let before=list.clone();
+        assert!(apply_library_edit(&mut list,"other",LibraryEdit::Group("x".repeat(65))).is_err());
+        assert_eq!(list,before);
+        apply_library_edit(&mut list,&original.id,LibraryEdit::Group(String::new())).unwrap();
+        assert_eq!(list[0],original);
+        assert!(library_matches(&list[0],"",Some(""),None,false));
+        assert!(library_formats(&list).contains(&"Photoshop ABR".to_owned()));
     }
     #[test]
     fn studio_resource_edits_are_session_owned_and_preserve_original(){
@@ -4782,7 +4872,8 @@ fn studio_draft(meta:&CustomBrushMeta,resources:&StudioResources)->Result<Import
 }
 pub fn save_studio_copy(meta:&CustomBrushMeta,resources:&StudioResources,library:&[CustomBrushMeta])->Result<CustomBrushMeta,String>{
     let draft=studio_draft(meta,resources)?;
-    let installed=install_draft(&draft,&meta.name,None)?;
+    let mut installed=install_draft(&draft,&meta.name,None)?;
+    installed.group=meta.group.clone();
     let mut updated=library.to_vec();updated.push(installed.clone());
     if let Err(e)=save_library(&updated){
         delete_brush(&installed.id);
