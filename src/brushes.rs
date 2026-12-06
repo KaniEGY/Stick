@@ -883,7 +883,7 @@ mod viewport_tests {
 
     fn stroke(points: &[(f32, f32)]) -> Stroke {
         Stroke {
-            points: points.iter().map(|&(x,y)| StrokePoint { x, y, pressure: 1.0 }).collect(),
+            points: points.iter().map(|&(x,y)| StrokePoint { pen:None,x, y, pressure: 1.0 }).collect(),
             color: [0,0,0,255],
             fill_color: None,
             base_width: 8.0,

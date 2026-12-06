@@ -277,7 +277,7 @@ fn raster_curve_fit(
             let min_y=a.y.min(b.y).min(d.y).min(e.y)-margin;
             let max_y=a.y.max(b.y).max(d.y).max(e.y)+margin;
             out.push(StrokePoint{
-                x:(h0*b.x+h1*m0.0+h2*d.x+h3*m1.0).clamp(min_x,max_x),
+                pen:crate::project::PenPose::interpolate(b.pen,d.pen,t),x:(h0*b.x+h1*m0.0+h2*d.x+h3*m1.0).clamp(min_x,max_x),
                 y:(h0*b.y+h1*m0.1+h2*d.y+h3*m1.1).clamp(min_y,max_y),
                 pressure:b.pressure+(d.pressure-b.pressure)*t,
             });
@@ -477,7 +477,7 @@ pub fn visit_pressure_dabs_spaced(
     mut paint: impl FnMut(BrushDab, [f32; 2]),
 ) {
     visit_pressure_dabs_spaced_impl(
-        points,width,spacing_radius_ratio,0.12,MAX_DABS_PER_STROKE,|dab,dir,_|paint(dab,dir));
+        points,width,spacing_radius_ratio,0.12,MAX_DABS_PER_STROKE,|dab,dir,_,_|paint(dab,dir));
 }
 
 /// Extra-dense sampler for imported continuous brush engines. It keeps the
@@ -490,7 +490,7 @@ pub fn visit_pressure_dabs_spaced_dense(
     mut paint: impl FnMut(BrushDab, [f32; 2]),
 ) {
     visit_pressure_dabs_spaced_impl(
-        points,width,spacing_radius_ratio,0.02,MAX_DABS_PER_STROKE,|dab,dir,_|paint(dab,dir));
+        points,width,spacing_radius_ratio,0.02,MAX_DABS_PER_STROKE,|dab,dir,_,_|paint(dab,dir));
 }
 
 /// Live imported-brush preview can use a smaller geometry budget than export.
@@ -505,13 +505,21 @@ pub fn visit_pressure_dabs_spaced_dense_bounded(
 ) {
     visit_pressure_dabs_spaced_impl(
         points,width,spacing_radius_ratio,0.02,
-        max_dabs.clamp(2,MAX_DABS_PER_STROKE),|dab,dir,_|paint(dab,dir));
+        max_dabs.clamp(2,MAX_DABS_PER_STROKE),|dab,dir,_,_|paint(dab,dir));
 }
 
 /// Distance along the original path, not the count of input events.
+#[cfg(test)]
 pub fn visit_pressure_dabs_with_travel(
     points:&[StrokePoint],width:f32,ratio:f32,max_dabs:usize,
     paint:impl FnMut(BrushDab,[f32;2],f64),
+){
+    let mut paint=paint;
+    visit_pressure_dabs_spaced_impl(points,width,ratio,0.02,max_dabs.clamp(2,MAX_DABS_PER_STROKE),|dab,dir,travel,_|paint(dab,dir,travel));
+}
+pub fn visit_pressure_dabs_with_pose(
+    points:&[StrokePoint],width:f32,ratio:f32,max_dabs:usize,
+    paint:impl FnMut(BrushDab,[f32;2],f64,Option<crate::project::PenPose>),
 ){
     visit_pressure_dabs_spaced_impl(points,width,ratio,0.02,max_dabs.clamp(2,MAX_DABS_PER_STROKE),paint);
 }
@@ -522,7 +530,7 @@ fn visit_pressure_dabs_spaced_impl(
     spacing_radius_ratio: f32,
     minimum_ratio: f32,
     max_dabs: usize,
-    mut paint: impl FnMut(BrushDab, [f32; 2],f64),
+    mut paint: impl FnMut(BrushDab, [f32; 2],f64,Option<crate::project::PenPose>),
 ) {
     if !width.is_finite() || width <= 0.0 {
         return;
@@ -558,19 +566,19 @@ fn visit_pressure_dabs_spaced_impl(
             let dy = f64::from(next.y) - f64::from(previous.y);
             direction = [(dx / len) as f32, (dy / len) as f32];
             if !started {
-                paint(last_dab, direction,0.0);
+                paint(last_dab, direction,0.0,first.pen);
                 started = true;
                 count += 1;
             }
             while remaining <= len && count < max_dabs - 1 {
                 let t = remaining / len;
                 let sample = StrokePoint {
-                    x: (f64::from(previous.x) + dx * t) as f32,
+                    pen:crate::project::PenPose::interpolate(previous.pen,next.pen,t as f32),x: (f64::from(previous.x) + dx * t) as f32,
                     y: (f64::from(previous.y) + dy * t) as f32,
                     pressure: previous.pressure + (next.pressure - previous.pressure) * t as f32,
                 };
                 last_dab = dab_for(&sample, width);
-                paint(last_dab, direction,traveled+remaining);
+                paint(last_dab, direction,traveled+remaining,sample.pen);
                 count += 1;
                 remaining += spacing(last_dab);
             }
@@ -580,7 +588,7 @@ fn visit_pressure_dabs_spaced_impl(
         previous = next;
     }
     if !started || (last_dab.x - previous.x).hypot(last_dab.y - previous.y) > 0.01 {
-        paint(dab_for(previous, width), direction,traveled);
+        paint(dab_for(previous, width), direction,traveled,previous.pen);
     }
 }
 
@@ -596,7 +604,7 @@ mod tests {
     use super::*;
 
     fn point(x: f32, y: f32, pressure: f32) -> StrokePoint {
-        StrokePoint { x, y, pressure }
+        StrokePoint { pen:None,x, y, pressure }
     }
 
     #[test]

@@ -1940,15 +1940,15 @@ fn build_geometric_stroke(kind: GeometricShapeKind, p0: egui::Pos2, p1: egui::Po
     let mut pts = Vec::new();
     match kind {
         GeometricShapeKind::StraightLine => {
-            pts.push(StrokePoint { x: p0.x, y: p0.y, pressure: 1.0 });
-            pts.push(StrokePoint { x: p1.x, y: p1.y, pressure: 1.0 });
+            pts.push(StrokePoint { pen:None,x: p0.x, y: p0.y, pressure: 1.0 });
+            pts.push(StrokePoint { pen:None,x: p1.x, y: p1.y, pressure: 1.0 });
         }
         GeometricShapeKind::Circle => {
             let center = p0.lerp(p1, 0.5);
             let r = (p1 - p0).length() * 0.5;
             for i in 0..=36 {
                 let ang = (i as f32 / 36.0) * std::f32::consts::TAU;
-                pts.push(StrokePoint { x: center.x + ang.cos() * r, y: center.y + ang.sin() * r, pressure: 1.0 });
+                pts.push(StrokePoint { pen:None,x: center.x + ang.cos() * r, y: center.y + ang.sin() * r, pressure: 1.0 });
             }
         }
         GeometricShapeKind::Square => {
@@ -1958,12 +1958,12 @@ fn build_geometric_stroke(kind: GeometricShapeKind, p0: egui::Pos2, p1: egui::Po
             let sy_dir = if dy < 0.0 { -1.0 } else { 1.0 };
             let (sx, sy) = (p0.x + side * sx_dir, p0.y + side * sy_dir);
             for c in [egui::pos2(p0.x, p0.y), egui::pos2(sx, p0.y), egui::pos2(sx, sy), egui::pos2(p0.x, sy), egui::pos2(p0.x, p0.y)] {
-                pts.push(StrokePoint { x: c.x, y: c.y, pressure: 1.0 });
+                pts.push(StrokePoint { pen:None,x: c.x, y: c.y, pressure: 1.0 });
             }
         }
         GeometricShapeKind::Rectangle => {
             for c in [egui::pos2(p0.x, p0.y), egui::pos2(p1.x, p0.y), egui::pos2(p1.x, p1.y), egui::pos2(p0.x, p1.y), egui::pos2(p0.x, p0.y)] {
-                pts.push(StrokePoint { x: c.x, y: c.y, pressure: 1.0 });
+                pts.push(StrokePoint { pen:None,x: c.x, y: c.y, pressure: 1.0 });
             }
         }
         GeometricShapeKind::Triangle | GeometricShapeKind::Pentagon => {
@@ -1975,7 +1975,7 @@ fn build_geometric_stroke(kind: GeometricShapeKind, p0: egui::Pos2, p1: egui::Po
                 let theta = -std::f32::consts::FRAC_PI_2
                     + (i as f32 / count as f32) * std::f32::consts::TAU;
                 pts.push(StrokePoint {
-                    x: center.x + theta.cos() * rx,
+                    pen:None,x: center.x + theta.cos() * rx,
                     y: center.y + theta.sin() * ry,
                     pressure: 1.0,
                 });
@@ -4419,7 +4419,7 @@ impl StickApp {
     }
 
     fn append_freehand_sample(&mut self, raw: egui::Pos2, previous_raw: Option<egui::Pos2>,
-                              pressure: f32, stabilization: f32) {
+                              pressure: f32, stabilization: f32,pen:Option<crate::project::PenPose>) {
         let filtered = self.stabilized_cursor.map_or(raw, |previous| {
             let (x, y) = stroke_geometry::adaptive_stabilized_xy(
                 (previous.x, previous.y), previous_raw.map(|p| (p.x, p.y)),
@@ -4429,7 +4429,7 @@ impl StickApp {
         let position = self.current_stroke.as_ref().and_then(|s| s.points.last())
             .map_or(filtered, |p| self.snap_drawing_point(egui::pos2(p.x, p.y), filtered));
         self.stabilized_cursor = Some(position);
-        let point = StrokePoint { x: position.x, y: position.y, pressure };
+        let point = StrokePoint { pen,x: position.x, y: position.y, pressure };
         // Sample in screen-space units at high zoom.
         let sample_spacing = if self.active_tool_ui==ActiveToolUI::Brush {
             self.active_custom_brush.as_deref().and_then(|id|self.custom_brushes.iter().find(|b|b.id==id))
@@ -4471,7 +4471,7 @@ impl StickApp {
         if let (Some(raw), Some(last)) = (endpoint.filter(|_| !stroke.is_vector), stroke.points.last()) {
             let end = self.snap_drawing_point(egui::pos2(last.x, last.y), raw);
             if (last.x - end.x).hypot(last.y - end.y) > 0.75 {
-                stroke.points.push(StrokePoint { x: end.x, y: end.y, pressure: last.pressure });
+                stroke.points.push(StrokePoint { pen:last.pen,x: end.x, y: end.y, pressure: last.pressure });
             }
         }
         let lang = self.config.lang;
@@ -11784,7 +11784,8 @@ impl eframe::App for StickApp {
                         for &pos in &contact.samples {
                             if on_canvas(pos) {
                                 let point = to_stage(pos);
-                                self.append_freehand_sample(point, previous, pressure, stabilization);
+                                let pen=if vector{None}else{self.stylus_tracker.pose_for(pos,pixels_per_point)};
+                                self.append_freehand_sample(point, previous, pressure, stabilization,pen);
                                 previous = Some(point);
                             }
                         }
@@ -13425,7 +13426,7 @@ mod tool_discovery_tests {
         let mut app=StickApp::new(&egui::Context::default());
         app.config.sound_effects_enabled=false;
         app.project.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(Stroke {
-            points:vec![StrokePoint{x:10.,y:20.,pressure:1.}],
+            points:vec![StrokePoint{pen:None,x:10.,y:20.,pressure:1.}],
             color:[1,2,3,255],fill_color:None,base_width:5.,is_vector:false,
             brush_preset:KritaBrushPreset::GPenInk,opacity:1.0,
             brush_texture_id:None,tip_shape:BrushTipShape::Round,

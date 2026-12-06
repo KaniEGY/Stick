@@ -218,8 +218,8 @@ mod tests {
         proj.layers[0].name = "رسم_عربي".to_string();
         proj.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(Stroke {
             points: vec![
-                StrokePoint { x: 12.0, y: 34.0, pressure: 1.0 },
-                StrokePoint { x: 56.0, y: 78.0, pressure: 1.0 },
+                StrokePoint { pen:None,x: 12.0, y: 34.0, pressure: 1.0 },
+                StrokePoint { pen:None,x: 56.0, y: 78.0, pressure: 1.0 },
             ],
             color: [10, 20, 30, 255],
             fill_color: None,

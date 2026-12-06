@@ -231,8 +231,8 @@ mod tests {
     fn stroke(x1: f32, y1: f32, x2: f32, y2: f32) -> Stroke {
         Stroke {
             points: vec![
-                StrokePoint { x: x1, y: y1, pressure: 1.0 },
-                StrokePoint { x: x2, y: y2, pressure: 1.0 }
+                StrokePoint { pen:None,x: x1, y: y1, pressure: 1.0 },
+                StrokePoint { pen:None,x: x2, y: y2, pressure: 1.0 }
             ],
             color: [0,0,0,255], fill_color: None,
             base_width: 2.0, is_vector: true,
@@ -254,11 +254,11 @@ mod tests {
         assert_eq!(pick_color(&[s],egui::pos2(70.,71.),3.),Some([22,44,66,255]));
         let mut filled=stroke(0.,0.,100.,0.);
         filled.points=vec![
-            crate::project::StrokePoint{x:10.,y:10.,pressure:1.},
-            crate::project::StrokePoint{x:100.,y:10.,pressure:1.},
-            crate::project::StrokePoint{x:100.,y:100.,pressure:1.},
-            crate::project::StrokePoint{x:10.,y:100.,pressure:1.},
-            crate::project::StrokePoint{x:10.,y:10.,pressure:1.}
+            crate::project::StrokePoint{pen:None,x:10.,y:10.,pressure:1.},
+            crate::project::StrokePoint{pen:None,x:100.,y:10.,pressure:1.},
+            crate::project::StrokePoint{pen:None,x:100.,y:100.,pressure:1.},
+            crate::project::StrokePoint{pen:None,x:10.,y:100.,pressure:1.},
+            crate::project::StrokePoint{pen:None,x:10.,y:10.,pressure:1.}
         ];
         filled.color=[0,0,0,255];
         filled.fill_color=Some([240,70,10,255]);

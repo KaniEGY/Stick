@@ -168,6 +168,7 @@ pub struct TouchPressureTracker {
     // Keep the selected touch contact for the entire primary-pointer press.
     // A second finger or pen must not overwrite its pressure or end it.
     active_touch:Option<(u64,u64)>,
+    matched_pose:Option<NativePenSample>,
     pressure: Option<f32>,
     sample_position: Option<egui::Pos2>,
     /// Latched only for the current contact. Once a real pressure sample
@@ -178,11 +179,18 @@ pub struct TouchPressureTracker {
 }
 
 impl TouchPressureTracker {
+    pub fn pose_for(&self,pos:egui::Pos2,pixels_per_point:f32)->Option<crate::project::PenPose>{
+        let sample=self.matched_pose?;
+        if !sample.matches(sample.pointer_id,pos,pixels_per_point,Instant::now()){return None;}
+        crate::project::PenPose{tilt_x:sample.tilt_x.map(|v|v as f32),
+            tilt_y:sample.tilt_y.map(|v|v as f32),rotation:sample.rotation.map(|v|v as f32)}.normalized()
+    }
     pub fn pressure_is_available(&self) -> bool {
         self.sensed_this_contact || self.lifted_this_frame
     }
 
     pub fn reset(&mut self) {
+        self.matched_pose=None;
         self.active_touch=None;
         self.pressure = None;
         self.sample_position = None;
@@ -265,6 +273,7 @@ impl TouchPressureTracker {
         native:Option<NativePenSample>,
         pixels_per_point:f32,
     ) -> f32 {
+        self.matched_pose=None;
         self.lifted_this_frame = false;
         if !pointer_down {
             let was_pressure_contact=self.sensed_this_contact;
@@ -327,6 +336,7 @@ impl TouchPressureTracker {
                         self.pressure=Some(0.0);
                         self.sample_position=Some(pointer);
                     }
+                    self.matched_pose=None;
                     // Keep the lock until the primary button is released.
                     // Do not hand off the current stroke to another finger.
                     break;
@@ -337,6 +347,7 @@ impl TouchPressureTracker {
                 }
                 let force=if matched==Some(index){native.and_then(|s|s.pressure).or(*force)}else{*force};
                 self.apply_touch_event(*phase,*pos,force,pointer);
+                if matched==Some(index){self.matched_pose=native;}
             }
         }
 
@@ -383,7 +394,10 @@ mod tests {
             phase:egui::TouchPhase::Start,pos:pos(20.0,10.0),force:None};
         let mut tracker=TouchPressureTracker::default();
         assert_eq!(tracker.update_with_native(&[event],Some(pos(20.0,10.0)),true,Some(sample),2.0),0.25);
+        assert_eq!(tracker.pose_for(pos(20.0,10.0),2.0).unwrap().tilt_x,Some(-10.0));
+        assert!(tracker.pose_for(pos(200.0,10.0),2.0).is_none());
         tracker.reset();
+        assert!(tracker.pose_for(pos(20.0,10.0),2.0).is_none());
         assert_eq!(tracker.update_with_native(&[],Some(pos(20.0,10.0)),true,Some(sample),2.0),1.0);
         assert!(!tracker.pressure_is_available());
     }

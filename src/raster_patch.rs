@@ -47,7 +47,7 @@ pub fn from_pixmap(p:&Pixmap,origin:(u32,u32))->Option<Stroke> {
     if png.len()>MAX_ENCODED {return None;}
     let (x,y)=((origin.0+x0) as f32,(origin.1+y0) as f32);
     let (r,b)=(x+cw as f32,y+ch as f32);
-    let points=[(x,y),(r,y),(r,b),(x,b)].into_iter().map(|(x,y)|StrokePoint{x,y,pressure:1.}).collect();
+    let points=[(x,y),(r,y),(r,b),(x,b)].into_iter().map(|(x,y)|StrokePoint{pen:None,x,y,pressure:1.}).collect();
     Some(Stroke{points,color:[0,0,0,0],fill_color:None,base_width:1.,
         is_vector:false,brush_preset:KritaBrushPreset::GPenInk,opacity:1.,
         brush_texture_id:Some(format!("{PREFIX}{png}")),tip_shape:BrushTipShape::Round})

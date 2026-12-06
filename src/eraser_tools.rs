@@ -24,7 +24,7 @@ fn distance_sq_segment(a:&StrokePoint,b:&StrokePoint,c:(f32,f32)) -> f32 {
     ((a.x+dx*t)-c.0).powi(2)+((a.y+dy*t)-c.1).powi(2)
 }
 fn lerp(a:&StrokePoint,b:&StrokePoint,t:f32)->StrokePoint {
-    StrokePoint{x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t,
+    StrokePoint{pen:crate::project::PenPose::interpolate(a.pen,b.pen,t),x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t,
         pressure:a.pressure+(b.pressure-a.pressure)*t}
 }
 fn outside(p:&StrokePoint,c:(f32,f32),radius_sq:f32)->bool {
@@ -154,7 +154,7 @@ mod tests {
     use super::*;
     use crate::project::{BrushTipShape,KritaBrushPreset};
     fn line(points:&[(f32,f32)])->Stroke{
-        Stroke{points:points.iter().map(|&(x,y)|StrokePoint{x,y,pressure:1.0}).collect(),
+        Stroke{points:points.iter().map(|&(x,y)|StrokePoint{pen:None,x,y,pressure:1.0}).collect(),
             color:[0,0,0,255],fill_color:None,base_width:4.0,is_vector:true,
             brush_preset:KritaBrushPreset::GPenInk,opacity:1.0,
             brush_texture_id:None,tip_shape:BrushTipShape::Round}

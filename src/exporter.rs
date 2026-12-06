@@ -1202,7 +1202,7 @@ mod layer_opacity_tests {
             .unwrap()
             .strokes
             .push(ProjectStroke {
-                points: vec![StrokePoint { x: 24.0, y: 24.0, pressure: 1.0 }],
+                points: vec![StrokePoint { pen:None,x: 24.0, y: 24.0, pressure: 1.0 }],
                 color: [240, 30, 20, 255],
                 fill_color: None,
                 base_width: 16.0,
@@ -1231,7 +1231,7 @@ mod layer_opacity_tests {
             stroke.brush_preset = preset;
             stroke.opacity = preset.default_opacity();
             stroke.points = [(8.,32.,0.35),(24.,12.,0.7),(40.,32.,1.)].into_iter()
-                .map(|(x,y,pressure)| StrokePoint { x,y,pressure }).collect();
+                .map(|(x,y,pressure)| StrokePoint { pen:None,x,y,pressure }).collect();
             let render = |p: &AniProject| render_frame_pixmap(p, 1, true, [0;4]);
             let pixels = render(&project);
             assert!(pixels.data().chunks_exact(4).any(|rgba| rgba[3] > 0), "{preset:?} was empty");
@@ -1256,7 +1256,7 @@ mod layer_opacity_tests {
             &[(92.,25.), (12.,25.)],
             &[(12.,42.), (92.,42.), (92.,57.), (12.,57.)],
         ] {
-            marker.points = path.iter().map(|&(x,y)| StrokePoint { x, y, pressure: 1.0 }).collect();
+            marker.points = path.iter().map(|&(x,y)| StrokePoint { pen:None,x, y, pressure: 1.0 }).collect();
             strokes.push(marker.clone());
         }
         let image = render_frame_pixmap(&project, 1, true, [0;4]);
@@ -1282,7 +1282,7 @@ mod layer_opacity_tests {
             stroke.brush_preset = preset;
             stroke.points[0].x = 8.0;
             stroke.points[0].pressure = 0.35;
-            stroke.points.push(StrokePoint { x: 210.0, y: 24.0, pressure: 1.0 });
+            stroke.points.push(StrokePoint { pen:None,x: 210.0, y: 24.0, pressure: 1.0 });
             let image = render_frame_pixmap(&project, 1, true, [0;4]);
             for x in 8..210 {
                 assert!((12..36).any(|y| image.pixel(x,y).unwrap().alpha() > 0),
@@ -1318,7 +1318,7 @@ mod layer_opacity_tests {
             stroke.brush_preset = preset;
             stroke.points[0].x = 10.0;
             stroke.points[0].y = 36.0;
-            stroke.points.push(StrokePoint { x: 118.0, y: 36.0, pressure: 1.0 });
+            stroke.points.push(StrokePoint { pen:None,x: 118.0, y: 36.0, pressure: 1.0 });
 
             let rendered = render_frame_pixmap(&project, 1, true, [0; 4]);
             let rgba = pixmap_to_rgba_image(&rendered);
@@ -1343,7 +1343,7 @@ mod layer_opacity_tests {
             let stroke = &mut project.layers[0].keyframes.get_mut(&1).unwrap().strokes[0];
             stroke.brush_preset = preset;
             stroke.points[0].x = 6.0;
-            stroke.points.push(StrokePoint { x: 42.0, y: 24.0, pressure: 1.0 });
+            stroke.points.push(StrokePoint { pen:None,x: 42.0, y: 24.0, pressure: 1.0 });
             let rendered = render_frame_pixmap(&project, 1, true, [0;4]);
             let halo = rendered.pixel(24,33).unwrap().alpha();
             assert!(halo > 0 && halo < rendered.pixel(24,24).unwrap().alpha());

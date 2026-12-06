@@ -131,6 +131,14 @@ impl BrushStudio{
                         ui.checkbox(&mut d.flip_x,tr(lang,"Random horizontal flip","قلب أفقي عشوائي"));
                         ui.checkbox(&mut d.flip_y,tr(lang,"Random vertical flip","قلب رأسي عشوائي"));
                     });
+                    ui.collapsing(tr(lang,"Native pen dynamics","ديناميكية القلم الأصلية"),|ui|{
+                        let d=&mut self.edited.primary_dynamics;
+                        slider(ui,&mut d.tilt_size,0.0..=1.0,tr(lang,"Size growth with tilt","زيادة الحجم مع الميل"));
+                        slider(ui,&mut d.tilt_roundness,0.0..=1.0,tr(lang,"Flatten tip with tilt","تسطيح الرأس مع الميل"));
+                        ui.checkbox(&mut d.barrel_rotation,tr(lang,"Add barrel rotation","إضافة دوران القلم"));
+                        ui.small(tr(lang,"Requires real Windows Ink pose. Mouse and missing channels remain neutral.",
+                            "يتطلب بيانات ميل ودوران حقيقية من Windows Ink. الماوس والبيانات غير المتاحة بدون تأثير."));
+                    });
                     ui.collapsing(tr(lang,"Stroke direction and distance","اتجاه الضربة والمسافة"),|ui|{
                         let d=&mut self.edited.primary_dynamics;
                         ui.checkbox(&mut d.initial_direction,tr(lang,"Lock to initial stroke direction","ثبّت اتجاه بداية الضربة"));
@@ -256,7 +264,7 @@ impl BrushStudio{
                         }
                         if response.drag_started()||response.dragged()||response.drag_stopped()||response.clicked(){
                             if let (Some(pos),Some(path))=(response.interact_pointer_pos(),self.paths.last_mut()){
-                                let p=StrokePoint{x:((pos.x-rect.left())/rect.width()*360.0).clamp(0.0,359.0),
+                                let p=StrokePoint{pen:None,x:((pos.x-rect.left())/rect.width()*360.0).clamp(0.0,359.0),
                                     y:((pos.y-rect.top())/rect.height()*168.0).clamp(0.0,167.0),pressure:self.test_pressure};
                                 if path.len()<MAX_TEST_POINTS && path.last().map_or(true,|last|{
                                     (last.x-p.x).hypot(last.y-p.y)>=1.5||(last.pressure-p.pressure).abs()>0.02

@@ -451,9 +451,9 @@ mod tests {
     fn test_stroke() -> Stroke {
         Stroke {
             points: vec![
-                StrokePoint { x: 20.0, y: 24.0, pressure: 0.35 },
-                StrokePoint { x: 42.0, y: 28.0, pressure: 1.0 },
-                StrokePoint { x: 72.0, y: 24.0, pressure: 0.65 },
+                StrokePoint { pen:None,x: 20.0, y: 24.0, pressure: 0.35 },
+                StrokePoint { pen:None,x: 42.0, y: 28.0, pressure: 1.0 },
+                StrokePoint { pen:None,x: 72.0, y: 24.0, pressure: 0.65 },
             ],
             color: [30, 120, 230, 255],
             fill_color: None,

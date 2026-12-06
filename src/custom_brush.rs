@@ -4,7 +4,7 @@
 //! The original file is kept beside the normalized tip(s) so future versions
 //! can improve the mapping without making users re-import their libraries.
 
-use crate::brush_engine::{visit_pressure_dabs_spaced_dense, visit_pressure_dabs_spaced_dense_bounded,visit_pressure_dabs_with_travel};
+use crate::brush_engine::{visit_pressure_dabs_spaced_dense, visit_pressure_dabs_spaced_dense_bounded,visit_pressure_dabs_with_pose};
 use crate::project::Stroke;
 use base64::Engine;
 use eframe::egui;
@@ -493,6 +493,9 @@ impl PressureCurves{
 #[derive(Serialize,Deserialize,Clone,Debug,PartialEq)]
 #[serde(default)]
 pub struct PrimaryDynamics{
+    pub tilt_size:f32,
+    pub tilt_roundness:f32,
+    pub barrel_rotation:bool,
     pub initial_direction:bool,
     pub direction_smoothing:f32,
     pub fade_distance:f32,
@@ -518,7 +521,7 @@ pub struct PrimaryDynamics{
 }
 impl Default for PrimaryDynamics{
     fn default()->Self{
-        Self{initial_direction:false,direction_smoothing:0.0,fade_distance:0.0,fade_size:0.0,fade_flow:0.0,
+        Self{tilt_size:0.0,tilt_roundness:0.0,barrel_rotation:false,initial_direction:false,direction_smoothing:0.0,fade_distance:0.0,fade_size:0.0,fade_flow:0.0,
             opacity_jitter:0.0,opacity_min:0.0,flow_jitter:0.0,flow_min:0.0,
             flow_pressure:false,roundness_jitter:0.0,roundness_min:0.05,roundness_pressure:false,
             size_jitter:0.0,angle_jitter:0.0,scatter_count:1,count_jitter:0.0,
@@ -528,6 +531,8 @@ impl Default for PrimaryDynamics{
 impl PrimaryDynamics{
     fn normalized(mut self)->Self{
         let clamp=|v:f32,max:f32|if v.is_finite(){v.clamp(0.0,max)}else{0.0};
+        self.tilt_size=clamp(self.tilt_size,1.0);
+        self.tilt_roundness=clamp(self.tilt_roundness,1.0);
         self.direction_smoothing=clamp(self.direction_smoothing,1000.0);
         self.fade_distance=clamp(self.fade_distance,100_000.0);
         self.fade_size=clamp(self.fade_size,1.0);
@@ -1244,7 +1249,8 @@ fn dynamic_color_preview(painter:&egui::Painter,stroke:&Stroke,brush:&RuntimeBru
     let mut hash=std::collections::hash_map::DefaultHasher::new();
     runtime_generation().hash(&mut hash);
     rgba.hash(&mut hash);stroke.base_width.to_bits().hash(&mut hash);
-    for p in &stroke.points{p.x.to_bits().hash(&mut hash);p.y.to_bits().hash(&mut hash);p.pressure.to_bits().hash(&mut hash);}
+    for p in &stroke.points{p.x.to_bits().hash(&mut hash);p.y.to_bits().hash(&mut hash);p.pressure.to_bits().hash(&mut hash);
+        if let Some(pose)=p.pen{for v in [pose.tilt_x,pose.tilt_y,pose.rotation]{v.map(f32::to_bits).hash(&mut hash);}}}
     let signature=hash.finish();
     let ctx=painter.ctx();
     type Cache=(u64,egui::TextureHandle,i32,i32,u32,u32,u32);
@@ -1557,7 +1563,10 @@ fn emit_primary_dynamic_stamps(stroke:&Stroke,brush:&RuntimeBrush,d:&PrimaryDyna
     let mut initial=None;
     let mut filtered=None;
     let mut previous_distance=0.0_f64;
-    visit_pressure_dabs_with_travel(&stroke.points,stroke.base_width,ratio,centers,|dab,[dx,dy],distance|{
+    visit_pressure_dabs_with_pose(&stroke.points,stroke.base_width,ratio,centers,|dab,[dx,dy],distance,pose|{
+        let pose=pose.and_then(crate::project::PenPose::normalized);
+        let tilt=pose.and_then(crate::project::PenPose::tilt_fraction).unwrap_or(0.0);
+        let barrel=if d.barrel_rotation{pose.and_then(|p|p.rotation).unwrap_or(0.0).to_radians()}else{0.0};
         let direction=dy.atan2(dx);
         let first=*initial.get_or_insert(direction);
         let filtered_direction=filtered.map_or(direction,|angle|smooth_direction(angle,direction,distance-previous_distance,d.direction_smoothing));
@@ -1585,15 +1594,15 @@ fn emit_primary_dynamic_stamps(stroke:&Stroke,brush:&RuntimeBrush,d:&PrimaryDyna
                     x-=dy*offset;y+=dx*offset;
                 }
             }
-            let angle=brush.meta.angle_deg.to_radians()+orientation;
+            let angle=brush.meta.angle_deg.to_radians()+orientation+barrel;
             let (sin,cos)=(angle+((noise(31)*2.0-1.0)*d.angle_jitter).to_radians()).sin_cos();
-            let size=(r*fade_size*(1.0+(noise(67)*2.0-1.0)*d.size_jitter)).max(0.25);
+            let size=(r*fade_size*(1.0+d.tilt_size*tilt)*(1.0+(noise(67)*2.0-1.0)*d.size_jitter)).max(0.25);
             let idx=if brush.meta.random_tip{
                 (noise(97)*brush.tips.len() as f32).floor() as usize%brush.tips.len()
             }else{emitted%brush.tips.len()};
             let tip=&brush.tips[idx];let max_side=tip.width.max(tip.height).max(1) as f32;
             let hw=size*tip.width as f32/max_side*if d.flip_x&&noise(79)<0.5{-1.0}else{1.0};
-            let hh=size*tip.height as f32/max_side*d.roundness_factor(overall_pressure,noise(101))*
+            let hh=size*tip.height as f32/max_side*d.roundness_factor(overall_pressure,noise(101))*(1.0-0.9*d.tilt_roundness*tilt)*
                 if d.flip_y&&noise(83)<0.5{-1.0}else{1.0};
             let flow=brush.meta.flow*fade_flow*d.transfer_factor(opacity_response,overall_pressure,noise(103),noise(107));
             emit(Stamp{center:[x,y],along:[cos*hw,sin*hw],across:[-sin*hh,cos*hh],flow,pressure:overall_pressure,tip_index:idx,is_dual:false});
@@ -4019,8 +4028,8 @@ mod tests {
         let brush=RuntimeBrush{fixed_grain:None,dual_tip:None,meta,tips:vec![Arc::new(round_tip(64,0.9))],icon:None,hokusai:None};
         let stroke=Stroke{
             points:vec![
-                crate::project::StrokePoint{x:0.0,y:0.0,pressure:1.0},
-                crate::project::StrokePoint{x:100.0,y:0.0,pressure:1.0},
+                crate::project::StrokePoint{pen:None,x:0.0,y:0.0,pressure:1.0},
+                crate::project::StrokePoint{pen:None,x:100.0,y:0.0,pressure:1.0},
             ],
             color:[0,0,0,255],fill_color:None,base_width:20.0,is_vector:false,
             brush_preset:crate::project::KritaBrushPreset::GPenInk,opacity:1.0,
@@ -4084,8 +4093,8 @@ mod tests {
         let brush=RuntimeBrush{fixed_grain:None,dual_tip:None,meta,tips:vec![Arc::new(round_tip(64,0.9))],icon:None,hokusai:None};
         let stroke=Stroke{
             points:vec![
-                crate::project::StrokePoint{x:0.0,y:0.0,pressure:1.0},
-                crate::project::StrokePoint{x:200.0,y:0.0,pressure:1.0},
+                crate::project::StrokePoint{pen:None,x:0.0,y:0.0,pressure:1.0},
+                crate::project::StrokePoint{pen:None,x:200.0,y:0.0,pressure:1.0},
             ],
             color:[0,0,0,255],fill_color:None,base_width:100.0,is_vector:false,
             brush_preset:crate::project::KritaBrushPreset::GPenInk,opacity:1.0,
@@ -4402,8 +4411,8 @@ mod dual_tests{
             disabled_reason:String::new(),compatibility_note:String::new()}
     }
     fn dual_test_stroke()->Stroke{
-        Stroke{points:vec![crate::project::StrokePoint{x:10.0,y:20.0,pressure:1.0},
-            crate::project::StrokePoint{x:70.0,y:20.0,pressure:1.0}],color:[30,80,150,255],fill_color:None,
+        Stroke{points:vec![crate::project::StrokePoint{pen:None,x:10.0,y:20.0,pressure:1.0},
+            crate::project::StrokePoint{pen:None,x:70.0,y:20.0,pressure:1.0}],color:[30,80,150,255],fill_color:None,
             base_width:20.0,is_vector:false,brush_preset:crate::project::KritaBrushPreset::GPenInk,
             opacity:1.0,brush_texture_id:Some("custom:dual-test:fixed-seed".into()),
             tip_shape:crate::project::BrushTipShape::Round}
@@ -4551,13 +4560,27 @@ mod dual_tests{
         assert_eq!(d.count(0.0,7,0),1);assert_eq!(d.count(1.0,7,0),4);
     }
     #[test]
+    fn native_pen_pose_modulates_primary_stamps_with_neutral_mouse_fallback(){
+        let mut meta=dual_test_meta(1.0);meta.dual=None;meta.follow_stroke=false;meta.angle_deg=0.0;
+        meta.primary_dynamics=PrimaryDynamics{tilt_size:1.0,tilt_roundness:1.0,barrel_rotation:true,..Default::default()};
+        let brush=RuntimeBrush{fixed_grain:None,dual_tip:None,meta,tips:vec![Arc::new(round_tip(24,0.9))],icon:None,hokusai:None};
+        let mut stroke=dual_test_stroke();
+        let mut mouse=Vec::new();emit_stamps(&stroke,&brush,None,|s|mouse.push(s));
+        for p in &mut stroke.points{p.pen=Some(crate::project::PenPose{tilt_x:Some(60.0),tilt_y:Some(0.0),rotation:Some(90.0)});}
+        let mut pen=Vec::new();emit_stamps(&stroke,&brush,None,|s|pen.push(s));
+        assert_eq!(pen.len(),mouse.len());
+        assert!(pen[0].along[0].abs()<1e-5);
+        assert!(pen[0].along[1]>mouse[0].along[0]);
+        assert!(pen[0].across[0].abs()<mouse[0].across[1].abs());
+    }
+    #[test]
     fn distance_fade_and_initial_direction_apply_to_actual_stamps(){
         let mut meta=dual_test_meta(1.0);meta.dual=None;meta.follow_stroke=true;meta.angle_deg=0.0;
         meta.primary_dynamics=PrimaryDynamics{initial_direction:true,fade_distance:80.0,
             fade_size:0.75,fade_flow:1.0,..Default::default()};
         let mut stroke=dual_test_stroke();
         stroke.points[1].x=50.0;
-        stroke.points.push(crate::project::StrokePoint{x:50.0,y:60.0,pressure:1.0});
+        stroke.points.push(crate::project::StrokePoint{pen:None,x:50.0,y:60.0,pressure:1.0});
         let mut brush=RuntimeBrush{fixed_grain:None,dual_tip:None,meta,tips:vec![Arc::new(round_tip(24,0.9))],icon:None,hokusai:None};
         let mut stamps=Vec::new();emit_stamps(&stroke,&brush,Some(8000),|s|stamps.push(s));
         assert!(stamps.len()>2);
@@ -5337,7 +5360,7 @@ pub fn save_studio_copy(meta:&CustomBrushMeta,resources:&StudioResources,library
 pub fn studio_sample_color(meta:&CustomBrushMeta,resources:&StudioResources,rgb:[u8;3])->Result<egui::ColorImage,String>{
     let points=(0..=48).map(|i|{
         let t=i as f32/48.0;
-        crate::project::StrokePoint{x:40.0+280.0*t,y:84.0+(t*std::f32::consts::TAU).sin()*23.0,
+        crate::project::StrokePoint{pen:None,x:40.0+280.0*t,y:84.0+(t*std::f32::consts::TAU).sin()*23.0,
             pressure:0.15+0.85*(t*std::f32::consts::PI).sin()}
     }).collect();
     studio_freehand(meta,resources,&[points],rgb)

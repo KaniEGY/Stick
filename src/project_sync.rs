@@ -197,7 +197,7 @@ mod tests {
         use crate::project::{Stroke, StrokePoint};
         let mut before = AniProject::default();
         let dab = |x: f32| Stroke {
-            points: vec![StrokePoint { x, y: 42.0, pressure: 1.0 }],
+            points: vec![StrokePoint { pen:None,x, y: 42.0, pressure: 1.0 }],
             color: [0, 0, 0, 255], fill_color: None, base_width: 4.0,
             is_vector: false, brush_preset: Default::default(), opacity: 1.0,
             brush_texture_id: None, tip_shape: Default::default(),
@@ -222,7 +222,7 @@ mod tests {
         let mut a = base.clone();
         let mut b = base.clone();
         let stroke = |x| Stroke {
-            points: vec![StrokePoint { x, y: 10., pressure: 1. }],
+            points: vec![StrokePoint { pen:None,x, y: 10., pressure: 1. }],
             color: [0, 0, 0, 255], fill_color: None, base_width: 5.,
             is_vector: false, brush_preset: Default::default(), opacity: 1.,
             brush_texture_id: None, tip_shape: Default::default(),
