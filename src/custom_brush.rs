@@ -40,8 +40,51 @@ pub enum CustomBrushRenderMode {
     Continuous,
 }
 
+/// Per-preset response curves, normalized to [0,1]. Empty means legacy linear.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct PressureCurves {
+    #[serde(default)]
+    pub overall: Vec<[f32;2]>,
+    #[serde(default)]
+    pub size: Vec<[f32;2]>,
+    #[serde(default)]
+    pub opacity: Vec<[f32;2]>,
+}
+const MAX_CURVE_POINTS:usize=64;
+fn valid_curve(points:&[[f32;2]])->bool{
+    (2..=MAX_CURVE_POINTS).contains(&points.len())
+        && points.iter().all(|p|p.iter().all(|v|v.is_finite()&&(0.0..=1.0).contains(v)))
+        && points.windows(2).all(|p|p[0][0]<p[1][0])
+}
+fn curve_value(points:&[[f32;2]],pressure:f32)->f32{
+    if !valid_curve(points){return pressure;}
+    let p=pressure.clamp(0.0,1.0);
+    if p<=points[0][0]{return points[0][1];}
+    for w in points.windows(2){
+        if p<=w[1][0]{
+            let t=(p-w[0][0])/(w[1][0]-w[0][0]);
+            return w[0][1]+t*(w[1][1]-w[0][1]);
+        }
+    }
+    points.last().map(|p|p[1]).unwrap_or(p)
+}
+impl PressureCurves{
+    fn normalized(mut self)->Self{
+        for curve in [&mut self.overall,&mut self.size,&mut self.opacity]{
+            if !valid_curve(curve){curve.clear();}
+        }
+        self
+    }
+    fn response(&self,p:f32)->(f32,f32){
+        let p=curve_value(&self.overall,p);
+        (curve_value(&self.size,p),curve_value(&self.opacity,p))
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct CustomBrushMeta {
+    #[serde(default)]
+    pub pressure_curves: PressureCurves,
     pub id: String,
     pub name: String,
     pub source_format: String,
@@ -73,6 +116,7 @@ pub struct CustomBrushMeta {
 
 #[derive(Clone, Debug)]
 pub struct ImportedBrushDraft {
+    pub pressure_curves: PressureCurves,
     pub suggested_name: String,
     pub source_format: String,
     pub source_path: PathBuf,
@@ -232,6 +276,7 @@ fn rebuild_saved_brush(meta:&mut CustomBrushMeta)->Result<bool,String>{
     meta.flow=draft.flow.clamp(0.02,1.0);
     meta.size_pressure=draft.size_pressure.clamp(0.0,1.0);
     meta.opacity_pressure=draft.opacity_pressure.clamp(0.0,1.0);
+    meta.pressure_curves=draft.pressure_curves.clone().normalized();
     meta.angle_deg=draft.angle_deg;
     meta.follow_stroke=draft.follow_stroke;
     meta.scatter=draft.scatter.clamp(0.0,3.0);
@@ -325,6 +370,7 @@ pub fn install_draft(
     }
 
     let meta = CustomBrushMeta {
+        pressure_curves:draft.pressure_curves.clone().normalized(),
         id,
         name: clean_name.to_owned(),
         source_format: draft.source_format.clone(),
@@ -360,7 +406,9 @@ fn register_meta(meta: &CustomBrushMeta) {
         crate::hokusai_engine::load_brush(Path::new(&meta.source_path)).ok()
     } else { None };
     if let Ok(mut map) = runtime().write() {
-        map.insert(meta.id.clone(), RuntimeBrush { meta: meta.clone(), tips, icon, hokusai });
+        let mut meta=meta.clone();
+        meta.pressure_curves=meta.pressure_curves.normalized();
+        map.insert(meta.id.clone(), RuntimeBrush { meta, tips, icon, hokusai });
     }
 }
 
@@ -588,9 +636,10 @@ fn emit_stamps(stroke:&Stroke,brush:&RuntimeBrush,live_budget:Option<usize>,mut 
     let mut ordinal=0u32;
     let mut paint_one=|dab:crate::brush_engine::BrushDab,[dx,dy]:[f32;2]|{
         let p=(2.0*dab.radius/stroke.base_width.max(0.001)).clamp(0.0,1.5);
-        let size_factor=(1.0-brush.meta.size_pressure)+brush.meta.size_pressure*p;
+        let (size_p,opacity_p)=brush.meta.pressure_curves.response(p);
+        let size_factor=(1.0-brush.meta.size_pressure)+brush.meta.size_pressure*size_p;
         let r=(stroke.base_width*0.5*size_factor*brush.meta.tip_scale).max(0.25);
-        let flow=brush.meta.flow*((1.0-brush.meta.opacity_pressure)+brush.meta.opacity_pressure*p)
+        let flow=brush.meta.flow*((1.0-brush.meta.opacity_pressure)+brush.meta.opacity_pressure*opacity_p)
             .clamp(0.02,1.5);
         let jitter=unit_noise(ordinal.wrapping_add(hash_id(&brush.meta.id)));
         let mut cx=dab.x;
@@ -765,6 +814,7 @@ fn import_embedded_png_pack(path:&Path,label:&str)->Result<Vec<ImportedBrushDraf
         if img.width()<8 || img.height()<8 {continue}
         let tip=tip_from_image(&img);
         out.push(ImportedBrushDraft{
+        pressure_curves:PressureCurves::default(),
             suggested_name:if index==0 {stem.to_owned()} else {format!("{stem} {}",index+1)},
             source_format:label.to_owned(),source_path:path.to_path_buf(),
             default_size:tip.width.max(tip.height).clamp(1,160) as f32,
@@ -782,6 +832,7 @@ fn import_image(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
     let img=decode_brush_path(path)?;
     let tip=tip_from_image(&img);
     Ok(vec![ImportedBrushDraft{
+        pressure_curves:PressureCurves::default(),
         suggested_name:path.file_stem().and_then(|s|s.to_str()).unwrap_or("Image Brush").to_owned(),
         source_format:"Image brush tip".into(),source_path:path.to_path_buf(),
         default_size:tip.width.max(tip.height).clamp(1,120) as f32,
@@ -831,6 +882,7 @@ fn parse_vbr_text(text:&str,path:&Path)->Result<ImportedBrushDraft,String>{
         _=>round_tip(128,hardness),
     };
     Ok(ImportedBrushDraft{
+        pressure_curves:PressureCurves::default(),
         suggested_name:if name.trim().is_empty(){
             path.file_stem().and_then(|s|s.to_str()).unwrap_or("GIMP Generated Brush").to_owned()
         }else{name},
@@ -909,6 +961,7 @@ fn import_zip_brush_pack(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
         if ext=="gbr" {
             if let Ok((name,tip,spacing,_))=parse_gbr(&data,0) {
                 out.push(ImportedBrushDraft{
+        pressure_curves:PressureCurves::default(),
                     suggested_name:if name.is_empty(){display_name.clone()}else{name},
                     source_format:"Brush pack / GIMP .gbr".into(),source_path:path.to_path_buf(),
                     default_size:tip.width.max(tip.height).clamp(1,120) as f32,tips:vec![tip],
@@ -950,6 +1003,7 @@ fn import_zip_brush_pack(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
                         data:mask.pixels().map(|p|((u16::from(p[0])*u16::from(p[1])+127)/255) as u8).collect() })
                 } else {tip_from_image(&img)};
                 out.push(ImportedBrushDraft{
+        pressure_curves:PressureCurves::default(),
                     suggested_name:display_name,
                     source_format:if procreate {
                         "Procreate .brush/.brushset shape tip".into()
@@ -1015,6 +1069,27 @@ impl KeyedPreset {
             .or_else(||v.as_boolean().map(|b|if b {1.0}else{0.0}))? as f32;
         n.is_finite().then_some(n)
     }
+
+    fn curve(&self,name:&str)->Vec<[f32;2]>{
+        let parsed=(||->Option<Vec<[f32;2]>>{
+            let object=self.field(name)?.as_dictionary()?;
+            let raw=self.resolve(object.get("points")?)?;
+            let values=if let Some(a)=raw.as_array(){a}else{
+                self.resolve(raw.as_dictionary()?.get("NS.objects")?)?.as_array()?
+            };
+            if !(2..=MAX_CURVE_POINTS).contains(&values.len()){return None;}
+            let mut out=Vec::with_capacity(values.len());
+            for value in values {
+                let v=self.resolve(value)?;
+                let text=v.as_string().or_else(||self.resolve(v.as_dictionary()?.get("NS.string")?)?.as_string())?;
+                let (x,y)=text.trim().strip_prefix('{')?.strip_suffix('}')?.split_once(',')?;
+                out.push([x.trim().parse::<f32>().ok()?,y.trim().parse::<f32>().ok()?]);
+            }
+            valid_curve(&out).then_some(out)
+        })();
+        parsed.unwrap_or_default()
+    }
+
     fn string(&self,name:&str) -> Option<&str> {
         let v=self.field(name)?;
         v.as_string().or_else(||self.resolve(v.as_dictionary()?.get("NS.string")?)?.as_string())
@@ -1077,6 +1152,7 @@ fn keyed_draft<R:Read+std::io::Seek>(zip:&mut zip::ZipArchive<R>,prefix:&str,sou
     let icon=keyed_member(zip,&format!("{prefix}QuickLook/Thumbnail.png"),MAX_KEYED_IMAGE,budget)?
         .and_then(|b|decode_brush_bytes(&b).ok()).map(icon_from_image);
     Ok(ImportedBrushDraft{
+        pressure_curves:PressureCurves{overall:p.curve("dynamicsPressureOverall"),size:p.curve("dynamicsPressureSizeCurve"),opacity:p.curve("dynamicsPressureOpacityCurve")},
         suggested_name:name.to_owned(),source_format:"ProCraft / Procreate keyed brush (mapped)".into(),source_path:source.to_path_buf(),
         default_size:max_size,tips:vec![tip],icon,
         spacing:p.number("plotSpacing").unwrap_or(0.10).clamp(0.02,2.0),
@@ -1087,7 +1163,7 @@ fn keyed_draft<R:Read+std::io::Seek>(zip:&mut zip::ZipArchive<R>,prefix:&str,sou
         follow_stroke:p.number("shapeRollMode").unwrap_or(0.0)>=0.5,
         scatter:p.number("plotJitter").unwrap_or(0.0).clamp(0.0,3.0),
         random_tip:false,tip_scale:1.0,render_mode:CustomBrushRenderMode::Stamp,auxiliary_resource_path:None,
-        compatibility_note:format!("Author: {author}. Embedded shape and supported scalar settings imported. Size, spacing, pressure and jitter are approximate; grain, wet mix, dual brushes, custom curves and external engines are not rendered by this adapter. Original source retained."),
+        compatibility_note:format!("Author: {author}. Embedded shape and supported scalar settings imported. Size, spacing, pressure and jitter are approximate; valid overall/size/opacity pressure curves are interpolated; grain, wet mix, dual brushes and external engines are not rendered by this adapter. Original source retained."),
     })
 }
 
@@ -1196,6 +1272,7 @@ fn parse_abr_preview_fallback(bytes:&[u8],path:&Path)->Result<Vec<ImportedBrushD
     for entry in set.entries.into_iter().take(MAX_IMPORT_BRUSHES) {
         if let TipPreview::Available(bitmap)=entry.tip {
             out.push(ImportedBrushDraft{
+        pressure_curves:PressureCurves::default(),
                 suggested_name:if entry.name.trim().is_empty(){format!("ABR Brush {}",entry.index+1)}else{entry.name},
                 source_format:"Photoshop / Krita / Clip Studio .abr".into(),
                 source_path:path.to_path_buf(),
@@ -1257,8 +1334,9 @@ fn map_abr_preset(brush:crate::procraft_abr::AbrBrush,path:&Path)->Option<Import
     if brush.scatter.is_some_and(|s|s.both_axes || s.count>1 || s.count_jitter>0.0 || s.control!=0 || s.count_control!=0){unsupported.push("advanced scatter");}
     let limitations=if unsupported.is_empty(){"No additional recognized unsupported settings.".to_owned()}else{format!("Not rendered: {}.",unsupported.join(", "))};
     Some(ImportedBrushDraft{
+        pressure_curves:PressureCurves::default(),
         suggested_name:if brush.name.trim().is_empty(){"ABR Brush".into()}else{brush.name},
-        source_format:"Photoshop ABR descriptor (ProCraft parser)".into(),source_path:path.to_path_buf(),
+        source_format:"Photoshop .abr descriptor (ProCraft parser)".into(),source_path:path.to_path_buf(),
         tips:vec![tip],icon:None,default_size:diameter,
         spacing:finite(brush.spacing,0.10).clamp(0.02,2.0),
         opacity:finite(d.tool_opacity,1.0).clamp(0.05,1.0),flow:finite(d.tool_flow,1.0).clamp(0.02,1.0),
@@ -1292,6 +1370,7 @@ fn import_gbr_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
     let data=fs::read(path).map_err(|e|e.to_string())?;
     let (name,tip,spacing,_)=parse_gbr(&data,0)?;
     Ok(vec![ImportedBrushDraft{
+        pressure_curves:PressureCurves::default(),
         suggested_name:if name.is_empty(){path.file_stem().and_then(|s|s.to_str()).unwrap_or("GBR Brush").to_owned()}else{name},
         source_format:"Krita / GIMP .gbr".into(),source_path:path.to_path_buf(),
         default_size:tip.width.max(tip.height).clamp(1,120) as f32,
@@ -1327,6 +1406,7 @@ fn parse_gih_bytes(data:&[u8],path:&Path)->Result<Vec<ImportedBrushDraft>,String
     }
     if tips.is_empty(){return Err("GIH contains no readable tips".into())}
     Ok(vec![ImportedBrushDraft{
+        pressure_curves:PressureCurves::default(),
         suggested_name:if name.is_empty(){path.file_stem().and_then(|s|s.to_str()).unwrap_or("GIH Brush").to_owned()}else{name},
         source_format:"Krita / GIMP .gih".into(),source_path:path.to_path_buf(),
         default_size:tips.first().map(|t|t.width.max(t.height).clamp(1,120) as f32).unwrap_or(30.0),
@@ -1646,6 +1726,7 @@ Stick refused the old round-tip fallback because it changes the brush."
     };
 
     Ok(ImportedBrushDraft{
+        pressure_curves:PressureCurves::default(),
         suggested_name:name,source_format:"Krita .kpp".into(),source_path:source_path.to_path_buf(),
         tips,icon,default_size:(default_size*tip_scale).clamp(1.0,2000.0),
         spacing,opacity,flow,size_pressure:if size_pressure{1.0}else{0.0},
@@ -1740,6 +1821,7 @@ fn parse_myb_bytes(bytes:&[u8],path:&Path)->Result<Vec<ImportedBrushDraft>,Strin
         round_tip(128,hardness)
     };
     Ok(vec![ImportedBrushDraft{
+        pressure_curves:PressureCurves::default(),
         suggested_name:path.file_stem().and_then(|s|s.to_str()).unwrap_or("MyPaint Brush").to_owned(),
         source_format:"Krita / MyPaint .myb".into(),source_path:path.to_path_buf(),
         tips:vec![tip],icon:None,default_size,
@@ -1844,6 +1926,7 @@ fn import_sut_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
     }
 
     Ok(vec![ImportedBrushDraft{
+        pressure_curves:PressureCurves::default(),
         suggested_name:name,source_format:"Clip Studio Paint .sut".into(),source_path:path.to_path_buf(),
         tips,icon,default_size:num("BrushSize",30.0).clamp(1.0,2000.0),
         spacing,opacity,flow,size_pressure,opacity_pressure,angle_deg:rotation,
@@ -2160,6 +2243,7 @@ fn import_blend_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
             };
 
             out.push(ImportedBrushDraft{
+        pressure_curves:PressureCurves::default(),
                 suggested_name:if name.is_empty(){format!("Blender GP Brush {}",index+1)}else{name},
                 source_format:"Blender Grease Pencil Draw Brush .blend/.asset.blend".into(),
                 source_path:path.to_path_buf(),tips:vec![tip],icon:None,default_size:size as f32,
@@ -2675,6 +2759,7 @@ mod tests {
     #[test]
     fn imported_krita_ten_percent_spacing_is_dense_not_beads() {
         let meta=CustomBrushMeta{
+        pressure_curves:PressureCurves::default(),
             id:"test".into(),name:"test".into(),source_format:"Krita .kpp".into(),
             source_path:String::new(),icon_path:String::new(),tip_paths:vec![],
             default_size:30.0,
@@ -2734,6 +2819,7 @@ mod tests {
     #[test]
     fn continuous_external_brush_preserves_vendor_spacing_at_large_sizes() {
         let meta=CustomBrushMeta{
+        pressure_curves:PressureCurves::default(),
             id:"continuous".into(),name:"continuous".into(),source_format:"Krita .kpp".into(),
             source_path:String::new(),icon_path:String::new(),tip_paths:vec![],
             default_size:30.0,
@@ -2814,5 +2900,41 @@ mod myb_zip_pack_tests {
             let _ = fs::remove_file(staged);
         }
         let _ = fs::remove_file(archive_path);
+    }
+}
+
+#[cfg(test)]
+mod pressure_curve_tests{
+    use super::*;
+    #[test]
+    fn nonlinear_curves_interpolate_and_compose(){
+        let c=PressureCurves{overall:vec![[0.,0.],[0.5,0.25],[1.,1.]],size:vec![[0.,0.],[0.25,0.75],[1.,1.]],opacity:vec![]};
+        let (size,opacity)=c.response(0.5);
+        assert!((size-0.75).abs()<0.0001);
+        assert!((opacity-0.25).abs()<0.0001);
+        let saved=serde_json::to_string(&c).unwrap();
+        assert_eq!(serde_json::from_str::<PressureCurves>(&saved).unwrap(),c);
+    }
+    #[test]
+    fn invalid_curves_keep_linear_legacy_response(){
+        for points in [vec![[0.,0.],[0.,1.]],vec![[0.,f32::NAN],[1.,1.]],vec![[0.,0.],[1.,2.]],vec![[0.,0.];65]]{
+            assert_eq!(curve_value(&points,0.4),0.4);
+        }
+    }
+    #[test]
+    fn keyed_pressure_curve_resolves_nsobjects(){
+        use plist::{Dictionary,Value,Uid};
+        let dict=|pairs:Vec<(&str,Value)>|->Value{
+            let mut d=Dictionary::new();for (k,v) in pairs{d.insert(k.into(),v);}Value::Dictionary(d)
+        };
+        let uid=|i|Value::Uid(Uid::new(i));
+        let plist=dict(vec![("$archiver",Value::String("NSKeyedArchiver".into())),("$top",dict(vec![("root",uid(1))])),
+            ("$objects",Value::Array(vec![Value::String("$null".into()),dict(vec![("dynamicsPressureSizeCurve",uid(2))]),
+                dict(vec![("points",uid(3))]),dict(vec![("NS.objects",Value::Array(vec![uid(4),uid(5),uid(6)]))]),
+                Value::String("{0, 0}".into()),Value::String("{0.5, 0.8}".into()),Value::String("{1, 1}".into())]))]);
+        let p=KeyedPreset{plist};
+        let curve=p.curve("dynamicsPressureSizeCurve");
+        assert_eq!(curve,vec![[0.,0.],[0.5,0.8],[1.,1.]]);
+        assert!((curve_value(&curve,0.25)-0.4).abs()<0.001);
     }
 }

@@ -83,3 +83,7 @@ An independently implemented, bounded NSKeyedArchiver reader using the Rust plis
 ## Follow-up: Photoshop ABR descriptors
 
 Vendored ProCraft's standalone ABR reader from commit `e2450d559a711df9ced8884bbda577d55186f2b8` under MIT, with attribution and its original parser tests, including damaged-file tests. Stick maps real sampled/computed tips, diameter, spacing, angle, roundness, fixed flips, basic pressure, tool opacity/flow and lateral scatter. Original ABR files remain available; unsupported dynamics are reported. Grain, dual masks, wet mixing, nonlinear curves, exact transfer and advanced scatter remain unsupported. Legacy preview reader remains a compatibility fallback. No ProCraft GPU code is included.
+
+## Follow-up: pressure response curves
+
+Custom brush metadata now includes optional overall, size and opacity response curves with serde defaults for legacy libraries. The keyed brush adapter resolves the archived NS.objects point strings and accepts at most 64 strictly increasing finite normalized points per curve. The shared stamp emitter composes the overall curve with the size/opacity curve, using piecewise-linear interpolation in both preview and export. Invalid curves keep the old linear response. This is not exact vendor spline interpolation and does not affect the Hokusai path. Fixes the ABR source-format label regression without weakening the mixed ZIP test. Grain rendering and a curve editor remain separate work.
