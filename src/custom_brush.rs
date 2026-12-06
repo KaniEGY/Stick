@@ -141,7 +141,7 @@ fn dual_from_mask(mask:TipMask,scale:f32,angle_deg:f32,strength:f32,source_mode:
     if !grain_mask_valid(&mask)||!scale.is_finite()||!angle_deg.is_finite()||!strength.is_finite(){return None;}
     Some(DualDraft{independent:false,spacing:1.0,scatter:0.0,scatter_count:1,count_jitter:0.0,
         scatter_both_axes:false,scatter_pressure:false,count_pressure:false,size_jitter:0.0,flip_x:false,flip_y:false,
-        follow_stroke:false,angle_jitter:0.0,mask,scale:scale.clamp(0.05,4.0),
+        follow_stroke:false,angle_jitter:0.0,mask,scale:scale.clamp(0.05,4.0),angle_deg:angle_deg.rem_euclid(360.0),
         strength:strength.clamp(0.0,1.0),source_mode})
 }
 fn save_dual(dual:Option<&DualDraft>,dir:&Path)->Result<Option<DualMeta>,String>{
