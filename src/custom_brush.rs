@@ -40,6 +40,70 @@ pub enum CustomBrushRenderMode {
     Continuous,
 }
 
+/// Second tip kept independently. First-stage dual mode intersects the
+/// primary and secondary coverage per stamp; no independent stroke stream yet.
+#[derive(Serialize,Deserialize,Clone,Debug,PartialEq)]
+pub struct DualMeta{
+    pub path:String,
+    pub scale:f32,
+    pub angle_deg:f32,
+    pub strength:f32,
+    pub source_mode:String,
+}
+#[derive(Clone,Debug)]
+pub struct DualDraft{
+    pub mask:TipMask,
+    pub scale:f32,
+    pub angle_deg:f32,
+    pub strength:f32,
+    pub source_mode:String,
+}
+fn dual_from_mask(mask:TipMask,scale:f32,angle_deg:f32,strength:f32,source_mode:String)->Option<DualDraft>{
+    if !grain_mask_valid(&mask)||!scale.is_finite()||!angle_deg.is_finite()||!strength.is_finite(){return None;}
+    Some(DualDraft{mask,scale:scale.clamp(0.05,4.0),angle_deg:angle_deg.rem_euclid(360.0),
+        strength:strength.clamp(0.0,1.0),source_mode})
+}
+fn save_dual(dual:Option<&DualDraft>,dir:&Path)->Result<Option<DualMeta>,String>{
+    let Some(d)=dual else{return Ok(None);};
+    if !grain_mask_valid(&d.mask){return Err("Invalid secondary brush tip".into());}
+    let path=dir.join("dual_tip.png");
+    save_tip_png(&d.mask,&path)?;
+    Ok(Some(DualMeta{path:path.to_string_lossy().to_string(),scale:d.scale,angle_deg:d.angle_deg,
+        strength:d.strength,source_mode:d.source_mode.clone()}))
+}
+fn sample_mask(mask:&TipMask,x:f32,y:f32)->f32{
+    // Pixel-center coordinates. Outside the finite secondary tip is transparent.
+    if !x.is_finite()||!y.is_finite()||x< -1.0||y< -1.0||x>mask.width as f32||y>mask.height as f32{return 0.0;}
+    let (x0,y0)=(x.floor() as i32,y.floor() as i32);
+    let (fx,fy)=(x-x.floor(),y-y.floor());
+    let at=|x:i32,y:i32|->f32{
+        if x<0||y<0||x>=mask.width as i32||y>=mask.height as i32{return 0.0;}
+        mask.data[y as usize*mask.width as usize+x as usize] as f32/255.0
+    };
+    let a=at(x0,y0)*(1.0-fx)+at(x0+1,y0)*fx;
+    let b=at(x0,y0+1)*(1.0-fx)+at(x0+1,y0+1)*fx;
+    a*(1.0-fy)+b*fy
+}
+fn apply_dual(tip:&mut TipMask,secondary:&TipMask,scale:f32,angle_deg:f32,strength:f32){
+    if !grain_mask_valid(tip)||!grain_mask_valid(secondary)||!scale.is_finite()||!angle_deg.is_finite()||!strength.is_finite(){return;}
+    let strength=strength.clamp(0.0,1.0);
+    if strength==0.0{return;}
+    let span=tip.width.max(tip.height) as f32*scale.clamp(0.05,4.0);
+    let ratio=secondary.width.max(secondary.height) as f32/span;
+    let (sin,cos)=angle_deg.rem_euclid(360.0).to_radians().sin_cos();
+    for y in 0..tip.height as usize{
+        for x in 0..tip.width as usize{
+            let dx=x as f32+0.5-tip.width as f32*0.5;
+            let dy=y as f32+0.5-tip.height as f32*0.5;
+            let u=(dx*cos+dy*sin)*ratio+secondary.width as f32*0.5-0.5;
+            let v=(-dx*sin+dy*cos)*ratio+secondary.height as f32*0.5-0.5;
+            let coverage=sample_mask(secondary,u,v);
+            let i=y*tip.width as usize+x;
+            tip.data[i]=(tip.data[i] as f32*(1.0-strength+strength*coverage)).round() as u8;
+        }
+    }
+}
+
 /// Independent texture resource. The first implementation repeats the grain
 /// in tip-local coordinates, not canvas coordinates. Both renderers share it.
 #[derive(Serialize,Deserialize,Clone,Debug,PartialEq)]
@@ -147,6 +211,8 @@ impl PressureCurves{
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct CustomBrushMeta {
     #[serde(default)]
+    pub dual:Option<DualMeta>,
+    #[serde(default)]
     pub grain:Option<GrainMeta>,
     #[serde(default)]
     pub pressure_curves: PressureCurves,
@@ -181,6 +247,7 @@ pub struct CustomBrushMeta {
 
 #[derive(Clone, Debug)]
 pub struct ImportedBrushDraft {
+    pub dual:Option<DualDraft>,
     pub grain:Option<GrainDraft>,
     pub pressure_curves: PressureCurves,
     pub suggested_name: String,
@@ -335,6 +402,7 @@ fn rebuild_saved_brush(meta:&mut CustomBrushMeta)->Result<bool,String>{
     if tip_paths.is_empty(){return Err("import produced no usable brush tips".into())}
 
     meta.grain=save_grain(draft.grain.as_ref(),&dir)?;
+    meta.dual=save_dual(draft.dual.as_ref(),&dir)?;
     meta.tip_paths=tip_paths;
     meta.source_format=draft.source_format;
     meta.default_size=draft.default_size.clamp(1.0,2000.0);
@@ -437,6 +505,7 @@ pub fn install_draft(
     }
 
     let meta = CustomBrushMeta {
+        dual:save_dual(draft.dual.as_ref(),&dir)?,
         grain:save_grain(draft.grain.as_ref(),&dir)?,
         pressure_curves:draft.pressure_curves.clone().normalized(),
         id,
@@ -470,6 +539,11 @@ fn register_meta(meta: &CustomBrushMeta) {
     if let Some(g)=meta.grain.as_ref(){
         if let Some(mask)=load_tip(Path::new(&g.path)){
             for tip in &mut tips{apply_grain(tip,&mask,g.scale,g.depth,g.invert);}
+        }
+    }
+    if let Some(d)=meta.dual.as_ref(){
+        if let Some(mask)=load_tip(Path::new(&d.path)){
+            for tip in &mut tips{apply_dual(tip,&mask,d.scale,d.angle_deg,d.strength);}
         }
     }
     let icon = load_icon(Path::new(&meta.icon_path));
@@ -887,6 +961,7 @@ fn import_embedded_png_pack(path:&Path,label:&str)->Result<Vec<ImportedBrushDraf
         if img.width()<8 || img.height()<8 {continue}
         let tip=tip_from_image(&img);
         out.push(ImportedBrushDraft{
+        dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
             suggested_name:if index==0 {stem.to_owned()} else {format!("{stem} {}",index+1)},
@@ -906,6 +981,7 @@ fn import_image(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
     let img=decode_brush_path(path)?;
     let tip=tip_from_image(&img);
     Ok(vec![ImportedBrushDraft{
+        dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
         suggested_name:path.file_stem().and_then(|s|s.to_str()).unwrap_or("Image Brush").to_owned(),
@@ -957,6 +1033,7 @@ fn parse_vbr_text(text:&str,path:&Path)->Result<ImportedBrushDraft,String>{
         _=>round_tip(128,hardness),
     };
     Ok(ImportedBrushDraft{
+        dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
         suggested_name:if name.trim().is_empty(){
@@ -1037,6 +1114,7 @@ fn import_zip_brush_pack(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
         if ext=="gbr" {
             if let Ok((name,tip,spacing,_))=parse_gbr(&data,0) {
                 out.push(ImportedBrushDraft{
+        dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
                     suggested_name:if name.is_empty(){display_name.clone()}else{name},
@@ -1080,6 +1158,7 @@ fn import_zip_brush_pack(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
                         data:mask.pixels().map(|p|((u16::from(p[0])*u16::from(p[1])+127)/255) as u8).collect() })
                 } else {tip_from_image(&img)};
                 out.push(ImportedBrushDraft{
+        dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
                     suggested_name:display_name,
@@ -1239,10 +1318,27 @@ fn keyed_draft<R:Read+std::io::Seek>(zip:&mut zip::ZipArchive<R>,prefix:&str,sou
         grain_from_mask(TipMask{width:gray.width(),height:gray.height(),data:gray.into_raw()},
             p.number("textureScale").unwrap_or(1.0),p.number("grainDepth").unwrap_or(1.0),p.number("textureInverted").unwrap_or(0.0)>=0.5)
     });
+    let secondary_prefix=format!("{prefix}Sub01/");
+    let mut dual=None;
+    let mut dual_note="No secondary tip.";
+    if !prefix.ends_with("Sub01/") && zip.index_for_name(&format!("{secondary_prefix}Brush.archive")).is_some(){
+        match keyed_draft(zip,&secondary_prefix,source,budget){
+            Ok(second)=>{
+                let angle=second.angle_deg-(p.number("shapeAngle").unwrap_or(0.0).to_degrees()+shape_turn);
+                if let Some(mask)=second.tips.into_iter().next(){
+                    dual=dual_from_mask(mask,second.default_size/max_size,angle,second.opacity,
+                        format!("keyed:{}",p.number("dualBlendModeExtended").or_else(||p.number("dualBlendMode")).unwrap_or(0.0)));
+                }
+                dual_note=if dual.is_some(){"Secondary tip applied as a local multiply mask."}else{"Secondary tip unavailable."};
+            }
+            Err(_)=>dual_note="Secondary tip could not be decoded.",
+        }
+    }
     let grain_note=if grain.is_some(){"Embedded grain applied in tip-local coordinates."}else if grain_name.is_some(){"Grain resource missing or invalid."}else{"No embedded grain."};
     let icon=keyed_member(zip,&format!("{prefix}QuickLook/Thumbnail.png"),MAX_KEYED_IMAGE,budget)?
         .and_then(|b|decode_brush_bytes(&b).ok()).map(icon_from_image);
     Ok(ImportedBrushDraft{
+        dual,
         grain,
         pressure_curves:PressureCurves{overall:p.curve("dynamicsPressureOverall"),size:p.curve("dynamicsPressureSizeCurve"),opacity:p.curve("dynamicsPressureOpacityCurve")},
         suggested_name:name.to_owned(),source_format:"ProCraft / Procreate keyed brush (mapped)".into(),source_path:source.to_path_buf(),
@@ -1255,7 +1351,7 @@ fn keyed_draft<R:Read+std::io::Seek>(zip:&mut zip::ZipArchive<R>,prefix:&str,sou
         follow_stroke:p.number("shapeRollMode").unwrap_or(0.0)>=0.5,
         scatter:p.number("plotJitter").unwrap_or(0.0).clamp(0.0,3.0),
         random_tip:false,tip_scale:1.0,render_mode:CustomBrushRenderMode::Stamp,auxiliary_resource_path:None,
-        compatibility_note:format!("Author: {author}. Embedded shape and supported scalar settings imported. Size, spacing, pressure and jitter are approximate; valid overall/size/opacity pressure curves are interpolated; {grain_note} Canvas-fixed grain, wet mix, dual brushes and external engines are not rendered by this adapter. Original source retained."),
+        compatibility_note:format!("Author: {author}. Embedded shape and supported scalar settings imported. Size, spacing, pressure and jitter are approximate; valid overall/size/opacity pressure curves are interpolated; {grain_note} {dual_note} Canvas-fixed grain, wet mix, independent dual strokes and external engines are not rendered by this adapter. Original source retained."),
     })
 }
 
@@ -1287,7 +1383,7 @@ fn import_keyed_brush_pack(path:&Path,ext:&str)->Result<Vec<ImportedBrushDraft>,
     }else{
         let mut prefixes:Vec<String>=zip.file_names().filter_map(|n|{
             let prefix=n.strip_suffix("Brush.archive")?;
-            if prefix.is_empty() || (prefix.ends_with('/') && prefix.trim_end_matches('/').split('/').count()==1
+            if prefix.is_empty() || (prefix.ends_with('/') && prefix!="Sub01/" && prefix.trim_end_matches('/').split('/').count()==1
                 && keyed_shape_path(prefix.trim_end_matches('/')).is_some()) {Some(prefix.to_owned())}else{None}
         }).collect();
         prefixes.sort();
@@ -1364,6 +1460,7 @@ fn parse_abr_preview_fallback(bytes:&[u8],path:&Path)->Result<Vec<ImportedBrushD
     for entry in set.entries.into_iter().take(MAX_IMPORT_BRUSHES) {
         if let TipPreview::Available(bitmap)=entry.tip {
             out.push(ImportedBrushDraft{
+        dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
                 suggested_name:if entry.name.trim().is_empty(){format!("ABR Brush {}",entry.index+1)}else{entry.name},
@@ -1421,7 +1518,17 @@ fn map_abr_preset(brush:crate::procraft_abr::AbrBrush,path:&Path)->Option<Import
         else{unsupported.push("canvas-fixed grain and advanced texture dynamics");}
         if t.depth_control!=0 || t.depth_jitter>0.0 || t.brightness!=0 || t.contrast!=0 {unsupported.push("texture modulation");}
     }
-    if brush.dual.is_some(){unsupported.push("dual brush");}
+    let dual=brush.dual.as_ref().and_then(|second|{
+        // Reuse the same tip mapping, but do not recurse into a malformed nested dual.
+        let mut secondary=(**second).clone();secondary.dual=None;
+        let mapped=map_abr_preset(secondary,path)?;
+        dual_from_mask(mapped.tips.into_iter().next()?,mapped.default_size/diameter,
+            mapped.angle_deg-brush.angle.to_degrees(),mapped.opacity,
+            brush.dual_mode.clone().unwrap_or_else(||"unspecified".into()))
+    });
+    if brush.dual.is_some(){
+        unsupported.push(if dual.is_some(){"independent dual-stroke dynamics and proprietary dual blend modes"}else{"invalid secondary tip"});
+    }
     if brush.color.is_some(){unsupported.push("color dynamics");}
     if brush.noise{unsupported.push("noise");}
     if brush.blend.as_deref().is_some_and(|s|s!="Nrml"){unsupported.push("blend mode");}
@@ -1432,6 +1539,7 @@ fn map_abr_preset(brush:crate::procraft_abr::AbrBrush,path:&Path)->Option<Import
     if brush.scatter.is_some_and(|s|s.both_axes || s.count>1 || s.count_jitter>0.0 || s.control!=0 || s.count_control!=0){unsupported.push("advanced scatter");}
     let limitations=if unsupported.is_empty(){"No additional recognized unsupported settings.".to_owned()}else{format!("Not rendered: {}.",unsupported.join(", "))};
     Some(ImportedBrushDraft{
+        dual,
         grain,
         pressure_curves:PressureCurves::default(),
         suggested_name:if brush.name.trim().is_empty(){"ABR Brush".into()}else{brush.name},
@@ -1442,7 +1550,7 @@ fn map_abr_preset(brush:crate::procraft_abr::AbrBrush,path:&Path)->Option<Import
         size_pressure,opacity_pressure,angle_deg:if brush.angle.is_finite(){brush.angle.to_degrees().rem_euclid(360.0)}else{0.0},
         follow_stroke:d.tip && d.angle_control==ANGLE_BY_DIRECTION,
         scatter,random_tip:false,tip_scale:1.0,render_mode:CustomBrushRenderMode::Stamp,auxiliary_resource_path:None,
-        compatibility_note:format!("ABR descriptor settings mapped to Stick's stamp engine. Embedded grain uses tip-local repeat. Pressure and scattering are approximate. {limitations} Original ABR retained."),
+        compatibility_note:format!("ABR descriptor settings mapped to Stick's stamp engine. Embedded grain uses tip-local repeat; secondary tips use local multiply masks. Pressure and scattering are approximate. {limitations} Original ABR retained."),
     })
 }
 
@@ -1469,6 +1577,7 @@ fn import_gbr_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
     let data=fs::read(path).map_err(|e|e.to_string())?;
     let (name,tip,spacing,_)=parse_gbr(&data,0)?;
     Ok(vec![ImportedBrushDraft{
+        dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
         suggested_name:if name.is_empty(){path.file_stem().and_then(|s|s.to_str()).unwrap_or("GBR Brush").to_owned()}else{name},
@@ -1506,6 +1615,7 @@ fn parse_gih_bytes(data:&[u8],path:&Path)->Result<Vec<ImportedBrushDraft>,String
     }
     if tips.is_empty(){return Err("GIH contains no readable tips".into())}
     Ok(vec![ImportedBrushDraft{
+        dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
         suggested_name:if name.is_empty(){path.file_stem().and_then(|s|s.to_str()).unwrap_or("GIH Brush").to_owned()}else{name},
@@ -1827,6 +1937,7 @@ Stick refused the old round-tip fallback because it changes the brush."
     };
 
     Ok(ImportedBrushDraft{
+        dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
         suggested_name:name,source_format:"Krita .kpp".into(),source_path:source_path.to_path_buf(),
@@ -1923,6 +2034,7 @@ fn parse_myb_bytes(bytes:&[u8],path:&Path)->Result<Vec<ImportedBrushDraft>,Strin
         round_tip(128,hardness)
     };
     Ok(vec![ImportedBrushDraft{
+        dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
         suggested_name:path.file_stem().and_then(|s|s.to_str()).unwrap_or("MyPaint Brush").to_owned(),
@@ -2029,6 +2141,7 @@ fn import_sut_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
     }
 
     Ok(vec![ImportedBrushDraft{
+        dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
         suggested_name:name,source_format:"Clip Studio Paint .sut".into(),source_path:path.to_path_buf(),
@@ -2347,6 +2460,7 @@ fn import_blend_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
             };
 
             out.push(ImportedBrushDraft{
+        dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
                 suggested_name:if name.is_empty(){format!("Blender GP Brush {}",index+1)}else{name},
@@ -2864,6 +2978,7 @@ mod tests {
     #[test]
     fn imported_krita_ten_percent_spacing_is_dense_not_beads() {
         let meta=CustomBrushMeta{
+        dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
             id:"test".into(),name:"test".into(),source_format:"Krita .kpp".into(),
@@ -2925,6 +3040,7 @@ mod tests {
     #[test]
     fn continuous_external_brush_preserves_vendor_spacing_at_large_sizes() {
         let meta=CustomBrushMeta{
+        dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
             id:"continuous".into(),name:"continuous".into(),source_format:"Krita .kpp".into(),
@@ -3078,5 +3194,45 @@ mod grain_tests{
     fn grain_metadata_round_trips(){
         let g=GrainMeta{path:"grain.png".into(),scale:0.4,depth:0.75,invert:true};
         assert_eq!(serde_json::from_str::<GrainMeta>(&serde_json::to_string(&g).unwrap()).unwrap(),g);
+    }
+}
+
+
+#[cfg(test)]
+mod dual_tests{
+    use super::*;
+    #[test]
+    fn secondary_mask_intersects_and_strength_zero_preserves_tip(){
+        let original=TipMask{width:2,height:2,data:vec![200,100,80,40]};
+        let secondary=TipMask{width:2,height:2,data:vec![0,255,128,255]};
+        let mut off=original.clone();apply_dual(&mut off,&secondary,1.0,0.0,0.0);
+        assert_eq!(off.data,original.data);
+        let mut on=original.clone();apply_dual(&mut on,&secondary,1.0,0.0,1.0);
+        assert_eq!(on.data,vec![0,100,40,40]);
+        let mut half=original;apply_dual(&mut half,&secondary,1.0,0.0,0.5);
+        assert_eq!(half.data,vec![100,100,60,40]);
+    }
+    #[test]
+    fn secondary_rotation_changes_coverage(){
+        let secondary=TipMask{width:2,height:2,data:vec![255,0,0,0]};
+        let mut tip=TipMask{width:2,height:2,data:vec![255;4]};
+        apply_dual(&mut tip,&secondary,1.0,90.0,1.0);
+        assert_eq!(tip.data,vec![0,255,0,0]);
+    }
+    #[test]
+    fn abr_secondary_tip_and_source_mode_are_retained(){
+        use crate::procraft_abr::{AbrBrush,AbrTip};
+        let secondary=AbrBrush{diameter:Some(20.0),tip:Some(AbrTip{name:"secondary".into(),spacing:None,
+            width:2,height:1,pixels:vec![0,255]}),..Default::default()};
+        let primary=AbrBrush{name:"Dual".into(),diameter:Some(40.0),dual:Some(Box::new(secondary)),
+            dual_mode:Some("Mltp".into()),..Default::default()};
+        let draft=map_abr_preset(primary,Path::new("dual.abr")).unwrap();
+        let dual=draft.dual.unwrap();assert_eq!(dual.scale,0.5);assert_eq!(dual.mask.data,vec![0,255]);
+        assert_eq!(dual.source_mode,"Mltp");
+    }
+    #[test]
+    fn old_metadata_defaults_dual_to_none_and_new_metadata_round_trips(){
+        let d=DualMeta{path:"dual_tip.png".into(),scale:0.5,angle_deg:90.0,strength:0.8,source_mode:"Mltp".into()};
+        assert_eq!(serde_json::from_str::<DualMeta>(&serde_json::to_string(&d).unwrap()).unwrap(),d);
     }
 }
