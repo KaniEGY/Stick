@@ -257,6 +257,12 @@ pub fn delete_brush(id: &str) {
     }
 }
 
+fn source_file_for_install(draft: &ImportedBrushDraft) -> &Path {
+    draft.auxiliary_resource_path.as_deref()
+        .filter(|path| path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("myb")))
+        .unwrap_or(&draft.source_path)
+}
+
 pub fn install_draft(
     draft: &ImportedBrushDraft,
     display_name: &str,
@@ -276,11 +282,16 @@ pub fn install_draft(
     let dir = brush_root().join(&id);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
 
-    let ext = draft.source_path.extension().and_then(|s| s.to_str()).unwrap_or("brush");
+    let source_to_store = source_file_for_install(draft);
+    let ext = source_to_store.extension().and_then(|s| s.to_str()).unwrap_or("brush");
     let source_dst = dir.join(format!("source.{ext}"));
-    fs::copy(&draft.source_path, &source_dst).map_err(|e| e.to_string())?;
+    fs::copy(source_to_store, &source_dst).map_err(|e| e.to_string())?;
     if let Some(resource)=draft.auxiliary_resource_path.as_ref() {
-        if let Some(name)=resource.file_name() {
+        if resource == source_to_store {
+            if resource.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("stick-myb-import-")) {
+                let _ = fs::remove_file(resource);
+            }
+        } else if let Some(name)=resource.file_name() {
             let resource_dst=dir.join(name);
             if resource_dst!=source_dst {
                 fs::copy(resource,&resource_dst).map_err(|e|
@@ -878,6 +889,16 @@ fn import_zip_brush_pack(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
             if let Ok(drafts) = drafts {
                 for mut draft in drafts.into_iter().take(MAX_IMPORT_BRUSHES-out.len()) {
                     draft.source_path=path.to_path_buf();
+                    if ext=="myb" {
+                        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+                        let staged = std::env::temp_dir().join(format!(
+                            "stick-myb-import-{}-{stamp}-{:08x}.myb",
+                            std::process::id(), hash_id(&entry_name),
+                        ));
+                        fs::write(&staged, &data).map_err(|e| format!("Could not stage MyPaint brush from ZIP: {e}"))?;
+                        draft.auxiliary_resource_path = Some(staged);
+                        draft.source_format = "MyPaint .myb (ZIP pack)".into();
+                    }
                     out.push(draft);
                 }
             }
@@ -2474,5 +2495,36 @@ mod tests {
         assert_eq!(t.data.len(),64*64);
         assert!(t.data.iter().any(|&a|a==255));
         assert!(t.data.iter().any(|&a|a==0));
+    }
+}
+
+
+#[cfg(test)]
+mod myb_zip_pack_tests {
+    use super::*;
+
+    #[test]
+    fn myb_inside_zip_keeps_native_hokusai_source() {
+        let json = r#"{"version":3,"settings":{"radius_logarithmic":{"base_value":1.5},"opaque":{"base_value":1.0}}}"#;
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer.start_file("MyPaint Set/Soft Pen.myb", zip::write::SimpleFileOptions::default())
+            .expect("start .myb entry");
+        writer.write_all(json.as_bytes()).expect("write .myb entry");
+        let archive_bytes = writer.finish().expect("finish ZIP").into_inner();
+
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let archive_path = std::env::temp_dir().join(format!("stick-myb-pack-test-{stamp}.zip"));
+        fs::write(&archive_path, archive_bytes).expect("write test ZIP");
+
+        let drafts = import_zip_brush_pack(&archive_path).expect("import ZIP brush pack");
+        assert_eq!(drafts.len(), 1);
+        let native_source = source_file_for_install(&drafts[0]);
+        assert_eq!(native_source.extension().and_then(|e| e.to_str()), Some("myb"));
+        assert!(crate::hokusai_engine::load_brush(native_source).is_ok());
+
+        if let Some(staged) = drafts[0].auxiliary_resource_path.as_ref() {
+            let _ = fs::remove_file(staged);
+        }
+        let _ = fs::remove_file(archive_path);
     }
 }

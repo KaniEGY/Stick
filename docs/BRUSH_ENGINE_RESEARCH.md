@@ -36,6 +36,8 @@ The most useful architectural separation is:
 - core: brush-library organization, presets and application-level orchestration.
 - bundled plugins: optional engine-specific integrations, including a Krita-brush plugin.
 
+ProCraft documents native read support for .brush, .brushset and .brushlibrary with settings preserved; it maps Photoshop ABR tips, textures and dynamics into its own brush model; and its Krita brush plugin is the route to Krita-native rendering. Its Brush Studio exposes Stroke Path, Stabilization, Taper, Shape, Grain, Rendering, Wet Mix and Color Dynamics. Stick's existing .brush/.brushset ZIP recovery is not equivalent to ProCraft's native parser.
+
 The brush-file model is particularly useful: it keeps shape, grain, metallic and roughness resources separate from settings; stores pressure curves for individual controls; and represents dual brushes explicitly. The library model groups brushes into named sets and preserves the selected paint, smudge and erase brushes. This is a better long-term direction than treating every imported brush as only a PNG tip plus a handful of scalar values.
 
 What Stick should adopt from the study:
@@ -55,7 +57,7 @@ What not to transplant now:
 
 | Format | Stick strategy |
 |---|---|
-| MyPaint .myb | Hokusai dynamic engine; raster fallback retained |
+| MyPaint .myb | Hokusai dynamic engine; raster fallback retained; .myb entries inside ZIP packs are staged as native source files |
 | Photoshop .abr | Existing tip importer and supported metadata mapping; not full Photoshop engine parity |
 | Krita .kpp / .bundle | Existing parser and resource resolution; some brush engines remain partial |
 | Clip Studio .sut / .sutg | Existing importer; unsupported vendor dynamics must be reported |
