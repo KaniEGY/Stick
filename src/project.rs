@@ -163,8 +163,8 @@ impl EasingCurve {
     }
 }
 
-/// Optional, hardware-reported pen pose in device degrees. Absence is
-/// different from zero tilt or zero rotation; old files omit this field.
+/// Optional input channels: hardware-reported pose in device degrees and
+/// frame-timed movement speed in document pixels/second. Missing is not zero.
 #[derive(Serialize,Deserialize,Clone,Copy,Debug,PartialEq,Default)]
 pub struct PenPose{
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -173,13 +173,16 @@ pub struct PenPose{
     pub tilt_y:Option<f32>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub rotation:Option<f32>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub speed_px_s:Option<f32>,
 }
 impl PenPose{
     pub fn normalized(self)->Option<Self>{
         let axis=|v:Option<f32>|v.filter(|v|v.is_finite()&&(-90.0..=90.0).contains(v));
         let pose=Self{tilt_x:axis(self.tilt_x),tilt_y:axis(self.tilt_y),
-            rotation:self.rotation.filter(|v|v.is_finite()).map(|v|v.rem_euclid(360.0))};
-        (pose.tilt_x.is_some()||pose.tilt_y.is_some()||pose.rotation.is_some()).then_some(pose)
+            rotation:self.rotation.filter(|v|v.is_finite()).map(|v|v.rem_euclid(360.0)),
+            speed_px_s:self.speed_px_s.filter(|v|v.is_finite()&&(0.0..=100_000.0).contains(v))};
+        (pose.tilt_x.is_some()||pose.tilt_y.is_some()||pose.rotation.is_some()||pose.speed_px_s.is_some()).then_some(pose)
     }
     pub fn interpolate(a:Option<Self>,b:Option<Self>,t:f32)->Option<Self>{
         let a=a.and_then(Self::normalized).unwrap_or_default();
@@ -190,7 +193,7 @@ impl PenPose{
             (a,b)=>if t<0.5{a}else{b},
         };
         Self{tilt_x:lerp(a.tilt_x,b.tilt_x,false),tilt_y:lerp(a.tilt_y,b.tilt_y,false),
-            rotation:lerp(a.rotation,b.rotation,true)}.normalized()
+            rotation:lerp(a.rotation,b.rotation,true),speed_px_s:lerp(a.speed_px_s,b.speed_px_s,false)}.normalized()
     }
     /// Convert screen-space tilt slopes to document axes. Rotation is used
     /// by the stamp engine as an additive angle, so only reflections reverse
@@ -1175,12 +1178,24 @@ fn parse_animate_edges(edges: &str) -> Vec<StrokePoint> {
 mod brush_tip_compat_tests {
     use super::*;
     #[test]
+    fn input_speed_round_trips_and_interpolates_without_fake_tilt(){
+        let a=PenPose{speed_px_s:Some(100.0),..Default::default()};
+        let b=PenPose{speed_px_s:Some(500.0),..Default::default()};
+        let mid=PenPose::interpolate(Some(a),Some(b),0.5).unwrap();
+        assert_eq!(mid.speed_px_s,Some(300.0));
+        assert!(mid.tilt_fraction().is_none());
+        assert_eq!(mid.document_axes(1.0,0.0,true,false).unwrap().speed_px_s,Some(300.0));
+        assert_eq!(serde_json::from_str::<PenPose>(&serde_json::to_string(&mid).unwrap()).unwrap(),mid);
+        assert!(PenPose{speed_px_s:Some(-1.0),..Default::default()}.normalized().is_none());
+        assert!(PenPose{speed_px_s:Some(f32::NAN),..Default::default()}.normalized().is_none());
+    }
+    #[test]
     fn optional_pen_pose_round_trip_and_shortest_rotation(){
         let old:StrokePoint=serde_json::from_str(r#"{"x":1,"y":2}"#).unwrap();
         assert!(old.pen.is_none());
         assert!(!serde_json::to_string(&old).unwrap().contains("\"pen\""));
-        let a=PenPose{tilt_x:Some(0.0),tilt_y:Some(0.0),rotation:Some(350.0)};
-        let b=PenPose{tilt_x:Some(60.0),tilt_y:Some(0.0),rotation:Some(10.0)};
+        let a=PenPose{tilt_x:Some(0.0),tilt_y:Some(0.0),rotation:Some(350.0),..Default::default()};
+        let b=PenPose{tilt_x:Some(60.0),tilt_y:Some(0.0),rotation:Some(10.0),..Default::default()};
         let mid=PenPose::interpolate(Some(a),Some(b),0.5).unwrap();
         assert_eq!(mid.rotation,Some(0.0));assert_eq!(mid.tilt_x,Some(30.0));
         assert!((mid.tilt_fraction().unwrap()-1.0/3.0).abs()<1e-5);
@@ -1192,7 +1207,7 @@ mod brush_tip_compat_tests {
 
     #[test]
     fn document_pen_axes_handle_view_rotation_reflection_and_missing_channels(){
-        let pose=PenPose{tilt_x:Some(45.0),tilt_y:Some(0.0),rotation:Some(30.0)};
+        let pose=PenPose{tilt_x:Some(45.0),tilt_y:Some(0.0),rotation:Some(30.0),..Default::default()};
         let rotated=pose.document_axes(1.0,0.0,false,false).unwrap();
         assert!(rotated.tilt_x.unwrap().abs()<1e-4);
         assert!((rotated.tilt_y.unwrap()+45.0).abs()<1e-4);
@@ -1207,7 +1222,7 @@ mod brush_tip_compat_tests {
         assert!(quarter.tilt_x.is_none());assert!((quarter.tilt_y.unwrap()+20.0).abs()<1e-4);
         assert!(quarter.tilt_azimuth().is_none());
         assert!(partial.document_axes(0.70710677,0.70710677,false,false).is_none());
-        assert!(PenPose{tilt_x:Some(0.0),tilt_y:Some(0.0),rotation:None}.tilt_azimuth().is_none());
+        assert!(PenPose{tilt_x:Some(0.0),tilt_y:Some(0.0),rotation:None,..Default::default()}.tilt_azimuth().is_none());
     }
 
     #[test]

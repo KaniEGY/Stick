@@ -183,7 +183,7 @@ impl TouchPressureTracker {
         let sample=self.matched_pose?;
         if !sample.matches(sample.pointer_id,pos,pixels_per_point,Instant::now()){return None;}
         crate::project::PenPose{tilt_x:sample.tilt_x.map(|v|v as f32),
-            tilt_y:sample.tilt_y.map(|v|v as f32),rotation:sample.rotation.map(|v|v as f32)}.normalized()
+            tilt_y:sample.tilt_y.map(|v|v as f32),rotation:sample.rotation.map(|v|v as f32),speed_px_s:None}.normalized()
     }
     pub fn pressure_is_available(&self) -> bool {
         self.sensed_this_contact || self.lifted_this_frame

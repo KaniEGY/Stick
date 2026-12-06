@@ -39,6 +39,32 @@ fn bounded_evenly(mut points: Vec<egui::Pos2>, limit: usize) -> Vec<egui::Pos2> 
     out
 }
 
+/// Frame-coalesced, document-space speed. The input backend supplies one
+/// timestamp for a batch, not hardware timestamps for individual samples.
+#[derive(Default)]
+pub struct FrameVelocity{
+    previous:Option<(f64,egui::Pos2)>,
+}
+impl FrameVelocity{
+    pub fn reset(&mut self){self.previous=None;}
+    pub fn measure(&mut self,time:f64,points:&[egui::Pos2])->Option<f32>{
+        let Some(&last)=points.last() else{self.reset();return None;};
+        if !time.is_finite()||points.iter().any(|p|!p.x.is_finite()||!p.y.is_finite()){
+            self.reset();return None;
+        }
+        let (then,mut previous)=self.previous.replace((time,last))?;
+        let dt=time-then;
+        if !(0.001..=0.25).contains(&dt){return None;}
+        let mut travel=0.0_f64;
+        for &point in points{
+            travel+=(f64::from(point.x)-f64::from(previous.x)).hypot(f64::from(point.y)-f64::from(previous.y));
+            previous=point;
+        }
+        let speed=travel/dt;
+        speed.is_finite().then_some(speed.min(100_000.0) as f32)
+    }
+}
+
 #[derive(Default)]
 pub struct PointerContact {
     pub press: Option<egui::Pos2>,
@@ -128,6 +154,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn velocity_uses_elapsed_time_and_bent_path_and_resets(){
+        let mut v=FrameVelocity::default();
+        assert_eq!(v.measure(1.0,&[p(0.0,0.0)]),None);
+        let speed=v.measure(1.1,&[p(30.0,0.0),p(30.0,40.0)]).unwrap();
+        assert!((speed-700.0).abs()<0.01);
+        assert_eq!(v.measure(1.1,&[p(35.0,40.0)]),None);
+        assert_eq!(v.measure(2.0,&[p(50.0,40.0)]),None);
+        assert_eq!(v.measure(2.1,&[p(50.0,40.0)]),Some(0.0));
+        v.reset();
+        assert_eq!(v.measure(2.2,&[p(500.0,40.0)]),None);
+        assert_eq!(v.measure(2.3,&[]),None);
+        assert_eq!(v.measure(2.4,&[p(0.0,0.0)]),None);
+    }
     #[test]
     fn press_frame_ignores_hover_history_before_the_press() {
         let events=vec![

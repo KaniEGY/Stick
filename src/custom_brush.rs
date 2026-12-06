@@ -493,6 +493,9 @@ impl PressureCurves{
 #[derive(Serialize,Deserialize,Clone,Debug,PartialEq)]
 #[serde(default)]
 pub struct PrimaryDynamics{
+    pub velocity_reference:f32,
+    pub velocity_size:f32,
+    pub velocity_flow:f32,
     pub tilt_size:f32,
     pub tilt_roundness:f32,
     pub barrel_rotation:bool,
@@ -522,7 +525,7 @@ pub struct PrimaryDynamics{
 }
 impl Default for PrimaryDynamics{
     fn default()->Self{
-        Self{tilt_size:0.0,tilt_roundness:0.0,barrel_rotation:false,tilt_direction:false,initial_direction:false,direction_smoothing:0.0,fade_distance:0.0,fade_size:0.0,fade_flow:0.0,
+        Self{velocity_reference:1000.0,velocity_size:0.0,velocity_flow:0.0,tilt_size:0.0,tilt_roundness:0.0,barrel_rotation:false,tilt_direction:false,initial_direction:false,direction_smoothing:0.0,fade_distance:0.0,fade_size:0.0,fade_flow:0.0,
             opacity_jitter:0.0,opacity_min:0.0,flow_jitter:0.0,flow_min:0.0,
             flow_pressure:false,roundness_jitter:0.0,roundness_min:0.05,roundness_pressure:false,
             size_jitter:0.0,angle_jitter:0.0,scatter_count:1,count_jitter:0.0,
@@ -532,6 +535,9 @@ impl Default for PrimaryDynamics{
 impl PrimaryDynamics{
     fn normalized(mut self)->Self{
         let clamp=|v:f32,max:f32|if v.is_finite(){v.clamp(0.0,max)}else{0.0};
+        self.velocity_reference=if self.velocity_reference.is_finite(){self.velocity_reference.clamp(1.0,20_000.0)}else{1000.0};
+        self.velocity_size=clamp(self.velocity_size,1.0);
+        self.velocity_flow=clamp(self.velocity_flow,1.0);
         self.tilt_size=clamp(self.tilt_size,1.0);
         self.tilt_roundness=clamp(self.tilt_roundness,1.0);
         self.direction_smoothing=clamp(self.direction_smoothing,1000.0);
@@ -549,6 +555,11 @@ impl PrimaryDynamics{
         self.count_jitter=clamp(self.count_jitter,1.0);
         self.scatter_count=self.scatter_count.clamp(1,16);
         self
+    }
+    fn velocity_factors(&self,speed:Option<f32>)->(f32,f32){
+        let fraction=speed.filter(|v|v.is_finite()&&*v>=0.0)
+            .map_or(0.0,|v|(v/self.velocity_reference.max(1.0)).clamp(0.0,1.0));
+        (1.0-0.9*self.velocity_size*fraction,1.0-self.velocity_flow*fraction)
     }
     fn fade_factors(&self,distance:f64)->(f32,f32){
         let progress=if self.fade_distance>0.0{(distance/f64::from(self.fade_distance)).clamp(0.0,1.0) as f32}else{0.0};
@@ -1251,7 +1262,7 @@ fn dynamic_color_preview(painter:&egui::Painter,stroke:&Stroke,brush:&RuntimeBru
     runtime_generation().hash(&mut hash);
     rgba.hash(&mut hash);stroke.base_width.to_bits().hash(&mut hash);
     for p in &stroke.points{p.x.to_bits().hash(&mut hash);p.y.to_bits().hash(&mut hash);p.pressure.to_bits().hash(&mut hash);
-        if let Some(pose)=p.pen{for v in [pose.tilt_x,pose.tilt_y,pose.rotation]{v.map(f32::to_bits).hash(&mut hash);}}}
+        if let Some(pose)=p.pen{for v in [pose.tilt_x,pose.tilt_y,pose.rotation,pose.speed_px_s]{v.map(f32::to_bits).hash(&mut hash);}}}
     let signature=hash.finish();
     let ctx=painter.ctx();
     type Cache=(u64,egui::TextureHandle,i32,i32,u32,u32,u32);
@@ -1577,6 +1588,7 @@ fn emit_primary_dynamic_stamps(stroke:&Stroke,brush:&RuntimeBrush,d:&PrimaryDyna
             pose.and_then(crate::project::PenPose::tilt_azimuth).unwrap_or(path_orientation)
         }else{path_orientation};
         let (fade_size,fade_flow)=d.fade_factors(distance);
+        let (velocity_size,velocity_flow)=d.velocity_factors(pose.and_then(|p|p.speed_px_s));
         let p=(2.0*dab.radius/stroke.base_width.max(0.001)).clamp(0.0,1.5);
         let (size_p,opacity_p)=brush.meta.pressure_curves.response(p);
         let r=(stroke.base_width*0.5*((1.0-brush.meta.size_pressure)+brush.meta.size_pressure*size_p)*brush.meta.tip_scale).max(0.25);
@@ -1600,7 +1612,7 @@ fn emit_primary_dynamic_stamps(stroke:&Stroke,brush:&RuntimeBrush,d:&PrimaryDyna
             }
             let angle=brush.meta.angle_deg.to_radians()+orientation+barrel;
             let (sin,cos)=(angle+((noise(31)*2.0-1.0)*d.angle_jitter).to_radians()).sin_cos();
-            let size=(r*fade_size*(1.0+d.tilt_size*tilt)*(1.0+(noise(67)*2.0-1.0)*d.size_jitter)).max(0.25);
+            let size=(r*fade_size*velocity_size*(1.0+d.tilt_size*tilt)*(1.0+(noise(67)*2.0-1.0)*d.size_jitter)).max(0.25);
             let idx=if brush.meta.random_tip{
                 (noise(97)*brush.tips.len() as f32).floor() as usize%brush.tips.len()
             }else{emitted%brush.tips.len()};
@@ -1608,7 +1620,7 @@ fn emit_primary_dynamic_stamps(stroke:&Stroke,brush:&RuntimeBrush,d:&PrimaryDyna
             let hw=size*tip.width as f32/max_side*if d.flip_x&&noise(79)<0.5{-1.0}else{1.0};
             let hh=size*tip.height as f32/max_side*d.roundness_factor(overall_pressure,noise(101))*(1.0-0.9*d.tilt_roundness*tilt)*
                 if d.flip_y&&noise(83)<0.5{-1.0}else{1.0};
-            let flow=brush.meta.flow*fade_flow*d.transfer_factor(opacity_response,overall_pressure,noise(103),noise(107));
+            let flow=brush.meta.flow*fade_flow*velocity_flow*d.transfer_factor(opacity_response,overall_pressure,noise(103),noise(107));
             emit(Stamp{center:[x,y],along:[cos*hw,sin*hw],across:[-sin*hh,cos*hh],flow,pressure:overall_pressure,tip_index:idx,is_dual:false});
             emitted+=1;
         }
@@ -4570,12 +4582,30 @@ mod dual_tests{
         let brush=RuntimeBrush{fixed_grain:None,dual_tip:None,meta,tips:vec![Arc::new(round_tip(24,0.9))],icon:None,hokusai:None};
         let mut stroke=dual_test_stroke();
         let mut mouse=Vec::new();emit_stamps(&stroke,&brush,None,|s|mouse.push(s));
-        for p in &mut stroke.points{p.pen=Some(crate::project::PenPose{tilt_x:Some(60.0),tilt_y:Some(0.0),rotation:Some(90.0)});}
+        for p in &mut stroke.points{p.pen=Some(crate::project::PenPose{tilt_x:Some(60.0),tilt_y:Some(0.0),rotation:Some(90.0),..Default::default()});}
         let mut pen=Vec::new();emit_stamps(&stroke,&brush,None,|s|pen.push(s));
         assert_eq!(pen.len(),mouse.len());
         assert!(pen[0].along[0].abs()<1e-5);
         assert!(pen[0].along[1]>mouse[0].along[0]);
         assert!(pen[0].across[0].abs()<mouse[0].across[1].abs());
+    }
+    #[test]
+    fn velocity_dynamics_modify_stamps_and_missing_speed_is_neutral(){
+        let mut meta=dual_test_meta(1.0);meta.dual=None;
+        meta.primary_dynamics=PrimaryDynamics{velocity_reference:1000.0,velocity_size:1.0,velocity_flow:0.5,..Default::default()};
+        let brush=RuntimeBrush{fixed_grain:None,dual_tip:None,meta,tips:vec![Arc::new(round_tip(24,0.9))],icon:None,hokusai:None};
+        let mut stroke=dual_test_stroke();
+        let collect=|stroke:&Stroke|{let mut result=Vec::new();emit_stamps(stroke,&brush,None,|s|result.push(s));result};
+        let original=collect(&stroke);
+        for p in &mut stroke.points{p.pen=Some(crate::project::PenPose{speed_px_s:Some(1000.0),..Default::default()});}
+        let fast=collect(&stroke);
+        assert_eq!(fast.len(),original.len());
+        assert!((fast[0].flow-original[0].flow*0.5).abs()<1e-5);
+        assert!(fast[0].along[0].hypot(fast[0].along[1])<original[0].along[0].hypot(original[0].along[1]));
+        let d=&brush.meta.primary_dynamics;
+        assert_eq!(d.velocity_factors(None),(1.0,1.0));
+        assert_eq!(d.velocity_factors(Some(f32::NAN)),(1.0,1.0));
+        assert_eq!(PrimaryDynamics::default().velocity_factors(Some(1000.0)),(1.0,1.0));
     }
     #[test]
     fn tilt_direction_uses_measured_azimuth_with_neutral_fallback(){
@@ -4586,7 +4616,7 @@ mod dual_tests{
         let mut first=None;emit_stamps(&stroke,&brush,None,|s|{if first.is_none(){first=Some(s);}});
         let mouse=first.unwrap();
         for p in &mut stroke.points{
-            p.pen=Some(crate::project::PenPose{tilt_x:Some(0.0),tilt_y:Some(45.0),rotation:None});
+            p.pen=Some(crate::project::PenPose{tilt_x:Some(0.0),tilt_y:Some(45.0),rotation:None,..Default::default()});
         }
         let mut first=None;emit_stamps(&stroke,&brush,None,|s|{if first.is_none(){first=Some(s);}});
         let pen=first.unwrap();

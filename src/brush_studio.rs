@@ -142,6 +142,14 @@ impl BrushStudio{
                         ui.small(tr(lang,"Requires real Windows Ink pose. Mouse and missing channels remain neutral.",
                             "يتطلب بيانات ميل ودوران حقيقية من Windows Ink. الماوس والبيانات غير المتاحة بدون تأثير."));
                     });
+                    ui.collapsing(tr(lang,"Velocity dynamics","ديناميكية سرعة الرسم"),|ui|{
+                        let d=&mut self.edited.primary_dynamics;
+                        slider(ui,&mut d.velocity_reference,1.0..=20_000.0,tr(lang,"Reference speed (px/s)","السرعة المرجعية (بكسل/ث)"));
+                        slider(ui,&mut d.velocity_size,0.0..=1.0,tr(lang,"Reduce size at speed","تقليل الحجم مع السرعة"));
+                        slider(ui,&mut d.velocity_flow,0.0..=1.0,tr(lang,"Reduce flow at speed","تقليل التدفق مع السرعة"));
+                        ui.small(tr(lang,"Based on timed canvas input batches, not hardware packet timestamps. Missing speed is neutral.",
+                            "تعتمد على توقيت دفعات الإدخال داخل اللوحة، وليس توقيت كل حزمة قلم. البيانات غير المتاحة بدون تأثير."));
+                    });
                     ui.collapsing(tr(lang,"Stroke direction and distance","اتجاه الضربة والمسافة"),|ui|{
                         let d=&mut self.edited.primary_dynamics;
                         ui.checkbox(&mut d.initial_direction,tr(lang,"Lock to initial stroke direction","ثبّت اتجاه بداية الضربة"));

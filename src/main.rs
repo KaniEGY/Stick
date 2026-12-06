@@ -2135,6 +2135,7 @@ struct StickApp {
     stabilizer_strength: f32,
     vector_stabilizer_strength: f32,
     stabilized_cursor: Option<egui::Pos2>,
+    frame_velocity:input_sampling::FrameVelocity,
     shape_drag_start: Option<egui::Pos2>,
     shape_drag_current: Option<egui::Pos2>,
     selected_stroke_indices: Vec<usize>,
@@ -2376,6 +2377,7 @@ impl StickApp {
             stabilizer_strength: 0.18,
             vector_stabilizer_strength: 0.20,
             stabilized_cursor: None,
+            frame_velocity:Default::default(),
             shape_drag_start: None,
             shape_drag_current: None,
             selected_stroke_indices: Vec::new(),
@@ -4467,6 +4469,7 @@ impl StickApp {
 
     fn finish_freehand_stroke(&mut self, endpoint: Option<egui::Pos2>, now_time: f64) {
         self.stabilized_cursor = None;
+        self.frame_velocity.reset();
         let Some(mut stroke) = self.current_stroke.take() else { return };
         if let (Some(raw), Some(last)) = (endpoint.filter(|_| !stroke.is_vector), stroke.points.last()) {
             let end = self.snap_drawing_point(egui::pos2(last.x, last.y), raw);
@@ -11779,18 +11782,29 @@ impl eframe::App for StickApp {
                         captured = on_canvas(start) && !any_modal_open;
                         previous = None;
                         self.stabilized_cursor = None;
+                        self.frame_velocity.reset();
                     }
                     if enabled && captured && pressure > 0.001 {
+                        // Measure only a fully in-canvas contact batch; crossing
+                        // the canvas boundary resets timing rather than bridging a gap.
+                        let speed=if !vector&&!contact.samples.is_empty()&&contact.samples.iter().all(|p|on_canvas(*p)){
+                            let points:Vec<_>=contact.samples.iter().map(|p|to_stage(*p)).collect();
+                            self.frame_velocity.measure(now_time,&points)
+                        }else{self.frame_velocity.reset();None};
                         for &pos in &contact.samples {
                             if on_canvas(pos) {
                                 let point = to_stage(pos);
-                                let pen=if vector{None}else{self.stylus_tracker.pose_for(pos,pixels_per_point)
-                                    .and_then(|pose|pose.document_axes(sin_r,cos_r,fh,fv))};
+                                let pen=if vector{None}else{
+                                    let mut input=self.stylus_tracker.pose_for(pos,pixels_per_point)
+                                        .and_then(|pose|pose.document_axes(sin_r,cos_r,fh,fv)).unwrap_or_default();
+                                    input.speed_px_s=speed;
+                                    input.normalized()
+                                };
                                 self.append_freehand_sample(point, previous, pressure, stabilization,pen);
                                 previous = Some(point);
                             }
                         }
-                    }
+                    }else{self.frame_velocity.reset();}
                     if contact.finished {
                         let endpoint = contact.samples.last().copied()
                             .filter(|p| pressure > 0.001 && on_canvas(*p)).map(to_stage);
