@@ -1178,6 +1178,17 @@ fn import_abr_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
 }
 
 fn parse_abr_bytes(bytes:&[u8],path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
+    if bytes.len() <= 128 * 1024 * 1024 {
+        if let Some(brushes) = crate::procraft_abr::read_brushes(bytes) {
+            let drafts:Vec<_> = brushes.into_iter().take(MAX_IMPORT_BRUSHES)
+                .filter_map(|brush| map_abr_preset(brush,path)).collect();
+            if !drafts.is_empty(){return Ok(drafts);}
+        }
+    } else {return Err("ABR exceeds the 128 MiB parser limit.".into());}
+    parse_abr_preview_fallback(bytes,path)
+}
+
+fn parse_abr_preview_fallback(bytes:&[u8],path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
     use brushkit_preview::{preview_abr,PreviewOptions,TipPreview};
     let set=preview_abr(bytes,PreviewOptions{max_cell:MAX_TIP_SIDE})
         .map_err(|e|format!("ABR: {e}"))?;
@@ -1200,6 +1211,81 @@ fn parse_abr_bytes(bytes:&[u8],path:&Path)->Result<Vec<ImportedBrushDraft>,Strin
     }
     if out.is_empty(){return Err("ABR contains no readable brush tips".into())}
     Ok(out)
+}
+
+
+fn map_abr_preset(brush:crate::procraft_abr::AbrBrush,path:&Path)->Option<ImportedBrushDraft>{
+    use crate::procraft_abr::{BY_PRESSURE,ANGLE_BY_DIRECTION};
+    let finite=|v:Option<f32>,default:f32|v.filter(|n|n.is_finite()).unwrap_or(default);
+    let native_size=brush.tip.as_ref().map(|t|t.width.max(t.height) as f32).unwrap_or(30.0);
+    let diameter=finite(brush.diameter,native_size).clamp(1.0,2000.0);
+    let roundness=finite(brush.roundness,1.0).clamp(0.05,1.0);
+    let mut tip=if let Some(t)=brush.tip {
+        if t.width==0 || t.height==0 || (t.width as usize).checked_mul(t.height as usize)?!=t.pixels.len(){return None;}
+        downsample_tip(TipMask{width:t.width,height:t.height,data:t.pixels})
+    }else{
+        // Computed round tips are real ABR descriptors, not invented fallbacks.
+        elliptical_tip(128,finite(brush.hardness,1.0).clamp(0.0,0.999),roundness,0.0)
+    };
+    // Sampled shapes can be squeezed by Photoshop's roundness setting.
+    if brush.hardness.is_none() && roundness < 0.98{
+        let gray=GrayImage::from_raw(tip.width,tip.height,tip.data)?;
+        let h=(gray.height() as f32*roundness).round().max(1.0) as u32;
+        let resized=image::imageops::resize(&gray,gray.width(),h,image::imageops::FilterType::Triangle);
+        tip=TipMask{width:resized.width(),height:resized.height(),data:resized.into_raw()};
+    }
+    if brush.flipped.0 || brush.flipped.1{
+        let gray=GrayImage::from_raw(tip.width,tip.height,tip.data)?;
+        let gray=if brush.flipped.0{image::imageops::flip_horizontal(&gray)}else{gray};
+        let gray=if brush.flipped.1{image::imageops::flip_vertical(&gray)}else{gray};
+        tip=TipMask{width:gray.width(),height:gray.height(),data:gray.into_raw()};
+    }
+    let d=brush.dynamics;
+    let size_pressure=if d.tip && d.size_control==BY_PRESSURE{1.0-d.min_diameter.clamp(0.0,1.0)}else{0.0};
+    let opacity_pressure=if d.paint && d.opacity_control==BY_PRESSURE{1.0-d.opacity_min.clamp(0.0,1.0)}else{0.0};
+    let scatter=brush.scatter.map(|s|s.amount.clamp(0.0,3.0)).unwrap_or(0.0);
+    let mut unsupported=Vec::new();
+    if brush.texture.is_some(){unsupported.push("grain texture");}
+    if brush.dual.is_some(){unsupported.push("dual brush");}
+    if brush.color.is_some(){unsupported.push("color dynamics");}
+    if brush.noise{unsupported.push("noise");}
+    if brush.blend.as_deref().is_some_and(|s|s!="Nrml"){unsupported.push("blend mode");}
+    if d.size_jitter>0.0 || d.angle_jitter>0.0 || d.roundness_jitter>0.0 || d.opacity_jitter>0.0 || d.flow_jitter>0.0 || d.flip_x || d.flip_y{unsupported.push("random dynamics");}
+    if d.paint && d.flow_control!=0{unsupported.push("flow pressure");}
+    if d.tip && (d.size_control!=0 && d.size_control!=BY_PRESSURE || d.angle_control!=0 && d.angle_control!=ANGLE_BY_DIRECTION || d.roundness_control!=0){unsupported.push("other stylus controls");}
+    if d.paint && d.opacity_control!=0 && d.opacity_control!=BY_PRESSURE{unsupported.push("other opacity controls");}
+    if brush.scatter.is_some_and(|s|s.both_axes || s.count>1 || s.count_jitter>0.0 || s.control!=0 || s.count_control!=0){unsupported.push("advanced scatter");}
+    let limitations=if unsupported.is_empty(){"No additional recognized unsupported settings.".to_owned()}else{format!("Not rendered: {}.",unsupported.join(", "))};
+    Some(ImportedBrushDraft{
+        suggested_name:if brush.name.trim().is_empty(){"ABR Brush".into()}else{brush.name},
+        source_format:"Photoshop ABR descriptor (ProCraft parser)".into(),source_path:path.to_path_buf(),
+        tips:vec![tip],icon:None,default_size:diameter,
+        spacing:finite(brush.spacing,0.10).clamp(0.02,2.0),
+        opacity:finite(d.tool_opacity,1.0).clamp(0.05,1.0),flow:finite(d.tool_flow,1.0).clamp(0.02,1.0),
+        size_pressure,opacity_pressure,angle_deg:if brush.angle.is_finite(){brush.angle.to_degrees().rem_euclid(360.0)}else{0.0},
+        follow_stroke:d.tip && d.angle_control==ANGLE_BY_DIRECTION,
+        scatter,random_tip:false,tip_scale:1.0,render_mode:CustomBrushRenderMode::Stamp,auxiliary_resource_path:None,
+        compatibility_note:format!("ABR descriptor settings mapped to Stick's stamp engine. Pressure and scattering are approximate. {limitations} Original ABR retained."),
+    })
+}
+
+#[cfg(test)]
+mod abr_mapping_tests{
+    use super::*;
+    #[test]
+    fn computed_abr_maps_descriptor_settings(){
+        use crate::procraft_abr::{AbrBrush,AbrDynamics,BY_PRESSURE,ANGLE_BY_DIRECTION};
+        let b=AbrBrush{name:"Descriptor Pen".into(),diameter:Some(80.0),spacing:Some(0.22),hardness:Some(0.8),
+            roundness:Some(0.7),angle:std::f32::consts::FRAC_PI_2,
+            dynamics:AbrDynamics{tip:true,size_control:BY_PRESSURE,min_diameter:0.25,angle_control:ANGLE_BY_DIRECTION,
+                paint:true,opacity_control:BY_PRESSURE,opacity_min:0.4,tool_flow:Some(0.6),tool_opacity:Some(0.8),..Default::default()},
+            ..Default::default()};
+        let d=map_abr_preset(b,Path::new("test.abr")).unwrap();
+        assert_eq!(d.suggested_name,"Descriptor Pen");assert_eq!(d.default_size,80.0);assert_eq!(d.spacing,0.22);
+        assert!((d.size_pressure-0.75).abs()<0.001);assert!((d.opacity_pressure-0.6).abs()<0.001);
+        assert_eq!(d.flow,0.6);assert_eq!(d.opacity,0.8);assert!(d.follow_stroke);
+        assert!((d.angle_deg-90.0).abs()<0.001);assert!(d.tips[0].data.iter().any(|&p|p>0));
+    }
 }
 
 fn import_gbr_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{

@@ -52,6 +52,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist
           Copy-Item target/release/Stick.exe dist/Stick.exe
+          Copy-Item licenses/PROCRAFT-MIT.txt dist/PROCRAFT-MIT.txt
           "${{ steps.meta.outputs.version }}.${{ github.run_number }}" | Out-File -FilePath dist/version.txt -Encoding ascii -NoNewline
 
           # The public updater downloads this compressed package instead of the
@@ -93,6 +94,7 @@ jobs:
             dist/Stick.exe
             dist/version.txt
             dist/SHA256SUMS.txt
+            dist/PROCRAFT-MIT.txt
 
       - name: Publish Direct Release
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
@@ -110,6 +112,7 @@ jobs:
             dist/update-manifest.json
             dist/version.txt
             dist/SHA256SUMS.txt
+            dist/PROCRAFT-MIT.txt
 
       - name: Verify upgrade from the published 4.1.1.432 updater
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'

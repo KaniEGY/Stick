@@ -79,3 +79,7 @@ Future work should add explicit .brush, .brushset and .brushlibrary readers only
 ## Follow-up: keyed brush adapter
 
 An independently implemented, bounded NSKeyedArchiver reader using the Rust plist crate maps embedded shape, name, author, size, spacing, opacity, flow, basic pressure and orientation into Stick's stamp engine. Supports `.brush`, `.brushset` and nested `.brushlibrary` archives with embedded shapes. Library groups are represented in names, not yet a dedicated library UI; archive order is alphabetical. Original source is retained. Stock-only resources without embedded shape are rejected; the adapter does not execute archived classes or external engines. Grain, wet mix, dual brush, arbitrary pressure curves and exact proprietary rendering are not implemented. Archive count, metadata size and cumulative expanded bytes are bounded. Synthetic keyed-archive fixture covers mapped fields and missing-shape rejection.
+
+## Follow-up: Photoshop ABR descriptors
+
+Vendored ProCraft's standalone ABR reader from commit `e2450d559a711df9ced8884bbda577d55186f2b8` under MIT, with attribution and its original parser tests, including damaged-file tests. Stick maps real sampled/computed tips, diameter, spacing, angle, roundness, fixed flips, basic pressure, tool opacity/flow and lateral scatter. Original ABR files remain available; unsupported dynamics are reported. Grain, dual masks, wet mixing, nonlinear curves, exact transfer and advanced scatter remain unsupported. Legacy preview reader remains a compatibility fallback. No ProCraft GPU code is included.

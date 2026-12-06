@@ -5,6 +5,7 @@ mod brush_engine;
 mod texture_brush;
 mod custom_brush;
 mod hokusai_engine;
+mod procraft_abr;
 mod stroke_geometry;
 mod sculpt_tools;
 mod stylus;
