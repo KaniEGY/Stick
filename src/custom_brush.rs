@@ -1293,7 +1293,7 @@ fn import_file_inner(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
         // error so the importer can ask for the actual missing tip.
         "kpp"=>return import_kpp_file(path),
         "bundle"=>import_krita_bundle(path),
-        "myb"=>import_myb_file(path),
+        "myb"=>return import_myb_file(path),
         "sut"=>import_sut_file(path),
         "sutg"=>import_sutg_file(path),
         "blend"=>import_blend_file(path),
@@ -1479,10 +1479,11 @@ fn import_zip_brush_pack(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
         if procreate && !(format.is_some() && is_shape) { continue; }
         if format.is_none() && !matches!(ext.as_str(),"gbr"|"gih"|"vbr"|"abr"|"myb") { continue; }
         const MAX_MEMBER_BYTES: u64 = 128 * 1024 * 1024;
-        if entry.size() > MAX_MEMBER_BYTES { continue; }
+        let member_limit = if ext == "myb" { crate::hokusai_engine::MAX_MYB_BYTES } else { MAX_MEMBER_BYTES };
+        if entry.size() > member_limit { continue; }
         let mut data=Vec::new();
-        entry.by_ref().take(MAX_MEMBER_BYTES + 1).read_to_end(&mut data).map_err(|e|e.to_string())?;
-        if data.len() as u64 > MAX_MEMBER_BYTES { continue; }
+        entry.by_ref().take(member_limit + 1).read_to_end(&mut data).map_err(|e|e.to_string())?;
+        if data.len() as u64 > member_limit { continue; }
         let display_name=if procreate {
             member.parent().and_then(Path::file_name).or_else(||path.file_stem())
         } else {member.file_stem()}.and_then(|s|s.to_str()).unwrap_or("Brush").to_owned();
@@ -2457,11 +2458,20 @@ fn import_krita_bundle(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
 }
 
 fn import_myb_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
-    let bytes=fs::read(path).map_err(|e|e.to_string())?;
+    let limit=crate::hokusai_engine::MAX_MYB_BYTES;
+    let file=fs::File::open(path).map_err(|e|e.to_string())?;
+    if file.metadata().map_err(|e|e.to_string())?.len()>limit {
+        return Err("MyPaint preset exceeds the 4 MiB limit.".into());
+    }
+    let mut bytes=Vec::new();
+    file.take(limit+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
     parse_myb_bytes(&bytes,path)
 }
 
 fn parse_myb_bytes(bytes:&[u8],path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
+    if bytes.len() as u64 > crate::hokusai_engine::MAX_MYB_BYTES {
+        return Err("MyPaint preset exceeds the 4 MiB limit.".into());
+    }
     let v:serde_json::Value=serde_json::from_slice(bytes).map_err(|e|format!("MyPaint .myb: {e}"))?;
     let settings=v.get("settings").filter(|s|s.is_object()).ok_or("MyPaint preset is missing its settings")?;
     let setting=|name:&str|settings.get(name);
@@ -3560,6 +3570,13 @@ mod tests {
 mod myb_zip_pack_tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn myb_import_rejects_oversized_presets_before_parsing() {
+        let bytes=vec![b' ';crate::hokusai_engine::MAX_MYB_BYTES as usize+1];
+        let result=parse_myb_bytes(&bytes,Path::new("large.myb"));
+        assert!(result.err().expect("oversized preset must fail").contains("4 MiB"));
+    }
 
     #[test]
     fn myb_inside_zip_keeps_native_hokusai_source() {

@@ -15,12 +15,14 @@ use std::io::Read;
 use std::path::Path;
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
-const MAX_MYB_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_MYB_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_STROKE_POINTS: usize = 20_000;
 const MAX_STROKE_PATH_LENGTH: f32 = 10_000.0;
 const MAX_RENDER_SIDE: u32 = 8_192;
 const MAX_RENDER_PIXELS: u64 = 16_777_216;
 const MAX_PREVIEW_CACHE_ENTRIES: usize = 12;
+// RGBA texture payload budget, not the renderer's entire process memory.
+const MAX_PREVIEW_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
 struct RenderedStroke {
     pixmap: Pixmap,
@@ -33,6 +35,7 @@ struct PreviewCache {
     signature: u64,
     texture: egui::TextureHandle,
     bounds: [f32; 4],
+    bytes: u64,
 }
 
 /// Parse a native MyPaint preset while retaining Hokusai's unknown-setting
@@ -334,6 +337,7 @@ pub fn preview(
         let cache = PreviewCache {
             signature,
             texture,
+            bytes: u64::from(rendered.pixmap.width()) * u64::from(rendered.pixmap.height()) * 4,
             bounds: [
                 rendered.origin_x,
                 rendered.origin_y,
@@ -344,7 +348,7 @@ pub fn preview(
         ctx.data_mut(|d| d.insert_temp(key, cache.clone()));
         cache
     };
-    touch_preview_cache(ctx, cache_id);
+    touch_preview_cache(ctx, cache_id, cache.bytes);
 
     let [x0, y0, x1, y1] = cache.bounds;
     let positions = [
@@ -399,16 +403,32 @@ fn stroke_signature(stroke: &Stroke, rgba: [u8; 4]) -> u64 {
     hasher.finish()
 }
 
-fn touch_preview_cache(ctx: &egui::Context, cache_id: &str) {
-    let order_id = egui::Id::new("stick_hokusai_preview_lru");
+fn update_cache_order(
+    order: &mut VecDeque<(String, u64)>,
+    cache_id: &str,
+    bytes: u64,
+) -> Vec<String> {
+    order.retain(|(id, _)| id != cache_id);
+    order.push_back((cache_id.to_owned(), bytes));
+    let mut total = order.iter().fold(0u64, |n, (_, size)| n.saturating_add(*size));
+    let mut evicted = Vec::new();
+    while order.len() > 1
+        && (order.len() > MAX_PREVIEW_CACHE_ENTRIES || total > MAX_PREVIEW_CACHE_BYTES)
+    {
+        if let Some((old, size)) = order.pop_front() {
+            total = total.saturating_sub(size);
+            evicted.push(old);
+        }
+    }
+    evicted
+}
+
+fn touch_preview_cache(ctx: &egui::Context, cache_id: &str, bytes: u64) {
+    let order_id = egui::Id::new("stick_hokusai_preview_lru_v2");
     ctx.data_mut(|data| {
-        let mut order = data.get_temp::<VecDeque<String>>(order_id).unwrap_or_default();
-        order.retain(|entry| entry != cache_id);
-        order.push_back(cache_id.to_owned());
-        while order.len() > MAX_PREVIEW_CACHE_ENTRIES {
-            if let Some(old) = order.pop_front() {
-                data.remove::<PreviewCache>(egui::Id::new(("stick_hokusai_brush_preview", old)));
-            }
+        let mut order = data.get_temp::<VecDeque<(String, u64)>>(order_id).unwrap_or_default();
+        for old in update_cache_order(&mut order, cache_id, bytes) {
+            data.remove::<PreviewCache>(egui::Id::new(("stick_hokusai_brush_preview", old)));
         }
         data.insert_temp(order_id, order);
     });
@@ -474,6 +494,28 @@ mod tests {
         let mut stroke = test_stroke();
         stroke.points[1].x = 100_000.0;
         assert!(render_stroke(&test_brush(), &stroke, [0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn preview_cache_evicts_by_bytes_and_refreshes_existing_entries() {
+        let mut order = VecDeque::new();
+        let mib = 1024 * 1024;
+        assert!(update_cache_order(&mut order, "a", 32 * mib).is_empty());
+        assert!(update_cache_order(&mut order, "b", 32 * mib).is_empty());
+        assert_eq!(update_cache_order(&mut order, "a", 48 * mib), vec!["b".to_owned()]);
+        assert_eq!(order.len(), 1);
+        assert_eq!(order[0].1, 48 * mib);
+        assert_eq!(update_cache_order(&mut order, "c", 64 * mib), vec!["a".to_owned()]);
+    }
+
+    #[test]
+    fn preview_cache_still_limits_small_entries() {
+        let mut order = VecDeque::new();
+        for i in 0..MAX_PREVIEW_CACHE_ENTRIES {
+            assert!(update_cache_order(&mut order, &i.to_string(), 4096).is_empty());
+        }
+        assert_eq!(update_cache_order(&mut order, "new", 4096), vec!["0".to_owned()]);
+        assert_eq!(order.len(), MAX_PREVIEW_CACHE_ENTRIES);
     }
 
     #[test]
