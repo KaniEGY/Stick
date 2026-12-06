@@ -705,6 +705,13 @@ pub fn load_saved_library() -> Vec<CustomBrushMeta> {
     let mut changed=false;
     for meta in &mut list {
         if meta.engine_version >= CUSTOM_BRUSH_ENGINE_VERSION { continue; }
+        // A Studio copy is an authored normalized preset, not a fresh
+        // conversion of its vendor source. Reimport would destroy its edits.
+        if meta.source_format.contains(" / Studio copy"){
+            meta.engine_version=CUSTOM_BRUSH_ENGINE_VERSION;
+            changed=true;
+            continue;
+        }
         match rebuild_saved_brush(meta) {
             Ok(true) => changed=true,
             Ok(false) => {
@@ -4248,6 +4255,51 @@ mod dual_tests{
             tip_shape:crate::project::BrushTipShape::Round}
     }
     #[test]
+    fn studio_resource_edits_are_session_owned_and_preserve_original(){
+        let mut original=dual_test_meta(1.0);
+        original.dual=None;
+        original.tip_paths=vec!["original.png".into()];
+        let mut edited=original.clone();
+        let mut resources=StudioResources::default();
+        let mask=|value|TipMask{width:2,height:1,data:vec![value,255]};
+        resources.install_mask(&mut edited,StudioResourceKind::ReplaceTip(0),mask(32)).unwrap();
+        resources.install_mask(&mut edited,StudioResourceKind::AddTip,mask(96)).unwrap();
+        resources.install_mask(&mut edited,StudioResourceKind::Grain,mask(64)).unwrap();
+        resources.install_mask(&mut edited,StudioResourceKind::Dual,mask(128)).unwrap();
+        assert_eq!(resources.masks.len(),4);
+        assert_eq!(original.tip_paths,vec!["original.png".to_owned()]);
+        assert!(original.grain.is_none()&&original.dual.is_none());
+        assert!(resources.move_tip(&mut edited,1,0));
+        let draft=studio_draft(&edited,&resources).unwrap();
+        assert_eq!(draft.tips[0].data,vec![96,255]);
+        assert_eq!(draft.tips[1].data,vec![32,255]);
+        assert_eq!(draft.grain.unwrap().mask.data,vec![64,255]);
+        assert_eq!(draft.dual.unwrap().mask.data,vec![128,255]);
+        let old=edited.grain.as_ref().unwrap().path.clone();
+        edited.grain.as_mut().unwrap().depth=0.25;
+        resources.install_mask(&mut edited,StudioResourceKind::Grain,mask(200)).unwrap();
+        assert!(!resources.masks.contains_key(&old));
+        assert_eq!(edited.grain.as_ref().unwrap().depth,0.25);
+        assert!(resources.remove_tip(&mut edited,1));
+        assert!(!resources.remove_tip(&mut edited,0));
+        resources.remove_grain(&mut edited);resources.remove_dual(&mut edited);
+        assert_eq!(resources.masks.len(),1);
+        resources.retain_used(&original);
+        assert!(resources.masks.is_empty());
+    }
+    #[test]
+    fn studio_resource_limits_reject_invalid_edits_without_mutation(){
+        let mut meta=dual_test_meta(1.0);meta.dual=None;
+        let mut resources=StudioResources::default();
+        let mask=TipMask{width:1,height:1,data:vec![255]};
+        for _ in 0..MAX_TIPS{resources.install_mask(&mut meta,StudioResourceKind::AddTip,mask.clone()).unwrap();}
+        let before=meta.clone();
+        assert!(resources.install_mask(&mut meta,StudioResourceKind::AddTip,mask.clone()).is_err());
+        assert!(resources.install_mask(&mut meta,StudioResourceKind::ReplaceTip(MAX_TIPS),mask).is_err());
+        assert!(resources.install_mask(&mut meta,StudioResourceKind::Grain,TipMask{width:0,height:1,data:vec![]}).is_err());
+        assert_eq!(meta,before);assert_eq!(resources.masks.len(),MAX_TIPS);
+    }
+    #[test]
     fn primary_dynamics_preserve_legacy_defaults_and_round_trip(){
         assert_eq!(serde_json::from_str::<PrimaryDynamics>("{}").unwrap(),PrimaryDynamics::default());
         let d=PrimaryDynamics{size_jitter:0.4,angle_jitter:45.0,scatter_count:4,count_pressure:true,flip_x:true,..Default::default()};
@@ -4607,21 +4659,105 @@ pub fn studio_supported(meta:&CustomBrushMeta)->bool{
     meta.disabled_reason.is_empty() && !Path::new(&meta.source_path).extension()
         .and_then(|e|e.to_str()).is_some_and(|e|e.eq_ignore_ascii_case("myb"))
 }
-fn studio_draft(meta:&CustomBrushMeta)->Result<ImportedBrushDraft,String>{
+/// Session-owned normalized image masks. No staging files and no writes
+/// to the original brush. Save resolves these keys into owned PNG resources.
+#[derive(Default)]
+pub struct StudioResources{
+    masks:HashMap<String,TipMask>,
+    next:u64,
+}
+#[derive(Clone,Copy)]
+pub enum StudioResourceKind{AddTip,ReplaceTip(usize),Grain,Dual}
+impl StudioResources{
+    pub fn max_tips()->usize{MAX_TIPS}
+    fn read(&self,path:&str)->Option<TipMask>{
+        if path.starts_with("studio-resource:"){self.masks.get(path).cloned()}
+        else{load_tip(Path::new(path))}
+    }
+    pub fn retain_used(&mut self,meta:&CustomBrushMeta){
+        self.masks.retain(|key,_|meta.tip_paths.contains(key)||
+            meta.grain.as_ref().is_some_and(|g|g.path==*key)||
+            meta.dual.as_ref().is_some_and(|d|d.path==*key));
+    }
+    pub fn import(&mut self,meta:&mut CustomBrushMeta,kind:StudioResourceKind,path:&Path)->Result<(),String>{
+        let ext=path.extension().and_then(|e|e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if tip_image_format(&ext).is_none(){return Err("Unsupported image format".into());}
+        // Read at most the limit plus one byte, even if the file changes
+        // after selection. Use the same dimension/decoder limits as import.
+        let mut bytes=Vec::new();
+        fs::File::open(path).map_err(|e|e.to_string())?.take(64*1024*1024+1)
+            .read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+        let image=decode_brush_bytes(&bytes)?;
+        let mask=if matches!(kind,StudioResourceKind::Grain){
+            let gray=image.to_luma8();
+            downsample_tip(TipMask{width:gray.width(),height:gray.height(),data:gray.into_raw()})
+        }else{tip_from_image(&image)};
+        self.install_mask(meta,kind,mask)
+    }
+    fn install_mask(&mut self,meta:&mut CustomBrushMeta,kind:StudioResourceKind,mask:TipMask)->Result<(),String>{
+        if !grain_mask_valid(&mask){return Err("Invalid brush resource".into());}
+        match kind{
+            StudioResourceKind::AddTip if meta.tip_paths.len()>=MAX_TIPS=>return Err("Maximum 32 brush tips".into()),
+            StudioResourceKind::ReplaceTip(i) if i>=meta.tip_paths.len()=>return Err("Select a valid tip".into()),
+            _=>{}
+        }
+        self.next=self.next.checked_add(1).ok_or("Resource counter exhausted")?;
+        let key=format!("studio-resource:{}",self.next);
+        match kind{
+            StudioResourceKind::AddTip=>{meta.tip_paths.push(key.clone());meta.icon_path.clear();}
+            StudioResourceKind::ReplaceTip(i)=>{meta.tip_paths[i]=key.clone();meta.icon_path.clear();}
+            StudioResourceKind::Grain=>{
+                if let Some(g)=&mut meta.grain{g.path=key.clone();}
+                else{meta.grain=Some(GrainMeta{dynamics:GrainDynamics::default(),canvas_fixed:false,
+                    path:key.clone(),scale:1.0,depth:1.0,invert:false});}
+            }
+            StudioResourceKind::Dual=>{
+                if let Some(d)=&mut meta.dual{d.path=key.clone();}
+                else{meta.dual=Some(DualMeta{independent:false,spacing:1.0,scatter:0.0,scatter_count:1,
+                    count_jitter:0.0,scatter_both_axes:false,scatter_pressure:false,count_pressure:false,
+                    size_jitter:0.0,flip_x:false,flip_y:false,follow_stroke:false,angle_jitter:0.0,
+                    path:key.clone(),scale:1.0,angle_deg:0.0,strength:1.0,source_mode:"Mltp".into()});}
+            }
+        }
+        self.masks.insert(key,mask);
+        self.retain_used(meta);
+        Ok(())
+    }
+    pub fn remove_tip(&mut self,meta:&mut CustomBrushMeta,index:usize)->bool{
+        if meta.tip_paths.len()<=1||index>=meta.tip_paths.len(){return false;}
+        meta.tip_paths.remove(index);
+        meta.icon_path.clear();
+        self.retain_used(meta);
+        true
+    }
+    pub fn move_tip(&mut self,meta:&mut CustomBrushMeta,from:usize,to:usize)->bool{
+        if from>=meta.tip_paths.len()||to>=meta.tip_paths.len()||from==to{return false;}
+        meta.tip_paths.swap(from,to);
+        meta.icon_path.clear();
+        true
+    }
+    pub fn remove_grain(&mut self,meta:&mut CustomBrushMeta){meta.grain=None;self.retain_used(meta);}
+    pub fn remove_dual(&mut self,meta:&mut CustomBrushMeta){meta.dual=None;self.retain_used(meta);}
+    pub fn tip_name(&self,path:&str)->String{
+        if let Some(mask)=self.masks.get(path){format!("New image · {} × {}",mask.width,mask.height)}
+        else{Path::new(path).file_name().and_then(|n|n.to_str()).unwrap_or("Tip").to_owned()}
+    }
+}
+fn studio_draft(meta:&CustomBrushMeta,resources:&StudioResources)->Result<ImportedBrushDraft,String>{
     if !studio_supported(meta){return Err("Native MyPaint editing is not yet supported.".into());}
     let mut tips=Vec::new();
     for path in meta.tip_paths.iter().take(MAX_TIPS){
-        let tip=load_tip(Path::new(path)).ok_or("Brush tip missing")?;
+        let tip=resources.read(path).ok_or("Brush tip missing")?;
         if !grain_mask_valid(&tip){return Err("Invalid brush tip".into());}
         tips.push(tip);
     }
     if tips.is_empty(){return Err("No brush tips".into());}
     let grain=if let Some(g)=&meta.grain{
-        let mask=load_tip(Path::new(&g.path)).ok_or("Grain resource missing")?;
+        let mask=resources.read(&g.path).ok_or("Grain resource missing")?;
         Some(grain_from_meta(mask,g).ok_or("Invalid grain resource")?)
     }else{None};
     let dual=if let Some(d)=&meta.dual{
-        let mask=load_tip(Path::new(&d.path)).ok_or("Secondary tip missing")?;
+        let mask=resources.read(&d.path).ok_or("Secondary tip missing")?;
         let mut draft=dual_from_mask(mask,d.scale,d.angle_deg,d.strength,d.source_mode.clone()).ok_or("Invalid secondary resource")?;
         draft.independent=d.independent;draft.spacing=d.spacing.clamp(0.1,4.0);draft.scatter=d.scatter.clamp(0.0,3.0);
         draft.scatter_count=d.scatter_count.clamp(1,16);draft.count_jitter=d.count_jitter.clamp(0.0,1.0);
@@ -4644,8 +4780,8 @@ fn studio_draft(meta:&CustomBrushMeta)->Result<ImportedBrushDraft,String>{
         auxiliary_resource_path:None,compatibility_note:format!("Studio copy. {}",meta.compatibility_note),
     })
 }
-pub fn save_studio_copy(meta:&CustomBrushMeta,library:&[CustomBrushMeta])->Result<CustomBrushMeta,String>{
-    let draft=studio_draft(meta)?;
+pub fn save_studio_copy(meta:&CustomBrushMeta,resources:&StudioResources,library:&[CustomBrushMeta])->Result<CustomBrushMeta,String>{
+    let draft=studio_draft(meta,resources)?;
     let installed=install_draft(&draft,&meta.name,None)?;
     let mut updated=library.to_vec();updated.push(installed.clone());
     if let Err(e)=save_library(&updated){
@@ -4656,18 +4792,18 @@ pub fn save_studio_copy(meta:&CustomBrushMeta,library:&[CustomBrushMeta])->Resul
 }
 /// Fixed pressure-ramp sample on a small local surface, with no runtime
 /// registration or edits to the original preset.
-pub fn studio_sample_color(meta:&CustomBrushMeta,rgb:[u8;3])->Result<egui::ColorImage,String>{
+pub fn studio_sample_color(meta:&CustomBrushMeta,resources:&StudioResources,rgb:[u8;3])->Result<egui::ColorImage,String>{
     let points=(0..=48).map(|i|{
         let t=i as f32/48.0;
         crate::project::StrokePoint{x:40.0+280.0*t,y:84.0+(t*std::f32::consts::TAU).sin()*23.0,
             pressure:0.15+0.85*(t*std::f32::consts::PI).sin()}
     }).collect();
-    studio_freehand(meta,&[points],rgb)
+    studio_freehand(meta,resources,&[points],rgb)
 }
 /// Small dry test surface. No project mutation or runtime registration.
-pub fn studio_freehand(meta:&CustomBrushMeta,paths:&[Vec<crate::project::StrokePoint>],rgb:[u8;3])->Result<egui::ColorImage,String>{
+pub fn studio_freehand(meta:&CustomBrushMeta,resources:&StudioResources,paths:&[Vec<crate::project::StrokePoint>],rgb:[u8;3])->Result<egui::ColorImage,String>{
     if paths.len()>4||paths.iter().any(|p|p.len()>96){return Err("Too many preview points".into());}
-    let draft=studio_draft(meta)?;
+    let draft=studio_draft(meta,resources)?;
     let mut tips=draft.tips;
     let fixed_grain=draft.grain.and_then(|grain|prepare_grain(grain,&mut tips));
     for tip in &mut tips{

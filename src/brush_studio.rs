@@ -18,6 +18,9 @@ const MAX_TEST_POINTS:usize=96;
 pub struct BrushStudio{
     original:CustomBrushMeta,
     pub edited:CustomBrushMeta,
+    pub resources:custom_brush::StudioResources,
+    selected_tip:usize,
+    resource_error:String,
     texture:Option<egui::TextureHandle>,
     last_preview:Option<CustomBrushMeta>,
     error:String,
@@ -31,8 +34,16 @@ pub struct BrushStudio{
 impl BrushStudio{
     pub fn new(meta:&CustomBrushMeta)->Self{
         let mut edited=meta.clone();edited.name=format!("{} Copy",meta.name);
-        Self{original:meta.clone(),edited,texture:None,last_preview:None,error:String::new(),
+        Self{original:meta.clone(),edited,resources:Default::default(),selected_tip:0,resource_error:String::new(),texture:None,last_preview:None,error:String::new(),
             freehand:false,paths:Vec::new(),test_pressure:0.7,test_color:egui::Color32::from_rgb(30,95,210),preview_dirty:true,last_render:-1.0}
+    }
+    fn choose_resource(&mut self,kind:custom_brush::StudioResourceKind)->bool{
+        let Some(path)=rfd::FileDialog::new().add_filter("Brush image",&["png","jpg","jpeg","webp","bmp","tif","tiff","gif","tga","pgm","ppm","pbm"]).pick_file()
+            else{return false;};
+        match self.resources.import(&mut self.edited,kind,&path){
+            Ok(())=>{self.resource_error.clear();self.preview_dirty=true;true}
+            Err(e)=>{self.resource_error=e;false}
+        }
     }
     pub fn show(&mut self,ctx:&egui::Context,lang:AppLang)->(bool,bool){
         let mut open=true;let mut save=false;let mut cancel=false;
@@ -44,6 +55,54 @@ impl BrushStudio{
                     ui.label(tr(lang,"Save as a new brush. Existing drawings stay unchanged.","احفظ كفرشة جديدة. الرسومات القديمة مش هتتغير."));
                     ui.label(tr(lang,"Name","الاسم"));ui.text_edit_singleline(&mut self.edited.name);
                     ui.separator();
+                    ui.collapsing(tr(lang,"Brush resources","موارد الفرشة"),|ui|{
+                        use custom_brush::StudioResourceKind as K;
+                        let count=self.edited.tip_paths.len();
+                        self.selected_tip=self.selected_tip.min(count.saturating_sub(1));
+                        ui.label(format!("{} {}/{}",tr(lang,"Primary tips","رؤوس الفرشة"),count,custom_brush::StudioResources::max_tips()));
+                        egui::ComboBox::from_id_salt("studio_resource_tip")
+                            .selected_text(self.edited.tip_paths.get(self.selected_tip).map(|p|self.resources.tip_name(p)).unwrap_or_default())
+                            .show_ui(ui,|ui|{
+                                for (i,path) in self.edited.tip_paths.iter().enumerate(){
+                                    ui.selectable_value(&mut self.selected_tip,i,format!("{}: {}",i+1,self.resources.tip_name(path)));
+                                }
+                            });
+                        ui.horizontal_wrapped(|ui|{
+                            if ui.add_enabled(count<custom_brush::StudioResources::max_tips(),egui::Button::new(tr(lang,"Add image","إضافة صورة"))).clicked(){
+                                if self.choose_resource(K::AddTip){self.selected_tip=self.edited.tip_paths.len()-1;}
+                            }
+                            if ui.add_enabled(count>0,egui::Button::new(tr(lang,"Replace","استبدال"))).clicked(){
+                                self.choose_resource(K::ReplaceTip(self.selected_tip));
+                            }
+                            if ui.add_enabled(count>1,egui::Button::new(tr(lang,"Remove","حذف"))).clicked(){
+                                self.resources.remove_tip(&mut self.edited,self.selected_tip);
+                                self.selected_tip=self.selected_tip.min(self.edited.tip_paths.len().saturating_sub(1));
+                            }
+                            if ui.add_enabled(self.selected_tip>0,egui::Button::new("↑")).clicked(){
+                                if self.resources.move_tip(&mut self.edited,self.selected_tip,self.selected_tip-1){self.selected_tip-=1;}
+                            }
+                            if ui.add_enabled(self.selected_tip+1<count,egui::Button::new("↓")).clicked(){
+                                if self.resources.move_tip(&mut self.edited,self.selected_tip,self.selected_tip+1){self.selected_tip+=1;}
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui|{
+                            ui.label(tr(lang,"Grain","الخامة"));
+                            if ui.button(tr(lang,"Add / replace","إضافة / استبدال")).clicked(){self.choose_resource(K::Grain);}
+                            if ui.add_enabled(self.edited.grain.is_some(),egui::Button::new(tr(lang,"Remove","حذف"))).clicked(){
+                                self.resources.remove_grain(&mut self.edited);
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui|{
+                            ui.label(tr(lang,"Secondary tip","الرأس الثاني"));
+                            if ui.button(tr(lang,"Add / replace","إضافة / استبدال")).clicked(){self.choose_resource(K::Dual);}
+                            if ui.add_enabled(self.edited.dual.is_some(),egui::Button::new(tr(lang,"Remove","حذف"))).clicked(){
+                                self.resources.remove_dual(&mut self.edited);
+                            }
+                        });
+                        ui.small(tr(lang,"Transparent images use alpha; opaque tip images use dark areas as ink. Grain uses grayscale brightness. Max normalized side: 512 px.",
+                            "الصور الشفافة تستخدم الشفافية، والصور المعتمة تستخدم المناطق الداكنة كحبر. الخامة تستخدم السطوع الرمادي. أقصى ضلع بعد التحويل 512 بكسل."));
+                        if !self.resource_error.is_empty(){ui.colored_label(egui::Color32::LIGHT_RED,&self.resource_error);}
+                    });
                     ui.collapsing(tr(lang,"Stroke and shape","الضربة والشكل"),|ui|{
                         let m=&mut self.edited;
                         slider(ui,&mut m.default_size,1.0..=120.0,tr(lang,"Size","الحجم"));
@@ -105,7 +164,7 @@ impl BrushStudio{
                                 (G::HardLight,"Hard Light","ضوء قوي"),(G::ColorBurn,"Color Burn","حرق لوني"),
                                 (G::Difference,"Difference","اختلاف")];
                             let selected=modes.iter().find(|(mode,_,_)|*mode==g.dynamics.blend_mode)
-                                .map(|(_,en,ar)|tr(lang,*en,*ar)).unwrap_or("Multiply");
+                                .map(|(_,en,ar)|tr(lang,*en,*ar)).unwrap_or_else(||tr(lang,"Multiply","ضرب"));
                             egui::ComboBox::from_label(tr(lang,"Texture blend","دمج الخامة"))
                                 .selected_text(selected).show_ui(ui,|ui|{
                                     for (mode,en,ar) in modes{
@@ -200,8 +259,8 @@ impl BrushStudio{
                     if self.preview_dirty && (!response.dragged()||now-self.last_render>=0.05){
                         self.last_preview=Some(self.edited.clone());self.last_render=now;self.preview_dirty=false;
                         let rgb=[self.test_color.r(),self.test_color.g(),self.test_color.b()];
-                        let result=if self.freehand{custom_brush::studio_freehand(&self.edited,&self.paths,rgb)}
-                            else{custom_brush::studio_sample_color(&self.edited,rgb)};
+                        let result=if self.freehand{custom_brush::studio_freehand(&self.edited,&self.resources,&self.paths,rgb)}
+                            else{custom_brush::studio_sample_color(&self.edited,&self.resources,rgb)};
                         match result{
                             Ok(image)=>{
                                 if let Some(tex)=&mut self.texture{tex.set(image,egui::TextureOptions::LINEAR);}
@@ -220,6 +279,7 @@ impl BrushStudio{
                     ui.horizontal_wrapped(|ui|{
                         if ui.button(tr(lang,"Reset","إعادة ضبط")).clicked(){
                             let name=self.edited.name.clone();self.edited=self.original.clone();self.edited.name=name;
+                            self.resources.retain_used(&self.edited);self.selected_tip=0;self.resource_error.clear();self.preview_dirty=true;
                         }
                         if ui.add_enabled(!self.edited.name.trim().is_empty()&&self.error.is_empty(),
                             egui::Button::new(tr(lang,"Save as new brush","احفظ فرشة جديدة"))).clicked(){save=true;}

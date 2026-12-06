@@ -12898,7 +12898,7 @@ impl eframe::App for StickApp {
         if let Some(mut studio)=self.brush_studio.take(){
             let (save,close)=studio.show(ctx,lang);
             if save{
-                match custom_brush::save_studio_copy(&studio.edited,&self.custom_brushes){
+                match custom_brush::save_studio_copy(&studio.edited,&studio.resources,&self.custom_brushes){
                     Ok(meta)=>{
                         self.active_custom_brush=Some(meta.id.clone());self.active_krita_brush=KritaBrushPreset::GPenInk;
                         self.brush_size=meta.default_size.clamp(1.0,120.0);self.brush_opacity=meta.opacity;
