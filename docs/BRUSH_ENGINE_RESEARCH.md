@@ -19,7 +19,8 @@ Stick uses the memory-tiled backend and its existing tiny-skia renderer. The ada
 
 Current integration:
 - MyPaint .myb files are parsed by Hokusai and rendered dynamically in both canvas preview and raster export.
-- Pressure mappings, hardness, spacing, shape, scatter, smudge settings and supported libmypaint dynamics remain part of the preset rather than being reduced to one static stamp.
+- Pressure mappings, hardness, spacing, shape, scatter and supported libmypaint dynamics remain part of the preset rather than being reduced to one static stamp.
+- Presets that require background-aware smudge sampling deliberately use the existing raster fallback for now; rendering each stroke onto an isolated transparent surface would otherwise produce incorrect smudge results.
 - Existing importers still create a raster preview tip, which is retained as a safe fallback if a preset cannot be parsed or exceeds the renderer's safety limits.
 - Stick's current StrokePoint stores position and pressure only. Hokusai speed is therefore estimated from sampled point distance; stylus tilt and exact event timestamps are not yet persisted.
 - Hokusai's upstream notes that its legacy stroke_to path does not yet provide full parity for the spectral pigment-mixing paint mode. Do not advertise all MyPaint wet-pigment presets as perfectly identical to MyPaint.
@@ -59,9 +60,11 @@ What not to transplant now:
 | Krita .kpp / .bundle | Existing parser and resource resolution; some brush engines remain partial |
 | Clip Studio .sut / .sutg | Existing importer; unsupported vendor dynamics must be reported |
 | GIMP .gbr / .gih / .vbr | Existing native tip and generated-brush importers |
+| ProCraft .brush / .brushset | Current ZIP/embedded-tip recovery only; native dynamics and resource metadata are not yet preserved |
+| ProCraft .brushlibrary | Not yet supported as a native library container |
 | PNG and other image tips | Raster stamp brushes |
 
-Future work should add explicit .brush, .brushset and .brushlibrary readers only after their archive/resource semantics and licensing are tested. A successful file selection must never silently turn an unsupported preset into a generic round brush.
+Future work should add explicit .brush, .brushset and .brushlibrary readers only after their archive/resource semantics and licensing are tested. The current .brush/.brushset route is a recovery importer, not a ProCraft-native parser. A successful file selection must never silently turn an unsupported preset into a generic round brush.
 
 ## Validation gates
 

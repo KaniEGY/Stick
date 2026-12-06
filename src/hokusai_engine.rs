@@ -17,6 +17,7 @@ use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
 const MAX_MYB_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_STROKE_POINTS: usize = 20_000;
+const MAX_STROKE_PATH_LENGTH: f32 = 10_000.0;
 const MAX_RENDER_SIDE: u32 = 8_192;
 const MAX_RENDER_PIXELS: u64 = 16_777_216;
 const MAX_PREVIEW_CACHE_ENTRIES: usize = 12;
@@ -87,8 +88,8 @@ fn sanitize_brush(brush: &mut Brush) -> Result<(), String> {
     // This keeps malformed .myb values from creating unbounded dab loops or
     // enormous off-canvas stamps while preserving ordinary presets.
     clamp_setting(brush, BrushSetting::Radius, -3.0, 7.0);
-    clamp_setting(brush, BrushSetting::DabsPerActualRadius, 0.0, 16.0);
-    clamp_setting(brush, BrushSetting::DabsPerBasicRadius, 0.0, 16.0);
+    clamp_setting(brush, BrushSetting::DabsPerActualRadius, 0.0, 8.0);
+    clamp_setting(brush, BrushSetting::DabsPerBasicRadius, 0.0, 8.0);
     clamp_setting(brush, BrushSetting::DabsPerSecond, 0.0, 600.0);
     clamp_setting(brush, BrushSetting::RadiusByRandom, 0.0, 2.0);
     clamp_setting(brush, BrushSetting::OffsetByRandom, 0.0, 4.0);
@@ -102,6 +103,12 @@ fn sanitize_brush(brush: &mut Brush) -> Result<(), String> {
     clamp_setting(brush, BrushSetting::Smudge, 0.0, 1.0);
     clamp_setting(brush, BrushSetting::EllipticalDabRatio, 0.0, 1.0);
     Ok(())
+}
+
+fn setting_can_activate(brush: &Brush, setting: BrushSetting) -> bool {
+    let value = brush.get(setting);
+    value.base_value > 0.01
+        || value.inputs.iter().any(|mapping| mapping.points.iter().any(|(_, y)| *y > 0.01))
 }
 
 fn clamp_setting(brush: &mut Brush, setting: BrushSetting, min: f32, max: f32) {
@@ -131,8 +138,18 @@ fn render_stroke(preset: &Brush, stroke: &Stroke, rgb: [u8; 3]) -> Result<Render
         return Err("The brush stroke contains invalid coordinates or pressure.".into());
     }
 
+    let path_length: f32 = stroke.points.windows(2)
+        .map(|pair| (pair[1].x - pair[0].x).hypot(pair[1].y - pair[0].y))
+        .sum();
+    if !path_length.is_finite() || path_length > MAX_STROKE_PATH_LENGTH {
+        return Err("The MyPaint stroke exceeds the 10,000-pixel path budget.".into());
+    }
+
     let mut brush = preset.clone();
     sanitize_brush(&mut brush)?;
+    if setting_can_activate(&brush, BrushSetting::Smudge) {
+        return Err("This MyPaint preset requires canvas-aware smudge sampling; using the raster fallback.".into());
+    }
     let hsv = hokusai::color::rgb_to_hsv(
         rgb[0] as f32 / 255.0,
         rgb[1] as f32 / 255.0,
@@ -422,6 +439,13 @@ mod tests {
     fn renders_mypaint_brush_to_transparent_pixels() {
         let rendered = render_stroke(&test_brush(), &test_stroke(), [30, 120, 230]).unwrap();
         assert!(rendered.pixmap.data().chunks_exact(4).any(|px| px[3] > 0));
+    }
+
+    #[test]
+    fn smudge_presets_fall_back_until_canvas_sampling_is_available() {
+        let mut brush = test_brush();
+        brush.get_mut(BrushSetting::Smudge).base_value = 0.5;
+        assert!(render_stroke(&brush, &test_stroke(), [0, 0, 0]).is_err());
     }
 
     #[test]
