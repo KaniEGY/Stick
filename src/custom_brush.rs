@@ -211,6 +211,8 @@ impl PressureCurves{
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct CustomBrushMeta {
     #[serde(default)]
+    pub wet_mix:f32,
+    #[serde(default)]
     pub dual:Option<DualMeta>,
     #[serde(default)]
     pub grain:Option<GrainMeta>,
@@ -247,6 +249,7 @@ pub struct CustomBrushMeta {
 
 #[derive(Clone, Debug)]
 pub struct ImportedBrushDraft {
+    pub wet_mix:f32,
     pub dual:Option<DualDraft>,
     pub grain:Option<GrainDraft>,
     pub pressure_curves: PressureCurves,
@@ -403,6 +406,7 @@ fn rebuild_saved_brush(meta:&mut CustomBrushMeta)->Result<bool,String>{
 
     meta.grain=save_grain(draft.grain.as_ref(),&dir)?;
     meta.dual=save_dual(draft.dual.as_ref(),&dir)?;
+    meta.wet_mix=draft.wet_mix.clamp(0.0,1.0);
     meta.tip_paths=tip_paths;
     meta.source_format=draft.source_format;
     meta.default_size=draft.default_size.clamp(1.0,2000.0);
@@ -505,6 +509,7 @@ pub fn install_draft(
     }
 
     let meta = CustomBrushMeta {
+        wet_mix:draft.wet_mix.clamp(0.0,1.0),
         dual:save_dual(draft.dual.as_ref(),&dir)?,
         grain:save_grain(draft.grain.as_ref(),&dir)?,
         pressure_curves:draft.pressure_curves.clone().normalized(),
@@ -961,6 +966,7 @@ fn import_embedded_png_pack(path:&Path,label:&str)->Result<Vec<ImportedBrushDraf
         if img.width()<8 || img.height()<8 {continue}
         let tip=tip_from_image(&img);
         out.push(ImportedBrushDraft{
+        wet_mix:0.0,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -981,6 +987,7 @@ fn import_image(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
     let img=decode_brush_path(path)?;
     let tip=tip_from_image(&img);
     Ok(vec![ImportedBrushDraft{
+        wet_mix:0.0,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -1033,6 +1040,7 @@ fn parse_vbr_text(text:&str,path:&Path)->Result<ImportedBrushDraft,String>{
         _=>round_tip(128,hardness),
     };
     Ok(ImportedBrushDraft{
+        wet_mix:0.0,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -1114,6 +1122,7 @@ fn import_zip_brush_pack(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
         if ext=="gbr" {
             if let Ok((name,tip,spacing,_))=parse_gbr(&data,0) {
                 out.push(ImportedBrushDraft{
+        wet_mix:0.0,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -1158,6 +1167,7 @@ fn import_zip_brush_pack(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
                         data:mask.pixels().map(|p|((u16::from(p[0])*u16::from(p[1])+127)/255) as u8).collect() })
                 } else {tip_from_image(&img)};
                 out.push(ImportedBrushDraft{
+        wet_mix:0.0,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -1338,6 +1348,7 @@ fn keyed_draft<R:Read+std::io::Seek>(zip:&mut zip::ZipArchive<R>,prefix:&str,sou
     let icon=keyed_member(zip,&format!("{prefix}QuickLook/Thumbnail.png"),MAX_KEYED_IMAGE,budget)?
         .and_then(|b|decode_brush_bytes(&b).ok()).map(icon_from_image);
     Ok(ImportedBrushDraft{
+        wet_mix:p.number("dynamicsMix").unwrap_or(0.0).clamp(0.0,1.0),
         dual,
         grain,
         pressure_curves:PressureCurves{overall:p.curve("dynamicsPressureOverall"),size:p.curve("dynamicsPressureSizeCurve"),opacity:p.curve("dynamicsPressureOpacityCurve")},
@@ -1351,7 +1362,7 @@ fn keyed_draft<R:Read+std::io::Seek>(zip:&mut zip::ZipArchive<R>,prefix:&str,sou
         follow_stroke:p.number("shapeRollMode").unwrap_or(0.0)>=0.5,
         scatter:p.number("plotJitter").unwrap_or(0.0).clamp(0.0,3.0),
         random_tip:false,tip_scale:1.0,render_mode:CustomBrushRenderMode::Stamp,auxiliary_resource_path:None,
-        compatibility_note:format!("Author: {author}. Embedded shape and supported scalar settings imported. Size, spacing, pressure and jitter are approximate; valid overall/size/opacity pressure curves are interpolated; {grain_note} {dual_note} Canvas-fixed grain, wet mix, independent dual strokes and external engines are not rendered by this adapter. Original source retained."),
+        compatibility_note:format!("Author: {author}. Embedded shape and supported scalar settings imported. Size, spacing, pressure and jitter are approximate; valid overall/size/opacity pressure curves are interpolated; {grain_note} {dual_note} Wet dilution uses an approximate layer-color pickup on stroke release; canvas-fixed grain, independent dual strokes and external engines are not rendered by this adapter. Original source retained."),
     })
 }
 
@@ -1460,6 +1471,7 @@ fn parse_abr_preview_fallback(bytes:&[u8],path:&Path)->Result<Vec<ImportedBrushD
     for entry in set.entries.into_iter().take(MAX_IMPORT_BRUSHES) {
         if let TipPreview::Available(bitmap)=entry.tip {
             out.push(ImportedBrushDraft{
+        wet_mix:0.0,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -1539,6 +1551,7 @@ fn map_abr_preset(brush:crate::procraft_abr::AbrBrush,path:&Path)->Option<Import
     if brush.scatter.is_some_and(|s|s.both_axes || s.count>1 || s.count_jitter>0.0 || s.control!=0 || s.count_control!=0){unsupported.push("advanced scatter");}
     let limitations=if unsupported.is_empty(){"No additional recognized unsupported settings.".to_owned()}else{format!("Not rendered: {}.",unsupported.join(", "))};
     Some(ImportedBrushDraft{
+        wet_mix:0.0,
         dual,
         grain,
         pressure_curves:PressureCurves::default(),
@@ -1577,6 +1590,7 @@ fn import_gbr_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
     let data=fs::read(path).map_err(|e|e.to_string())?;
     let (name,tip,spacing,_)=parse_gbr(&data,0)?;
     Ok(vec![ImportedBrushDraft{
+        wet_mix:0.0,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -1615,6 +1629,7 @@ fn parse_gih_bytes(data:&[u8],path:&Path)->Result<Vec<ImportedBrushDraft>,String
     }
     if tips.is_empty(){return Err("GIH contains no readable tips".into())}
     Ok(vec![ImportedBrushDraft{
+        wet_mix:0.0,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -1937,6 +1952,7 @@ Stick refused the old round-tip fallback because it changes the brush."
     };
 
     Ok(ImportedBrushDraft{
+        wet_mix:0.0,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -2034,6 +2050,7 @@ fn parse_myb_bytes(bytes:&[u8],path:&Path)->Result<Vec<ImportedBrushDraft>,Strin
         round_tip(128,hardness)
     };
     Ok(vec![ImportedBrushDraft{
+        wet_mix:if base("eraser",0.0)>0.01 || base("lock_alpha",0.0)>0.01 {0.0}else{base("smudge",0.0).clamp(0.0,1.0)},
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -2141,6 +2158,7 @@ fn import_sut_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
     }
 
     Ok(vec![ImportedBrushDraft{
+        wet_mix:0.0,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -2460,6 +2478,7 @@ fn import_blend_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
             };
 
             out.push(ImportedBrushDraft{
+        wet_mix:0.0,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -2978,6 +2997,7 @@ mod tests {
     #[test]
     fn imported_krita_ten_percent_spacing_is_dense_not_beads() {
         let meta=CustomBrushMeta{
+        wet_mix:0.0,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -3040,6 +3060,7 @@ mod tests {
     #[test]
     fn continuous_external_brush_preserves_vendor_spacing_at_large_sizes() {
         let meta=CustomBrushMeta{
+        wet_mix:0.0,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -3234,5 +3255,126 @@ mod dual_tests{
     fn old_metadata_defaults_dual_to_none_and_new_metadata_round_trips(){
         let d=DualMeta{path:"dual_tip.png".into(),scale:0.5,angle_deg:90.0,strength:0.8,source_mode:"Mltp".into()};
         assert_eq!(serde_json::from_str::<DualMeta>(&serde_json::to_string(&d).unwrap()).unwrap(),d);
+    }
+}
+
+
+/// Approximate wet pickup baked on release; live dragging uses stamp preview.
+pub fn wet_mix_for_stroke(stroke:&Stroke)->bool{
+    let Some(id)=stroke_custom_id(stroke) else{return false;};
+    runtime().read().ok().and_then(|m|m.get(id).map(|b|b.meta.wet_mix.is_finite() && b.meta.wet_mix>0.01)).unwrap_or(false)
+}
+const MAX_WET_PIXELS:u64=4*1024*1024;
+const MAX_WET_WORK:u64=24*1024*1024;
+fn pickup_color(back:&Pixmap,x:f32,y:f32)->Option<[f32;3]>{
+    let mut accum=[0.0f32;3];let mut weight=0.0;
+    for dy in -1..=1{for dx in -1..=1{
+        let px=x.floor() as i32+dx;let py=y.floor() as i32+dy;
+        if px<0||py<0||px>=back.width() as i32||py>=back.height() as i32{continue;}
+        let i=(py as usize*back.width() as usize+px as usize)*4;
+        let p=&back.data()[i..i+4];
+        for k in 0..3{accum[k]+=p[k] as f32;}
+        weight+=p[3] as f32;
+    }}
+    if weight<1.0{return None;}
+    Some(accum.map(|x|(x/weight).clamp(0.0,1.0)))
+}
+fn mix_rgb(a:[f32;3],b:[f32;3],amount:f32)->[f32;3]{
+    std::array::from_fn(|i|a[i]+(b[i]-a[i])*amount)
+}
+fn over_pixel(pixel:&mut [u8],rgb:[f32;3],alpha:f32){
+    let keep=1.0-alpha;
+    for i in 0..3{pixel[i]=(rgb[i]*255.0*alpha+pixel[i] as f32*keep).round().clamp(0.0,255.0) as u8;}
+    pixel[3]=(255.0*alpha+pixel[3] as f32*keep).round().clamp(0.0,255.0) as u8;
+}
+pub fn wet_mix_patch(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32)->Result<Stroke,String>{
+    let id=stroke_custom_id(stroke).ok_or("Missing wet brush")?;
+    // Clone before replaying: export also takes the runtime lock.
+    let brush=runtime().read().ok().and_then(|m|m.get(id).cloned()).ok_or("Wet brush unavailable")?;
+    let amount=brush.meta.wet_mix.clamp(0.0,1.0);
+    if !amount.is_finite()||amount<=0.01||brush.tips.is_empty(){return Err("No wet brush coverage".into());}
+    if stroke.points.is_empty()||stroke.points.len()>20_000||!stroke.base_width.is_finite()||
+        !(0.25..=2000.0).contains(&stroke.base_width)||
+        stroke.points.iter().any(|p|!p.x.is_finite()||!p.y.is_finite()||!p.pressure.is_finite()||p.x.abs()>1e6||p.y.abs()>1e6){
+        return Err("Invalid wet stroke".into());
+    }
+    if previous.len()>2048 || previous.iter().map(|s|s.points.len()).sum::<usize>()>500_000{
+        return Err("Wet mix layer exceeds replay budget".into());
+    }
+    let mut stamps=Vec::new();
+    emit_stamps(stroke,&brush,Some(8000),|stamp|stamps.push(stamp));
+    if stamps.is_empty(){return Err("Empty wet stroke".into());}
+    let (mut min_x,mut min_y,mut max_x,mut max_y)=(f32::INFINITY,f32::INFINITY,f32::NEG_INFINITY,f32::NEG_INFINITY);
+    let mut work=0u64;
+    for stamp in &stamps{
+        let rx=stamp.along[0].abs()+stamp.across[0].abs();
+        let ry=stamp.along[1].abs()+stamp.across[1].abs();
+        if !rx.is_finite()||!ry.is_finite()||stamp.center.iter().any(|v|!v.is_finite()){return Err("Invalid wet stamp".into());}
+        min_x=min_x.min(stamp.center[0]-rx);max_x=max_x.max(stamp.center[0]+rx);
+        min_y=min_y.min(stamp.center[1]-ry);max_y=max_y.max(stamp.center[1]+ry);
+        work=work.saturating_add(((rx*2.0+2.0).ceil() as u64).saturating_mul((ry*2.0+2.0).ceil() as u64));
+    }
+    if work>MAX_WET_WORK{return Err("Wet stroke exceeds pixel work budget".into());}
+    let x0=(min_x-2.0).floor().clamp(0.0,w as f32) as u32;
+    let y0=(min_y-2.0).floor().clamp(0.0,h as f32) as u32;
+    let x1=(max_x+2.0).ceil().clamp(0.0,w as f32) as u32;
+    let y1=(max_y+2.0).ceil().clamp(0.0,h as f32) as u32;
+    let (cw,ch)=(x1.saturating_sub(x0),y1.saturating_sub(y0));
+    if cw==0||ch==0||u64::from(cw)*u64::from(ch)>MAX_WET_PIXELS{return Err("Wet mix crop exceeds bounds".into());}
+    let mut back=Pixmap::new(cw,ch).ok_or("Could not allocate wet backdrop")?;
+    let mut overlay=Pixmap::new(cw,ch).ok_or("Could not allocate wet overlay")?;
+    let ts=Transform::from_translate(-(x0 as f32),-(y0 as f32));
+    for old in previous{crate::exporter::draw_skia_stroke(&mut back,old,ts);}
+    let paint=[stroke.color[0],stroke.color[1],stroke.color[2]].map(|v|v as f32/255.0);
+    let mut reservoir=paint;
+    let alpha=stroke.color[3] as f32/255.0*stroke.opacity.clamp(0.0,1.0);
+    for stamp in stamps{
+        let cx=stamp.center[0]-x0 as f32;let cy=stamp.center[1]-y0 as f32;
+        if let Some(sample)=pickup_color(&back,cx,cy){reservoir=mix_rgb(reservoir,sample,amount);}
+        let rgb=mix_rgb(paint,reservoir,amount);
+        let [ax,ay]=stamp.along;let [bx,by]=stamp.across;
+        let det=ax*by-ay*bx;if det.abs()<1e-6{continue;}
+        let rx=ax.abs()+bx.abs();let ry=ay.abs()+by.abs();
+        let left=(cx-rx).floor().clamp(0.0,cw as f32) as u32;
+        let right=(cx+rx).ceil().clamp(0.0,cw as f32) as u32;
+        let top=(cy-ry).floor().clamp(0.0,ch as f32) as u32;
+        let bottom=(cy+ry).ceil().clamp(0.0,ch as f32) as u32;
+        let tip=&brush.tips[stamp.tip_index];
+        for y in top..bottom{for x in left..right{
+            let dx=x as f32+0.5-cx;let dy=y as f32+0.5-cy;
+            let u=(dx*by-dy*bx)/det;let v=(ax*dy-ay*dx)/det;
+            if u.abs()>1.0||v.abs()>1.0{continue;}
+            let cov=sample_mask(tip,(u+1.0)*0.5*tip.width as f32-0.5,(v+1.0)*0.5*tip.height as f32-0.5);
+            let a=(alpha*stamp.flow*cov).clamp(0.0,1.0);
+            if a<=0.0{continue;}
+            let i=(y as usize*cw as usize+x as usize)*4;
+            over_pixel(&mut back.data_mut()[i..i+4],rgb,a);
+            over_pixel(&mut overlay.data_mut()[i..i+4],rgb,a);
+        }}
+    }
+    crate::raster_patch::from_pixmap(&overlay,(x0,y0)).ok_or_else(||"Wet stroke produced no visible pixels".into())
+}
+#[cfg(test)]
+mod wet_mix_tests{
+    use super::*;
+    #[test]
+    fn pickup_uses_premultiplied_alpha_and_ignores_empty_pixels(){
+        let mut p=Pixmap::new(3,3).unwrap();
+        assert!(pickup_color(&p,1.0,1.0).is_none());
+        p.data_mut()[16..20].copy_from_slice(&[0,0,128,128]);
+        let c=pickup_color(&p,1.0,1.0).unwrap();
+        assert_eq!(c,[0.,0.,1.]);
+        assert_eq!(mix_rgb([1.,0.,0.],c,0.5),[0.5,0.,0.5]);
+    }
+    #[test]
+    fn source_over_overlay_matches_sequential_composite(){
+        let mut back=[0,0,255,255];
+        let mut overlay=[0;4];
+        for (rgb,a) in [([1.,0.,0.],0.5),([0.,1.,0.],0.4)]{
+            over_pixel(&mut back,rgb,a);over_pixel(&mut overlay,rgb,a);
+        }
+        let keep=1.0-overlay[3] as f32/255.0;
+        let composed=[overlay[0],overlay[1],(overlay[2] as f32+255.0*keep).round() as u8,255];
+        assert!(back.iter().zip(composed).all(|(a,b)|a.abs_diff(b)<=1));
     }
 }

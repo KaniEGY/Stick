@@ -4468,6 +4468,7 @@ impl StickApp {
 
     fn commit_stroke_with_symmetry(&mut self, stroke: Stroke, now_time: f64) {
         if let Some(ref sym_name) = self.editing_symbol_name.clone() {
+            if custom_brush::wet_mix_for_stroke(&stroke){self.status_message="Wet mix is not yet supported in symbol editing.".into();self.undo_stack.pop();return;}
             if self.pixel_selection.is_some() {
                 self.status_message=tr(self.config.lang,"Pixel selection is available on canvas layers, not symbol editing","تحديد البكسلات متاح في طبقات الكانفا، مش تحرير الرموز");
                 self.undo_stack.pop();
@@ -4482,8 +4483,35 @@ impl StickApp {
                 return;
             }
         }
+        let wet=custom_brush::wet_mix_for_stroke(&stroke);
         let mut strokes_to_add=self.symmetry_strokes(stroke);
-        if let Some(mask)=self.pixel_selection.as_ref() {
+        if wet {
+            let result=(||->Result<Vec<Stroke>,String>{
+                let layer=self.project.layers.get(self.active_layer_idx).ok_or("No active layer")?;
+                let frame=self.project.evaluate_layer_at_frame(layer,self.current_frame);
+                if layer.background.is_some() || layer.effect!=crate::project::LayerEffectPreset::None ||
+                    !frame.media_items.is_empty()||!frame.text_items.is_empty()||!frame.symbol_instances.is_empty(){
+                    return Err("Wet mix currently supports ordinary stroke-only layers.".into());
+                }
+                let mut previous=frame.strokes;
+                let mut baked=Vec::new();
+                for s in &strokes_to_add{
+                    let patch=custom_brush::wet_mix_patch(s,&previous,self.project.width,self.project.height)?;
+                    let patch=if let Some(mask)=self.pixel_selection.as_ref(){
+                        let Some(clipped)=raster_patch::clipped(&patch,self.project.width,self.project.height,mask) else{continue;};
+                        clipped
+                    }else{patch};
+                    previous.push(patch.clone());baked.push(patch);
+                }
+                Ok(baked)
+            })();
+            match result{
+                Ok(baked) if !baked.is_empty()=>strokes_to_add=baked,
+                Ok(_)=>{self.undo_stack.pop();return;},
+                Err(err)=>{self.status_message=err;self.undo_stack.pop();return;}
+            }
+        }
+        if let Some(mask)=self.pixel_selection.as_ref().filter(|_|!wet) {
             strokes_to_add=strokes_to_add.iter().filter_map(|s|
                 raster_patch::clipped(s,self.project.width,self.project.height,mask)).collect();
             if strokes_to_add.is_empty() {self.undo_stack.pop();return;}
