@@ -131,3 +131,9 @@ The ProCraft BrushFile format stores the secondary as a complete `Sub01` brush f
 ## Dual preview and export paths
 
 For ordinary dual-only strokes, preview uses separate GPU meshes for the primary and secondary streams, and export stamps both masks directly into the target pixmap. This avoids the 4-megapixel temporary-raster ceiling for long dual-only strokes. When color dynamics or canvas-fixed grain are also active, the ordered bounded raster path composites both streams. Wet pickup likewise replays both streams inside its bounded crop. A regression test confirms that the shared raster path contains the secondary coverage in addition to the primary.
+
+## Dual brush blend, scatter count and pressure controls
+
+The legacy Photoshop-style dual-mask path now combines primary and secondary coverage using the retained ABR dual blend key. Supported mappings include Normal, Multiply, Darken, Lighten, Screen, Overlay, Soft Light, Hard Light, Color Burn, Color Dodge, Linear Burn, Hard Mix, Difference, Exclusion, Subtract, Add and Divide; unknown or height-only keys fall back to Multiply and are called out in the compatibility note. Blend mode is exposed in Brush Studio while legacy mask mode is selected.
+
+The independent secondary-stamp mode now retains and applies scatter count (1–16), count jitter, both-axis versus perpendicular scatter, pressure-controlled count/scatter, size jitter and deterministic X/Y flips. The secondary uses the primary brush's pressure curves for size and flow, matching ProCraft's dual-stroke model. ABR import maps the secondary's scatter and supported dynamics; unsupported tilt-only controls remain explicit in the import note.

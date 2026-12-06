@@ -32,6 +32,7 @@ fn default_tip_scale() -> f32 { 1.0 }
 fn default_brush_size() -> f32 { 30.0 }
 fn default_engine_version() -> u32 { 0 }
 fn default_dual_spacing() -> f32 { 1.0 }
+fn default_dual_count() -> u8 { 1 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -89,6 +90,22 @@ pub struct DualMeta{
     pub spacing:f32,
     #[serde(default)]
     pub scatter:f32,
+    #[serde(default="default_dual_count")]
+    pub scatter_count:u8,
+    #[serde(default)]
+    pub count_jitter:f32,
+    #[serde(default)]
+    pub scatter_both_axes:bool,
+    #[serde(default)]
+    pub scatter_pressure:bool,
+    #[serde(default)]
+    pub count_pressure:bool,
+    #[serde(default)]
+    pub size_jitter:f32,
+    #[serde(default)]
+    pub flip_x:bool,
+    #[serde(default)]
+    pub flip_y:bool,
     #[serde(default)]
     pub follow_stroke:bool,
     #[serde(default)]
@@ -104,6 +121,14 @@ pub struct DualDraft{
     pub independent:bool,
     pub spacing:f32,
     pub scatter:f32,
+    pub scatter_count:u8,
+    pub count_jitter:f32,
+    pub scatter_both_axes:bool,
+    pub scatter_pressure:bool,
+    pub count_pressure:bool,
+    pub size_jitter:f32,
+    pub flip_x:bool,
+    pub flip_y:bool,
     pub follow_stroke:bool,
     pub angle_jitter:f32,
     pub mask:TipMask,
@@ -114,8 +139,9 @@ pub struct DualDraft{
 }
 fn dual_from_mask(mask:TipMask,scale:f32,angle_deg:f32,strength:f32,source_mode:String)->Option<DualDraft>{
     if !grain_mask_valid(&mask)||!scale.is_finite()||!angle_deg.is_finite()||!strength.is_finite(){return None;}
-    Some(DualDraft{independent:false,spacing:1.0,scatter:0.0,follow_stroke:false,angle_jitter:0.0,
-        mask,scale:scale.clamp(0.05,4.0),angle_deg:angle_deg.rem_euclid(360.0),
+    Some(DualDraft{independent:false,spacing:1.0,scatter:0.0,scatter_count:1,count_jitter:0.0,
+        scatter_both_axes:false,scatter_pressure:false,count_pressure:false,size_jitter:0.0,flip_x:false,flip_y:false,
+        follow_stroke:false,angle_jitter:0.0,mask,scale:scale.clamp(0.05,4.0),
         strength:strength.clamp(0.0,1.0),source_mode})
 }
 fn save_dual(dual:Option<&DualDraft>,dir:&Path)->Result<Option<DualMeta>,String>{
@@ -124,6 +150,9 @@ fn save_dual(dual:Option<&DualDraft>,dir:&Path)->Result<Option<DualMeta>,String>
     let path=dir.join("dual_tip.png");
     save_tip_png(&d.mask,&path)?;
     Ok(Some(DualMeta{independent:d.independent,spacing:d.spacing.clamp(0.1,4.0),scatter:d.scatter.clamp(0.0,3.0),
+        scatter_count:d.scatter_count.clamp(1,16),count_jitter:d.count_jitter.clamp(0.0,1.0),
+        scatter_both_axes:d.scatter_both_axes,scatter_pressure:d.scatter_pressure,count_pressure:d.count_pressure,
+        size_jitter:d.size_jitter.clamp(0.0,1.0),flip_x:d.flip_x,flip_y:d.flip_y,
         follow_stroke:d.follow_stroke,angle_jitter:d.angle_jitter.clamp(0.0,180.0),
         path:path.to_string_lossy().to_string(),scale:d.scale,angle_deg:d.angle_deg,
         strength:d.strength,source_mode:d.source_mode.clone()}))
@@ -141,7 +170,43 @@ fn sample_mask(mask:&TipMask,x:f32,y:f32)->f32{
     let b=at(x0,y0+1)*(1.0-fx)+at(x0+1,y0+1)*fx;
     a*(1.0-fy)+b*fy
 }
-fn apply_dual(tip:&mut TipMask,secondary:&TipMask,scale:f32,angle_deg:f32,strength:f32){
+fn dual_blend_mode_supported(mode:&str)->bool{
+    matches!(mode,"Nrml"|"normal"|"Mltp"|"multiply"|"Drkn"|"darken"|"Lghn"|"lighten"|
+        "Scrn"|"screen"|"Ovrl"|"overlay"|"SftL"|"softLight"|"HrdL"|"hardLight"|
+        "CBrn"|"colorBurn"|"CDdg"|"colorDodge"|"linearBurn"|"hardMix"|"Dfrn"|"difference"|
+        "Xclu"|"exclusion"|"Sbtr"|"subtract"|"Add "|"Add"|"linearDodge"|"Div "|"divide")
+}
+fn dual_blend_alpha(backdrop:f32,source:f32,mode:&str)->f32{
+    let (a,b)=(backdrop.clamp(0.0,1.0),source.clamp(0.0,1.0));
+    let burn=|x:f32,y:f32|if y<=1e-6{0.0}else{(1.0-((1.0-x)/y).min(1.0)).clamp(0.0,1.0)};
+    let dodge=|x:f32,y:f32|if y>=1.0-1e-6{1.0}else{(x/(1.0-y)).min(1.0).clamp(0.0,1.0)};
+    let vivid=if b<0.5{burn(a,2.0*b)}else{dodge(a,2.0*b-1.0)};
+    let value=match mode{
+        "Nrml"|"normal"=>b+a*(1.0-b),
+        "Mltp"|"multiply"=>a*b,
+        "Drkn"|"darken"=>a.min(b),
+        "Lghn"|"lighten"=>a.max(b),
+        "Scrn"|"screen"=>1.0-(1.0-a)*(1.0-b),
+        "Ovrl"|"overlay"=>if a<=0.5{2.0*a*b}else{1.0-2.0*(1.0-a)*(1.0-b)},
+        "SftL"|"softLight"=>if b<=0.5{a-(1.0-2.0*b)*a*(1.0-a)}else{
+            let d=if a<=0.25{((16.0*a-12.0)*a+4.0)*a}else{a.sqrt()};
+            a+(2.0*b-1.0)*(d-a)
+        },
+        "HrdL"|"hardLight"=>if b<=0.5{2.0*a*b}else{1.0-2.0*(1.0-a)*(1.0-b)},
+        "CBrn"|"colorBurn"=>burn(a,b),
+        "CDdg"|"colorDodge"=>dodge(a,b),
+        "linearBurn"=>(a+b-1.0).max(0.0),
+        "hardMix"=>if vivid>=0.5{1.0}else{0.0},
+        "Dfrn"|"difference"=>(a-b).abs(),
+        "Xclu"|"exclusion"=>a+b-2.0*a*b,
+        "Sbtr"|"subtract"=>(a-b).max(0.0),
+        "Add "|"Add"|"linearDodge"=>(a+b).min(1.0),
+        "Div "|"divide"=>if b<=1e-6{1.0}else{(a/b).min(1.0)},
+        _=>a*b,
+    };
+    value.clamp(0.0,1.0)
+}
+fn apply_dual(tip:&mut TipMask,secondary:&TipMask,scale:f32,angle_deg:f32,strength:f32,source_mode:&str){
     if !grain_mask_valid(tip)||!grain_mask_valid(secondary)||!scale.is_finite()||!angle_deg.is_finite()||!strength.is_finite(){return;}
     let strength=strength.clamp(0.0,1.0);
     if strength==0.0{return;}
@@ -156,9 +221,12 @@ fn apply_dual(tip:&mut TipMask,secondary:&TipMask,scale:f32,angle_deg:f32,streng
             let v=(-dx*sin+dy*cos)*ratio+secondary.height as f32*0.5-0.5;
             let coverage=sample_mask(secondary,u,v);
             let i=y*tip.width as usize+x;
-            tip.data[i]=(tip.data[i] as f32*(1.0-strength+strength*coverage)).round() as u8;
+            let original=tip.data[i] as f32/255.0;
+            let combined=dual_blend_alpha(original,coverage,source_mode);
+            tip.data[i]=((original+(combined-original)*strength)*255.0).round().clamp(0.0,255.0) as u8;
         }
     }
+}
 }
 
 /// Independent texture resource. The first implementation repeats the grain
@@ -642,7 +710,7 @@ fn register_meta(meta: &CustomBrushMeta) {
     if let Some(d)=meta.dual.as_ref(){
         if let Some(mask)=load_tip(Path::new(&d.path)){
             if d.independent{dual_tip=Some(mask);}
-            else{for tip in &mut tips{apply_dual(tip,&mask,d.scale,d.angle_deg,d.strength);}}
+            else{for tip in &mut tips{apply_dual(tip,&mask,d.scale,d.angle_deg,d.strength,&d.source_mode);}}
         }
     }
     let icon = load_icon(Path::new(&meta.icon_path));
@@ -1091,6 +1159,8 @@ fn emit_dual_stamps(stroke:&Stroke,brush:&RuntimeBrush,live_budget:Option<usize>
     let ratio=dual_spacing_ratio(brush,dual);
     let seed=hash_id(&stroke_cache_token(stroke)).wrapping_add(hash_id(&brush.meta.id));
     let mut ordinal=0u32;
+    let mut emitted=0usize;
+    let max_side=tip.width.max(tip.height).max(1) as f32;
     let mut paint_one=|dab:crate::brush_engine::BrushDab,[dx,dy]:[f32;2]|{
         let p=(2.0*dab.radius/stroke.base_width.max(0.001)).clamp(0.0,1.5);
         let (size_p,opacity_p)=brush.meta.pressure_curves.response(p);
@@ -1098,30 +1168,51 @@ fn emit_dual_stamps(stroke:&Stroke,brush:&RuntimeBrush,live_budget:Option<usize>
         let r=(stroke.base_width*0.5*size_factor*brush.meta.tip_scale*dual.scale).max(0.25);
         let flow=brush.meta.flow*((1.0-brush.meta.opacity_pressure)+brush.meta.opacity_pressure*opacity_p)
             .clamp(0.02,1.5)*dual.strength.clamp(0.0,1.0);
-        let mut cx=dab.x;let mut cy=dab.y;
-        if dual.scatter>0.0{
-            let angle=unit_noise(seed.wrapping_add(ordinal.wrapping_mul(0x9e3779b9)))*std::f32::consts::TAU;
-            let radius=unit_noise(seed.wrapping_add(ordinal.wrapping_mul(0x85ebca6b)).wrapping_add(17))
-                .sqrt()*dual.scatter.clamp(0.0,3.0)*stroke.base_width;
-            cx+=angle.cos()*radius;cy+=angle.sin()*radius;
+        let count_max=dual.scatter_count.clamp(1,16) as u32;
+        let pressure_count=if dual.count_pressure{1+((count_max-1) as f32*p.clamp(0.0,1.0)).round() as u32}else{count_max};
+        let count_noise=unit_noise(seed.wrapping_add(ordinal.wrapping_mul(0x27d4eb2d)).wrapping_add(53));
+        let reduction=((pressure_count.saturating_sub(1)) as f32*dual.count_jitter.clamp(0.0,1.0)*count_noise).round() as u32;
+        let count=pressure_count.saturating_sub(reduction).max(1);
+        for copy in 0..count{
+            if live_budget.is_some_and(|limit|emitted>=limit){break;}
+            let salt=ordinal.wrapping_mul(0x9e3779b9).wrapping_add(copy.wrapping_mul(0x85ebca6b));
+            let mut sx=dab.x;let mut sy=dab.y;
+            let spread=0.5*dual.scatter.clamp(0.0,3.0)*stroke.base_width*
+                if dual.scatter_pressure{p.clamp(0.0,1.0)}else{1.0};
+            if spread>0.0{
+                if dual.scatter_both_axes{
+                    let theta=unit_noise(seed.wrapping_add(salt).wrapping_add(17))*std::f32::consts::TAU;
+                    let radius=unit_noise(seed.wrapping_add(salt).wrapping_add(29)).sqrt()*spread;
+                    sx+=theta.cos()*radius;sy+=theta.sin()*radius;
+                }else{
+                    let signed=(unit_noise(seed.wrapping_add(salt).wrapping_add(41))*2.0-1.0)*spread;
+                    let length=dx.hypot(dy).max(1e-5);sx+=-dy/length*signed;sy+=dx/length*signed;
+                }
+            }
+            let jitter=(unit_noise(seed.wrapping_add(salt).wrapping_add(31))*2.0-1.0)*dual.angle_jitter.clamp(0.0,180.0);
+            let path_angle=if dual.follow_stroke{dy.atan2(dx).to_degrees()}else{0.0};
+            let angle=(dual.angle_deg+path_angle+jitter).to_radians();let (sin,cos)=angle.sin_cos();
+            let size_noise=(unit_noise(seed.wrapping_add(salt).wrapping_add(67))*2.0-1.0)*dual.size_jitter.clamp(0.0,1.0);
+            let size=(r*(1.0+size_noise)).max(0.25);
+            let hw=size*tip.width as f32/max_side;let hh=size*tip.height as f32/max_side;
+            let flip_x=dual.flip_x&&unit_noise(seed.wrapping_add(salt).wrapping_add(79))<0.5;
+            let flip_y=dual.flip_y&&unit_noise(seed.wrapping_add(salt).wrapping_add(83))<0.5;
+            let sign_x=if flip_x{-1.0}else{1.0};let sign_y=if flip_y{-1.0}else{1.0};
+            emit(Stamp{center:[sx,sy],along:[cos*hw*sign_x,sin*hw*sign_x],
+                across:[-sin*hh*sign_y,cos*hh*sign_y],flow,tip_index:0,is_dual:true});
+            emitted+=1;
         }
-        let path_angle=if dual.follow_stroke{dy.atan2(dx).to_degrees()}else{0.0};
-        let jitter=(unit_noise(seed.wrapping_add(ordinal.wrapping_mul(0xc2b2ae35)).wrapping_add(31))*2.0-1.0)
-            *dual.angle_jitter.clamp(0.0,180.0);
-        let angle=(dual.angle_deg+path_angle+jitter).to_radians();
-        let (sin,cos)=angle.sin_cos();
-        let max_side=tip.width.max(tip.height).max(1) as f32;
-        let hw=r*tip.width as f32/max_side;let hh=r*tip.height as f32/max_side;
-        emit(Stamp{center:[cx,cy],along:[cos*hw,sin*hw],across:[-sin*hh,cos*hh],
-            flow,tip_index:0,is_dual:true});
         ordinal=ordinal.wrapping_add(1);
     };
     if let Some(max_dabs)=live_budget{
-        visit_pressure_dabs_spaced_dense_bounded(&stroke.points,stroke.base_width,ratio,max_dabs,&mut paint_one);
+        let per_dab=dual.scatter_count.clamp(1,16) as usize;
+        let dab_budget=(max_dabs/per_dab).max(1);
+        visit_pressure_dabs_spaced_dense_bounded(&stroke.points,stroke.base_width,ratio,dab_budget,&mut paint_one);
     }else{
         visit_pressure_dabs_spaced_dense(&stroke.points,stroke.base_width,ratio,&mut paint_one);
     }
 }
+
 fn emit_all_stamps(stroke:&Stroke,brush:&RuntimeBrush,live_budget:Option<usize>,mut emit:impl FnMut(Stamp)){
     emit_stamps(stroke,brush,live_budget,|s|emit(s));
     emit_dual_stamps(stroke,brush,live_budget,|s|emit(s));
@@ -1840,6 +1931,8 @@ fn map_abr_preset(brush:crate::procraft_abr::AbrBrush,path:&Path)->Option<Import
     let dual=brush.dual.as_ref().and_then(|second|{
         // Reuse the same tip mapping, but do not recurse into a malformed nested dual.
         let mut secondary=(**second).clone();secondary.dual=None;
+        let secondary_scatter=secondary.scatter;
+        let secondary_dynamics=secondary.dynamics;
         let mapped=map_abr_preset(secondary,path)?;
         let primary_spacing=finite(brush.spacing,0.10).clamp(0.02,2.0);
         let mut dual=dual_from_mask(mapped.tips.into_iter().next()?,mapped.default_size/diameter,
@@ -1849,10 +1942,27 @@ fn map_abr_preset(brush:crate::procraft_abr::AbrBrush,path:&Path)->Option<Import
         // Retain its shape spacing and scatter for the optional independent stream.
         dual.spacing=(mapped.spacing/primary_spacing).clamp(0.1,4.0);
         dual.scatter=mapped.scatter.clamp(0.0,3.0);
+        dual.size_jitter=secondary_dynamics.size_jitter.clamp(0.0,1.0);
+        dual.angle_jitter=(secondary_dynamics.angle_jitter*360.0).clamp(0.0,180.0);
+        dual.flip_x=secondary_dynamics.flip_x;dual.flip_y=secondary_dynamics.flip_y;
+        dual.follow_stroke=secondary_dynamics.angle_control==ANGLE_BY_DIRECTION;
+        if let Some(scatter)=secondary_scatter{
+            dual.scatter_count=scatter.count.clamp(1,16) as u8;
+            dual.count_jitter=scatter.count_jitter.clamp(0.0,1.0);
+            dual.scatter_both_axes=scatter.both_axes;
+            dual.scatter_pressure=scatter.control==BY_PRESSURE;
+            dual.count_pressure=scatter.count_control==BY_PRESSURE;
+            if scatter.control!=0&&scatter.control!=BY_PRESSURE{unsupported.push("secondary scatter tilt control");}
+            if scatter.count_control!=0&&scatter.count_control!=BY_PRESSURE{unsupported.push("secondary count tilt control");}
+        }
+        if secondary_dynamics.size_control!=0&&secondary_dynamics.size_control!=BY_PRESSURE{unsupported.push("secondary size tilt control");}
+        if secondary_dynamics.opacity_control!=0&&secondary_dynamics.opacity_control!=BY_PRESSURE{unsupported.push("secondary opacity tilt control");}
+        if secondary_dynamics.flow_control!=0&&secondary_dynamics.flow_control!=BY_PRESSURE{unsupported.push("secondary flow tilt control");}
+        if !dual_blend_mode_supported(&dual.source_mode){unsupported.push("secondary blend mode (Multiply fallback)");}
         Some(dual)
     });
     if brush.dual.is_some(){
-        unsupported.push(if dual.is_some(){"independent dual-stroke dynamics and proprietary dual blend modes"}else{"invalid secondary tip"});
+        if dual.is_none(){unsupported.push("invalid secondary tip");}
     }
     let color_dynamics=brush.color.map(|c|{
         let amplitudes=[c.hue,c.saturation,c.brightness];
@@ -1881,7 +1991,7 @@ fn map_abr_preset(brush:crate::procraft_abr::AbrBrush,path:&Path)->Option<Import
         size_pressure,opacity_pressure,angle_deg:if brush.angle.is_finite(){brush.angle.to_degrees().rem_euclid(360.0)}else{0.0},
         follow_stroke:d.tip && d.angle_control==ANGLE_BY_DIRECTION,
         scatter,random_tip:false,tip_scale:1.0,render_mode:CustomBrushRenderMode::Stamp,auxiliary_resource_path:None,
-        compatibility_note:format!("ABR descriptor settings mapped to Stick's stamp engine. Embedded grain uses tip-local or canvas-fixed repeat; secondary tips use local multiply masks. Pressure, scattering and HSV color variation are approximate. {limitations} Original ABR retained."),
+        compatibility_note:format!("ABR descriptor settings mapped to Stick's stamp engine. Embedded grain uses tip-local or canvas-fixed repeat; dual mask modes are mapped where supported, and advanced secondary scatter is available in independent-stamp mode. Secondary pressure inherits the primary pressure curves. {limitations} Original ABR retained."),
     })
 }
 
@@ -3552,18 +3662,29 @@ mod dual_tests{
     fn secondary_mask_intersects_and_strength_zero_preserves_tip(){
         let original=TipMask{width:2,height:2,data:vec![200,100,80,40]};
         let secondary=TipMask{width:2,height:2,data:vec![0,255,128,255]};
-        let mut off=original.clone();apply_dual(&mut off,&secondary,1.0,0.0,0.0);
+        let mut off=original.clone();apply_dual(&mut off,&secondary,1.0,0.0,0.0,"Mltp");
         assert_eq!(off.data,original.data);
-        let mut on=original.clone();apply_dual(&mut on,&secondary,1.0,0.0,1.0);
+        let mut on=original.clone();apply_dual(&mut on,&secondary,1.0,0.0,1.0,"Mltp");
         assert_eq!(on.data,vec![0,100,40,40]);
-        let mut half=original;apply_dual(&mut half,&secondary,1.0,0.0,0.5);
+        let mut half=original;apply_dual(&mut half,&secondary,1.0,0.0,0.5,"Mltp");
         assert_eq!(half.data,vec![100,100,60,40]);
     }
     #[test]
+    fn dual_blend_modes_combine_mask_coverage(){
+        let (a,b)=(0.5,0.25);
+        assert!((dual_blend_alpha(a,b,"Mltp")-0.125).abs()<0.001);
+        assert!((dual_blend_alpha(a,b,"Scrn")-0.625).abs()<0.001);
+        assert!((dual_blend_alpha(a,b,"Nrml")-0.625).abs()<0.001);
+        assert!((dual_blend_alpha(a,b,"Drkn")-0.25).abs()<0.001);
+        assert!((dual_blend_alpha(a,b,"Lghn")-0.5).abs()<0.001);
+        assert!((dual_blend_alpha(a,b,"Sbtr")-0.25).abs()<0.001);
+        assert!((dual_blend_alpha(a,b,"Ovrl")-0.25).abs()<0.001);
+        assert!((dual_blend_alpha(a,b,"unknown")-0.125).abs()<0.001);
+    }
     fn secondary_rotation_changes_coverage(){
         let secondary=TipMask{width:2,height:2,data:vec![255,0,0,0]};
         let mut tip=TipMask{width:2,height:2,data:vec![255;4]};
-        apply_dual(&mut tip,&secondary,1.0,90.0,1.0);
+        apply_dual(&mut tip,&secondary,1.0,90.0,1.0,"Mltp");
         assert_eq!(tip.data,vec![0,255,0,0]);
     }
     #[test]
@@ -3571,7 +3692,8 @@ mod dual_tests{
         use crate::procraft_abr::{AbrBrush,AbrTip};
         use crate::procraft_abr::AbrScatter;
         let secondary=AbrBrush{diameter:Some(20.0),spacing:Some(0.20),
-            scatter:Some(AbrScatter{amount:0.4,both_axes:false,control:0,count:1,count_jitter:0.0,count_control:0}),
+            scatter:Some(AbrScatter{amount:0.4,both_axes:true,control:crate::procraft_abr::BY_PRESSURE,count:3,count_jitter:0.5,count_control:crate::procraft_abr::BY_PRESSURE}),
+            dynamics:crate::procraft_abr::AbrDynamics{size_jitter:0.2,angle_jitter:0.25,flip_x:true,flip_y:true,..Default::default()},
             tip:Some(AbrTip{name:"secondary".into(),spacing:None,width:2,height:1,pixels:vec![0,255]}),..Default::default()};
         let primary=AbrBrush{name:"Dual".into(),diameter:Some(40.0),spacing:Some(0.10),dual:Some(Box::new(secondary)),
             dual_mode:Some("Mltp".into()),..Default::default()};
@@ -3579,21 +3701,30 @@ mod dual_tests{
         let dual=draft.dual.unwrap();assert_eq!(dual.scale,0.5);assert_eq!(dual.mask.data,vec![0,255]);
         assert_eq!(dual.source_mode,"Mltp");
         assert_eq!(dual.spacing,2.0);assert_eq!(dual.scatter,0.4);assert!(!dual.independent);
+        assert_eq!(dual.scatter_count,3);assert_eq!(dual.count_jitter,0.5);assert!(dual.scatter_both_axes);
+        assert!(dual.scatter_pressure);assert!(dual.count_pressure);assert_eq!(dual.size_jitter,0.2);
+        assert_eq!(dual.angle_jitter,90.0);assert!(dual.flip_x&&dual.flip_y);
     }
     #[test]
     fn old_metadata_defaults_to_legacy_mask_and_new_metadata_round_trips(){
         let old=r#"{"path":"dual_tip.png","scale":0.5,"angle_deg":90.0,"strength":0.8,"source_mode":"Mltp"}"#;
         let legacy: DualMeta=serde_json::from_str(old).unwrap();
         assert!(!legacy.independent);assert_eq!(legacy.spacing,1.0);assert_eq!(legacy.scatter,0.0);
-        assert!(!legacy.follow_stroke);assert_eq!(legacy.angle_jitter,0.0);
-        let d=DualMeta{independent:true,spacing:0.7,scatter:0.25,follow_stroke:true,angle_jitter:12.0,
-            path:"dual_tip.png".into(),scale:0.5,angle_deg:90.0,strength:0.8,source_mode:"Mltp".into()};
+        assert_eq!(legacy.scatter_count,1);assert_eq!(legacy.count_jitter,0.0);assert!(!legacy.scatter_both_axes);
+        assert!(!legacy.scatter_pressure);assert!(!legacy.count_pressure);assert_eq!(legacy.size_jitter,0.0);
+        assert!(!legacy.flip_x);assert!(!legacy.flip_y);assert!(!legacy.follow_stroke);assert_eq!(legacy.angle_jitter,0.0);
+        let d=DualMeta{independent:true,spacing:0.7,scatter:0.25,scatter_count:3,count_jitter:0.25,
+            scatter_both_axes:true,scatter_pressure:true,count_pressure:true,size_jitter:0.2,flip_x:true,flip_y:false,
+            follow_stroke:true,angle_jitter:12.0,path:"dual_tip.png".into(),scale:0.5,angle_deg:90.0,
+            strength:0.8,source_mode:"Mltp".into()};
         assert_eq!(serde_json::from_str::<DualMeta>(&serde_json::to_string(&d).unwrap()).unwrap(),d);
     }
     fn dual_test_meta(spacing:f32)->CustomBrushMeta{
         CustomBrushMeta{color_dynamics:ColorDynamics::default(),wet_mix:0.0,
-            dual:Some(DualMeta{independent:true,spacing,scatter:0.4,follow_stroke:true,angle_jitter:20.0,
-                path:"dual.png".into(),scale:0.5,angle_deg:15.0,strength:0.8,source_mode:"Mltp".into()}),
+            dual:Some(DualMeta{independent:true,spacing,scatter:0.4,scatter_count:1,count_jitter:0.0,
+                scatter_both_axes:false,scatter_pressure:false,count_pressure:false,size_jitter:0.0,flip_x:false,flip_y:false,
+                follow_stroke:true,angle_jitter:20.0,path:"dual.png".into(),scale:0.5,angle_deg:15.0,
+                strength:0.8,source_mode:"Mltp".into()}),
             grain:None,pressure_curves:PressureCurves::default(),id:"dual-test".into(),name:"Dual test".into(),
             source_format:"test".into(),source_path:"dual.abr".into(),icon_path:"".into(),tip_paths:vec![],
             default_size:24.0,spacing:0.2,opacity:1.0,flow:1.0,size_pressure:0.0,opacity_pressure:0.0,
@@ -3621,6 +3752,22 @@ mod dual_tests{
         let (primary_pix,_,_)=dynamic_color_raster(&stroke,&primary,[30,80,150,255]).unwrap();
         let count=|p:&Pixmap|p.data().chunks_exact(4).filter(|px|px[3]>0).count();
         assert!(count(&with_pix)>count(&primary_pix));
+    }
+    #[test]
+    fn independent_secondary_count_and_pressure_are_applied_deterministically(){
+        let stroke=dual_test_stroke();
+        let make=|pressure_count:bool,count:u8|{
+            let mut meta=dual_test_meta(1.0);
+            let d=meta.dual.as_mut().unwrap();d.scatter_count=count;d.count_jitter=0.0;d.count_pressure=pressure_count;
+            RuntimeBrush{fixed_grain:None,dual_tip:Some(round_tip(12,0.9)),meta,tips:vec![round_tip(24,0.9)],icon:None,hokusai:None}
+        };
+        let mut single=Vec::new();emit_dual_stamps(&stroke,&make(false,1),Some(8000),|s|single.push(s));
+        let mut quadruple=Vec::new();emit_dual_stamps(&stroke,&make(false,4),Some(8000),|s|quadruple.push(s));
+        assert_eq!(quadruple.len(),single.len()*4);
+        let mut low=stroke.clone();for p in &mut low.points{p.pressure=0.1;}
+        let mut high_stamps=Vec::new();emit_dual_stamps(&stroke,&make(true,4),Some(8000),|s|high_stamps.push(s));
+        let mut low_stamps=Vec::new();emit_dual_stamps(&low,&make(true,4),Some(8000),|s|low_stamps.push(s));
+        assert!(high_stamps.len()>low_stamps.len());
     }
     #[test]
     fn independent_secondary_stream_has_own_spacing_and_stable_jitter(){
@@ -3819,6 +3966,9 @@ fn studio_draft(meta:&CustomBrushMeta)->Result<ImportedBrushDraft,String>{
         let mask=load_tip(Path::new(&d.path)).ok_or("Secondary tip missing")?;
         let mut draft=dual_from_mask(mask,d.scale,d.angle_deg,d.strength,d.source_mode.clone()).ok_or("Invalid secondary resource")?;
         draft.independent=d.independent;draft.spacing=d.spacing.clamp(0.1,4.0);draft.scatter=d.scatter.clamp(0.0,3.0);
+        draft.scatter_count=d.scatter_count.clamp(1,16);draft.count_jitter=d.count_jitter.clamp(0.0,1.0);
+        draft.scatter_both_axes=d.scatter_both_axes;draft.scatter_pressure=d.scatter_pressure;draft.count_pressure=d.count_pressure;
+        draft.size_jitter=d.size_jitter.clamp(0.0,1.0);draft.flip_x=d.flip_x;draft.flip_y=d.flip_y;
         draft.follow_stroke=d.follow_stroke;draft.angle_jitter=d.angle_jitter.clamp(0.0,180.0);
         Some(draft)
     }else{None};
@@ -3862,7 +4012,7 @@ pub fn studio_freehand(meta:&CustomBrushMeta,paths:&[Vec<crate::project::StrokeP
     let mut tips=draft.tips;
     for tip in &mut tips{
         if let Some(g)=&draft.grain{if !g.canvas_fixed{apply_grain(tip,&g.mask,g.scale,g.depth,g.invert);}}
-        if let Some(d)=&draft.dual{if !d.independent{apply_dual(tip,&d.mask,d.scale,d.angle_deg,d.strength);}}
+        if let Some(d)=&draft.dual{if !d.independent{apply_dual(tip,&d.mask,d.scale,d.angle_deg,d.strength,&d.source_mode);}}
     }
     let dual_tip=draft.dual.as_ref().filter(|d|d.independent).map(|d|d.mask.clone());
     let brush=RuntimeBrush{fixed_grain:draft.grain.filter(|g|g.canvas_fixed),dual_tip,meta:meta.clone(),tips,icon:None,hokusai:None};

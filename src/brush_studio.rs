@@ -1,5 +1,15 @@
 //! Non-destructive editor for normalized imported stamp brushes.
 use crate::{AppLang,tr,custom_brush::{self,CustomBrushMeta,CustomBrushRenderMode}};
+
+const DUAL_BLEND_OPTIONS:[(&str,&str,&str);17]=[
+    ("Nrml","Normal","عادي"),("Mltp","Multiply","ضرب"),("Drkn","Darken","تغميق"),
+    ("Lghn","Lighten","تفتيح"),("Scrn","Screen","شاشة"),("Ovrl","Overlay","تراكب"),
+    ("SftL","Soft Light","ضوء ناعم"),("HrdL","Hard Light","ضوء قوي"),
+    ("CBrn","Color Burn","حرق لوني"),("CDdg","Color Dodge","تفتيح لوني"),
+    ("linearBurn","Linear Burn","حرق خطي"),("hardMix","Hard Mix","مزج قوي"),
+    ("Dfrn","Difference","اختلاف"),("Xclu","Exclusion","استثناء"),
+    ("Sbtr","Subtract","طرح"),("Add ","Add","إضافة"),("Div ","Divide","قسمة"),
+];
 use eframe::egui;
 use crate::project::StrokePoint;
 const MAX_TEST_STROKES:usize=4;
@@ -73,12 +83,30 @@ impl BrushStudio{
                             slider(ui,&mut d.angle_deg,0.0..=360.0,tr(lang,"Angle","الدوران"));
                             slider(ui,&mut d.strength,0.0..=1.0,tr(lang,"Strength","القوة"));
                             ui.checkbox(&mut d.independent,tr(lang,"Independent secondary stamps","أختام مستقلة للرأس الثاني"));
-                            if d.independent{
+                            if !d.independent{
+                                let selected=DUAL_BLEND_OPTIONS.iter().find(|(key,_,_)|*key==d.source_mode).map(|(_,en,ar)|tr(lang,en,ar))
+                                    .unwrap_or_else(||tr(lang,"Multiply (fallback)","ضرب (افتراضي)"));
+                                egui::ComboBox::from_label(tr(lang,"Dual mask blend mode","وضع دمج قناع الرأس الثاني"))
+                                    .selected_text(selected).show_ui(ui,|ui|{
+                                        for (key,en,ar) in DUAL_BLEND_OPTIONS{
+                                            if ui.selectable_value(&mut d.source_mode,key.to_owned(),tr(lang,en,ar)).changed(){self.preview_dirty=true;}
+                                        }
+                                    });
+                                ui.small(tr(lang,"The secondary mask is combined with the primary tip using this mode.","يتم دمج قناع الرأس الثاني مع الرأس الأساسي بهذا الوضع."));
+                            }else{
                                 slider(ui,&mut d.spacing,0.1..=4.0,tr(lang,"Secondary spacing","تباعد الرأس الثاني"));
                                 slider(ui,&mut d.scatter,0.0..=3.0,tr(lang,"Secondary scatter","تشتت الرأس الثاني"));
+                                ui.add(egui::Slider::new(&mut d.scatter_count,1..=16).text(tr(lang,"Count","العدد")));
+                                slider(ui,&mut d.count_jitter,0.0..=1.0,tr(lang,"Count jitter","عشوائية العدد"));
+                                slider(ui,&mut d.size_jitter,0.0..=1.0,tr(lang,"Size jitter","عشوائية الحجم"));
+                                ui.checkbox(&mut d.scatter_both_axes,tr(lang,"Scatter on both axes","تشتت في الاتجاهين"));
+                                ui.checkbox(&mut d.scatter_pressure,tr(lang,"Scatter follows pressure","التشتت يتبع الضغط"));
+                                ui.checkbox(&mut d.count_pressure,tr(lang,"Count follows pressure","العدد يتبع الضغط"));
+                                ui.checkbox(&mut d.flip_x,tr(lang,"Random horizontal flip","قلب أفقي عشوائي"));
+                                ui.checkbox(&mut d.flip_y,tr(lang,"Random vertical flip","قلب رأسي عشوائي"));
                                 ui.checkbox(&mut d.follow_stroke,tr(lang,"Follow stroke direction","اتبع اتجاه الضربة"));
                                 slider(ui,&mut d.angle_jitter,0.0..=180.0,tr(lang,"Angle jitter","عشوائية الزاوية"));
-                                ui.small(tr(lang,"Legacy mask mode remains the default for imported brushes.","وضع القناع القديم يظل الافتراضي للفرش المستوردة."));
+                                ui.small(tr(lang,"The secondary inherits the primary pressure curves. Blend mode is available in mask mode.","الرأس الثاني يرث منحنيات ضغط الرأس الأساسي. وضع الدمج متاح في وضع القناع."));
                             }
                         });
                     }
