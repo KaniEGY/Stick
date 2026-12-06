@@ -20,7 +20,7 @@ Stick uses the memory-tiled backend and its existing tiny-skia renderer. The ada
 Current integration:
 - MyPaint .myb files are parsed by Hokusai and rendered dynamically in both canvas preview and raster export.
 - Pressure mappings, hardness, spacing, shape, scatter and supported libmypaint dynamics remain part of the preset rather than being reduced to one static stamp.
-- Presets that require background-aware smudge sampling deliberately use the existing raster fallback for now; rendering each stroke onto an isolated transparent surface would otherwise produce incorrect smudge results.
+- Presets that require destination-aware operations (smudge, spectral paint, eraser, alpha lock or colorize) deliberately use the existing raster fallback for now; rendering each stroke onto an isolated transparent surface would otherwise produce incorrect results.
 - Existing importers still create a raster preview tip, which is retained as a safe fallback if a preset cannot be parsed or exceeds the renderer's safety limits.
 - Stick's current StrokePoint stores position and pressure only. Hokusai speed is therefore estimated from sampled point distance; stylus tilt and exact event timestamps are not yet persisted.
 - Hokusai's upstream notes that its legacy stroke_to path does not yet provide full parity for the spectral pigment-mixing paint mode. Do not advertise all MyPaint wet-pigment presets as perfectly identical to MyPaint.

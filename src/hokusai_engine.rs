@@ -111,6 +111,17 @@ fn setting_can_activate(brush: &Brush, setting: BrushSetting) -> bool {
         || value.inputs.iter().any(|mapping| mapping.points.iter().any(|(_, y)| *y > 0.01))
 }
 
+fn requires_destination_surface(brush: &Brush) -> bool {
+    [
+        BrushSetting::Smudge,
+        BrushSetting::SmudgeTransparency,
+        BrushSetting::Paint,
+        BrushSetting::Eraser,
+        BrushSetting::LockAlpha,
+        BrushSetting::Colorize,
+    ].into_iter().any(|setting| setting_can_activate(brush, setting))
+}
+
 fn clamp_setting(brush: &mut Brush, setting: BrushSetting, min: f32, max: f32) {
     let value = brush.get_mut(setting);
     value.base_value = value.base_value.clamp(min, max);
@@ -147,8 +158,8 @@ fn render_stroke(preset: &Brush, stroke: &Stroke, rgb: [u8; 3]) -> Result<Render
 
     let mut brush = preset.clone();
     sanitize_brush(&mut brush)?;
-    if setting_can_activate(&brush, BrushSetting::Smudge) {
-        return Err("This MyPaint preset requires canvas-aware smudge sampling; using the raster fallback.".into());
+    if requires_destination_surface(&brush) {
+        return Err("This MyPaint preset needs destination-aware blending; using the raster fallback.".into());
     }
     let hsv = hokusai::color::rgb_to_hsv(
         rgb[0] as f32 / 255.0,
@@ -442,10 +453,13 @@ mod tests {
     }
 
     #[test]
-    fn smudge_presets_fall_back_until_canvas_sampling_is_available() {
-        let mut brush = test_brush();
-        brush.get_mut(BrushSetting::Smudge).base_value = 0.5;
-        assert!(render_stroke(&brush, &test_stroke(), [0, 0, 0]).is_err());
+    fn destination_dependent_presets_fall_back_until_layer_sampling_is_available() {
+        let mut smudge = test_brush();
+        smudge.get_mut(BrushSetting::Smudge).base_value = 0.5;
+        assert!(render_stroke(&smudge, &test_stroke(), [0, 0, 0]).is_err());
+        let mut eraser = test_brush();
+        eraser.get_mut(BrushSetting::Eraser).base_value = 1.0;
+        assert!(render_stroke(&eraser, &test_stroke(), [0, 0, 0]).is_err());
     }
 
     #[test]
