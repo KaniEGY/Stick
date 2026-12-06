@@ -87,3 +87,7 @@ Vendored ProCraft's standalone ABR reader from commit `e2450d559a711df9ced8884bb
 ## Follow-up: pressure response curves
 
 Custom brush metadata now includes optional overall, size and opacity response curves with serde defaults for legacy libraries. The keyed brush adapter resolves the archived NS.objects point strings and accepts at most 64 strictly increasing finite normalized points per curve. The shared stamp emitter composes the overall curve with the size/opacity curve, using piecewise-linear interpolation in both preview and export. Invalid curves keep the old linear response. This is not exact vendor spline interpolation and does not affect the Hokusai path. Fixes the ABR source-format label regression without weakening the mixed ZIP test. Grain rendering and a curve editor remain separate work.
+
+## Follow-up: embedded grain resources
+
+ABR and keyed .brush/.brushset/.brushlibrary imports now retain embedded grayscale grain separately as grain.png and persist scale/depth/inversion. Registration builds a bounded, bilinearly sampled, repeating tip-local alpha mask from the original normalized tip and texture. Both preview and export consume the same cached runtime mask. This is an initial stamp-local grain mode (not true canvas-locked paper, vendor blend modes, pressure-dependent texture depth, or wet paint). Old libraries without grain metadata keep their original output; reimport existing vendor presets to enable the new mapping. Tests cover depth, inversion, ABR texture mapping and metadata round-trip.
