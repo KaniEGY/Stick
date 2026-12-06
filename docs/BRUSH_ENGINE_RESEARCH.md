@@ -36,7 +36,7 @@ The most useful architectural separation is:
 - core: brush-library organization, presets and application-level orchestration.
 - bundled plugins: optional engine-specific integrations, including a Krita-brush plugin.
 
-ProCraft documents native read support for .brush, .brushset and .brushlibrary with settings preserved; it maps Photoshop ABR tips, textures and dynamics into its own brush model; and its Krita brush plugin is the route to Krita-native rendering. Its Brush Studio exposes Stroke Path, Stabilization, Taper, Shape, Grain, Rendering, Wet Mix and Color Dynamics. Stick's existing .brush/.brushset ZIP recovery is not equivalent to ProCraft's native parser.
+ProCraft documents native read support for .brush, .brushset and .brushlibrary with settings preserved; it maps Photoshop ABR tips, textures and dynamics into its own brush model; and its Krita brush plugin is the route to Krita-native rendering. Its Brush Studio exposes Stroke Path, Stabilization, Taper, Shape, Grain, Rendering, Wet Mix and Color Dynamics. Stick now has an independent bounded NSKeyedArchiver adapter for Procreate packs, but it is not ProCraft's parser and does not reproduce all of ProCraft's mapped settings or rendering.
 
 The brush-file model is particularly useful: it keeps shape, grain, metallic and roughness resources separate from settings; stores pressure curves for individual controls; and represents dual brushes explicitly. The library model groups brushes into named sets and preserves the selected paint, smudge and erase brushes. This is a better long-term direction than treating every imported brush as only a PNG tip plus a handful of scalar values.
 
@@ -65,7 +65,7 @@ What not to transplant now:
 | Procreate .brush / .brushset / .brushlibrary | Bounded NSKeyedArchiver adapter maps embedded shapes and selected settings; brush-library groups are flattened into brush names. This is not ProCraft's native engine and does not preserve every vendor dynamic |
 | PNG and other image tips | Raster stamp brushes |
 
-Future work should add explicit .brush, .brushset and .brushlibrary readers only after their archive/resource semantics and licensing are tested. The current .brush/.brushset route is a recovery importer, not a ProCraft-native parser. A successful file selection must never silently turn an unsupported preset into a generic round brush.
+The keyed adapter is now present for .brush, .brushset and .brushlibrary after bounding archive/resource reads and testing embedded-shape recovery. Further work should expand format fixtures and improve library grouping, not replace the adapter with unbounded extraction. A successful file selection must never silently turn an unsupported preset into a generic round brush.
 
 ## Validation gates
 
@@ -89,7 +89,7 @@ Custom brush metadata now includes optional overall, size and opacity response c
 
 ## Follow-up: embedded grain resources
 
-ABR and keyed .brush/.brushset/.brushlibrary imports now retain embedded grayscale grain separately as grain.png and persist scale/depth/inversion. Registration builds a bounded, bilinearly sampled, repeating tip-local alpha mask from the original normalized tip and texture. Both preview and export consume the same cached runtime mask. This is an initial stamp-local grain mode (not true canvas-locked paper, vendor blend modes, pressure-dependent texture depth, or wet paint). Old libraries without grain metadata keep their original output; reimport existing vendor presets to enable the new mapping. Tests cover depth, inversion, ABR texture mapping and metadata round-trip.
+ABR and keyed .brush/.brushset/.brushlibrary imports retain embedded grayscale grain separately as grain.png and persist scale/depth/inversion. Registration builds a bounded, bilinearly sampled, repeating alpha mask from the original normalized tip and texture. ABR's each-tip flag maps to tip-local versus canvas-fixed grain; keyed Procreate grain remains tip-local. Preview and export consume the same runtime mask, and canvas-fixed grain is sampled in project coordinates. This is not a full paper-texture system: pressure-dependent texture depth, vendor-specific texture blend modes and live wet paint remain unsupported. Old libraries without grain metadata keep their original output; reimport existing vendor presets to enable the new mapping. Tests cover depth, inversion, coordinate mode, ABR texture mapping and metadata round-trip.
 
 ## Follow-up: dual brush stage 1
 
