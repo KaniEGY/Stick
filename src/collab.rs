@@ -334,25 +334,25 @@ impl AuthFailureLimiter {
     }
 }
 
-struct ConnectionSlot(Arc<HostShared>);
+struct ConnectionSlot(Arc<AtomicUsize>);
 
 impl ConnectionSlot {
-    fn try_acquire(host:Arc<HostShared>)->Option<Self>{
-        host.connection_slots.fetch_update(Ordering::AcqRel,Ordering::Acquire,|current|{
+    fn try_acquire(counter:Arc<AtomicUsize>)->Option<Self>{
+        counter.fetch_update(Ordering::AcqRel,Ordering::Acquire,|current|{
             (current<MAX_CONNECTION_SLOTS).then_some(current+1)
-        }).ok().map(|_|Self(host))
+        }).ok().map(|_|Self(counter))
     }
 }
 
 impl Drop for ConnectionSlot {
     fn drop(&mut self){
-        self.0.connection_slots.fetch_sub(1,Ordering::AcqRel);
+        self.0.fetch_sub(1,Ordering::AcqRel);
     }
 }
 
 struct HostShared {
     running: Arc<AtomicBool>,
-    connection_slots:AtomicUsize,
+    connection_slots:Arc<AtomicUsize>,
     auth_failures:AuthFailureLimiter,
     peers: Mutex<HashMap<u64, (mpsc::Sender<Packet>, Participant, IpAddr)>>,
     local: Participant,
@@ -575,7 +575,7 @@ impl OnlineSession {
             .unwrap_or_else(new_room_code);
         let cursor_wake = CursorWake::default();
         let host = Arc::new(HostShared {
-            running: running.clone(), connection_slots:AtomicUsize::new(0),
+            running: running.clone(), connection_slots:Arc::new(AtomicUsize::new(0)),
             auth_failures:AuthFailureLimiter::default(), peers: Mutex::new(HashMap::new()),
             local: Participant { id: 0, name: nickname, level, color: member_color(0) },
             local_color: Mutex::new(member_color(0)),
@@ -589,7 +589,7 @@ impl OnlineSession {
             while host_accept.running.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        if let Some(slot)=ConnectionSlot::try_acquire(host_accept.clone()){
+                        if let Some(slot)=ConnectionSlot::try_acquire(host_accept.connection_slots.clone()){
                             let shared=host_accept.clone();
                             thread::spawn(move || {
                                 let _slot=slot;
@@ -1040,16 +1040,13 @@ mod tests {
         let counter=Arc::new(AtomicUsize::new(0));
         let mut slots=Vec::new();
         for _ in 0..MAX_CONNECTION_SLOTS{
-            assert!(counter.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|{
-                (n<MAX_CONNECTION_SLOTS).then_some(n+1)
-            }).is_ok());
-            slots.push(Arc::clone(&counter));
+            slots.push(ConnectionSlot::try_acquire(counter.clone()).expect("slot within limit"));
         }
-        assert!(counter.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|{
-            (n<MAX_CONNECTION_SLOTS).then_some(n+1)
-        }).is_err());
-        for _ in slots{counter.fetch_sub(1,Ordering::AcqRel);}
+        assert!(ConnectionSlot::try_acquire(counter.clone()).is_none());
+        assert_eq!(counter.load(Ordering::Acquire),MAX_CONNECTION_SLOTS);
+        drop(slots);
         assert_eq!(counter.load(Ordering::Acquire),0);
+        assert!(ConnectionSlot::try_acquire(counter.clone()).is_some());
     }
 
     #[test]
