@@ -5339,7 +5339,7 @@ impl StickApp {
     }
 
     fn start_background_video_import(&mut self,path:PathBuf,ctx:egui::Context){
-        let available=timeline_ops::MAX_TIMELINE_FRAMES.saturating_sub(self.current_frame).saturating_add(1);
+        let available=timeline_ops::MAX_TIMELINE_FRAMES.saturating_sub(self.current_frame.saturating_sub(1));
         if available==0{
             self.project_notice_title=tr(self.config.lang,"Video import failed","تعذر استيراد الفيديو").to_string();
             self.project_notice_body=tr(self.config.lang,"The timeline has no remaining frame capacity.","لا توجد مساحة إطارات متبقية في الخط الزمني.").to_string();
@@ -5367,7 +5367,7 @@ impl StickApp {
             self.show_project_notice=true;
             return;
         }
-        let available=timeline_ops::MAX_TIMELINE_FRAMES.saturating_sub(self.current_frame).saturating_add(1);
+        let available=timeline_ops::MAX_TIMELINE_FRAMES.saturating_sub(self.current_frame.saturating_sub(1));
         let count=frames.len().min(available);
         if count==0{
             self.project_notice_title=tr(self.config.lang,"Video import failed","تعذر استيراد الفيديو").to_string();
