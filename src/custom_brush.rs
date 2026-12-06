@@ -80,8 +80,7 @@ impl ColorDynamics{
     }
 }
 
-/// Second tip kept independently. First-stage dual mode intersects the
-/// primary and secondary coverage per stamp; no independent stroke stream yet.
+/// Secondary tip supports a legacy coverage mask or an independent stamp stream.
 #[derive(Serialize,Deserialize,Clone,Debug,PartialEq)]
 pub struct DualMeta{
     #[serde(default)]
@@ -847,8 +846,7 @@ pub fn preview(
     }
     if brush.tips.is_empty() { return true; }
     let independent_dual=brush.meta.dual.as_ref().is_some_and(|d|d.independent);
-    if (brush.meta.color_dynamics.active()||brush.fixed_grain.is_some()||independent_dual) && dynamic_color_preview(painter,stroke,brush,rgba,&to_screen){return true;}
-    if independent_dual{return true;}
+    if (brush.meta.color_dynamics.active()||brush.fixed_grain.is_some()) && dynamic_color_preview(painter,stroke,brush,rgba,&to_screen){return true;}
 
     let ctx=painter.ctx();
     let mut meshes=Vec::with_capacity(brush.tips.len());
@@ -873,6 +871,19 @@ pub fn preview(
         meshes.push(egui::Mesh::with_texture(tex.id()));
     }
 
+    let mut dual_mesh=if independent_dual{
+        brush.dual_tip.as_ref().map(|tip|{
+            let key=egui::Id::new(("stick_custom_dual_tip_rgb",id.to_owned(),rgba[0],rgba[1],rgba[2]));
+            let cached=ctx.data(|d|d.get_temp::<egui::TextureHandle>(key));
+            let tex=cached.unwrap_or_else(||{
+                let pixels=tip.data.iter().map(|&a|egui::Color32::from_rgba_unmultiplied(rgba[0],rgba[1],rgba[2],a)).collect();
+                let handle=ctx.load_texture(format!("custom dual brush tip {id}"),
+                    egui::ColorImage{size:[tip.width as usize,tip.height as usize],pixels},egui::TextureOptions::LINEAR);
+                ctx.data_mut(|d|d.insert_temp(key,handle.clone()));handle
+            });
+            egui::Mesh::with_texture(tex.id())
+        })
+    }else{None};
     emit_stamps(stroke,brush,Some(8_000),|stamp|{
         let mesh=&mut meshes[stamp.tip_index];
         let start=mesh.vertices.len() as u32;
@@ -886,12 +897,25 @@ pub fn preview(
         }
         mesh.indices.extend([start,start+1,start+2,start,start+2,start+3]);
     });
+    if let Some(mesh)=dual_mesh.as_mut(){
+        emit_dual_stamps(stroke,brush,Some(8_000),|stamp|{
+            let start=mesh.vertices.len() as u32;
+            let alpha=(rgba[3] as f32*stamp.flow).round().clamp(0.0,255.0) as u8;
+            let color=egui::Color32::from_white_alpha(alpha);
+            for (u,v) in [(0.,0.),(1.,0.),(1.,1.),(0.,1.)]{
+                let [x,y]=stamp.corner(u,v);
+                mesh.vertices.push(egui::epaint::Vertex{pos:to_screen(x,y),uv:egui::pos2(u,v),color});
+            }
+            mesh.indices.extend([start,start+1,start+2,start,start+2,start+3]);
+        });
+    }
     drop(map);
     for mesh in meshes {
         if !mesh.indices.is_empty() {
             painter.add(egui::Shape::mesh(mesh));
         }
     }
+    if let Some(mesh)=dual_mesh{if !mesh.indices.is_empty(){painter.add(egui::Shape::mesh(mesh));}}
     true
 }
 
@@ -912,12 +936,11 @@ pub fn export(
     }
     if brush.tips.is_empty(){return true;}
     let independent_dual=brush.meta.dual.as_ref().is_some_and(|d|d.independent);
-    if let Some((pix,x,y))=(brush.meta.color_dynamics.active()||brush.fixed_grain.is_some()||independent_dual).then(||dynamic_color_raster(stroke,brush,[stroke.color[0],stroke.color[1],stroke.color[2],alpha])).flatten(){
+    if let Some((pix,x,y))=(brush.meta.color_dynamics.active()||brush.fixed_grain.is_some()).then(||dynamic_color_raster(stroke,brush,[stroke.color[0],stroke.color[1],stroke.color[2],alpha])).flatten(){
         target.draw_pixmap(0,0,pix.as_ref(),&PixmapPaint{quality:FilterQuality::Bilinear,..Default::default()},
             Transform::from_translate(x as f32,y as f32).post_concat(transform),None);
         return true;
     }
-    if independent_dual{return true;}
 
     let mut pixmaps=Vec::with_capacity(brush.tips.len());
     for tip in &brush.tips {
@@ -930,6 +953,18 @@ pub fn export(
         }
         pixmaps.push(pm);
     }
+    let dual_pixmap=if independent_dual{
+        brush.dual_tip.as_ref().and_then(|tip|{
+            let mut pm=Pixmap::new(tip.width,tip.height)?;
+            for (px,&a) in pm.data_mut().chunks_exact_mut(4).zip(&tip.data){
+                px[0]=((stroke.color[0] as u16*a as u16+127)/255) as u8;
+                px[1]=((stroke.color[1] as u16*a as u16+127)/255) as u8;
+                px[2]=((stroke.color[2] as u16*a as u16+127)/255) as u8;
+                px[3]=a;
+            }
+            Some(pm)
+        })
+    }else{None};
     emit_stamps(stroke,brush,None,|stamp|{
         let tip=&pixmaps[stamp.tip_index];
         let origin=stamp.corner(0.,0.);
@@ -947,6 +982,17 @@ pub fn export(
         };
         target.draw_pixmap(0,0,tip.as_ref(),&paint,position,None);
     });
+    if let Some(dual_tip)=dual_pixmap.as_ref(){
+        emit_dual_stamps(stroke,brush,None,|stamp|{
+            let origin=stamp.corner(0.0,0.0);
+            let kx=2.0/dual_tip.width() as f32;let ky=2.0/dual_tip.height() as f32;
+            let position=Transform::from_row(stamp.along[0]*kx,stamp.along[1]*kx,
+                stamp.across[0]*ky,stamp.across[1]*ky,origin[0],origin[1]).post_concat(transform);
+            let paint=PixmapPaint{opacity:(alpha as f32*stamp.flow).round()/255.0,
+                quality:FilterQuality::Bilinear,..PixmapPaint::default()};
+            target.draw_pixmap(0,0,dual_tip.as_ref(),&paint,position,None);
+        });
+    }
     true
 }
 
