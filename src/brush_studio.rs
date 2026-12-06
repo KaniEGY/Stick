@@ -1,6 +1,9 @@
 //! Non-destructive editor for normalized imported stamp brushes.
 use crate::{AppLang,tr,custom_brush::{self,CustomBrushMeta,CustomBrushRenderMode}};
 use eframe::egui;
+use crate::project::StrokePoint;
+const MAX_TEST_STROKES:usize=4;
+const MAX_TEST_POINTS:usize=96;
 
 pub struct BrushStudio{
     original:CustomBrushMeta,
@@ -8,11 +11,18 @@ pub struct BrushStudio{
     texture:Option<egui::TextureHandle>,
     last_preview:Option<CustomBrushMeta>,
     error:String,
+    freehand:bool,
+    paths:Vec<Vec<StrokePoint>>,
+    test_pressure:f32,
+    test_color:egui::Color32,
+    preview_dirty:bool,
+    last_render:f64,
 }
 impl BrushStudio{
     pub fn new(meta:&CustomBrushMeta)->Self{
         let mut edited=meta.clone();edited.name=format!("{} Copy",meta.name);
-        Self{original:meta.clone(),edited,texture:None,last_preview:None,error:String::new()}
+        Self{original:meta.clone(),edited,texture:None,last_preview:None,error:String::new(),
+            freehand:false,paths:Vec::new(),test_pressure:0.7,test_color:egui::Color32::from_rgb(30,95,210),preview_dirty:true,last_render:-1.0}
     }
     pub fn show(&mut self,ctx:&egui::Context,lang:AppLang)->(bool,bool){
         let mut open=true;let mut save=false;let mut cancel=false;
@@ -69,10 +79,46 @@ impl BrushStudio{
                         }
                     });
                     slider(ui,&mut self.edited.wet_mix,0.0..=1.0,tr(lang,"Wet pickup (on release)","التقاط اللون بعد انتهاء الضربة"));
-                    ui.small(tr(lang,"The sample is a dry pressure ramp, not a live wet-mix preview.","المعاينة تجربة ضغط جافة، مش خلط ألوان حي."));
-                    if self.last_preview.as_ref()!=Some(&self.edited){
-                        self.last_preview=Some(self.edited.clone());
-                        match custom_brush::studio_sample(&self.edited){
+                    ui.small(tr(lang,"Dry test only. Pressure is simulated by the slider; wet pickup is not previewed.","تجربة جافة فقط. ضغط القلم تجريبي من المؤشر، والخلط الرطب مش ظاهر هنا."));
+                    ui.horizontal_wrapped(|ui|{
+                        if ui.selectable_value(&mut self.freehand,false,tr(lang,"Pressure ramp","تدرج الضغط")).changed(){self.preview_dirty=true;}
+                        if ui.selectable_value(&mut self.freehand,true,tr(lang,"Freehand test","رسم تجريبي")).changed(){self.preview_dirty=true;}
+                        if ui.color_edit_button_srgba(&mut self.test_color).changed(){self.preview_dirty=true;}
+                    });
+                    if self.freehand{
+                        slider(ui,&mut self.test_pressure,0.05..=1.0,tr(lang,"Test pressure","ضغط التجربة"));
+                        ui.horizontal(|ui|{
+                            if ui.button(tr(lang,"Clear","مسح")).clicked(){self.paths.clear();self.preview_dirty=true;}
+                            if ui.add_enabled(!self.paths.is_empty(),egui::Button::new(tr(lang,"Undo stroke","تراجع عن ضربة"))).clicked(){self.paths.pop();self.preview_dirty=true;}
+                            ui.small(format!("{}/{}",self.paths.len(),MAX_TEST_STROKES));
+                        });
+                    }
+                    let width=ui.available_width().min(360.0).max(1.0);
+                    let sense=if self.freehand{egui::Sense::click_and_drag()}else{egui::Sense::hover()};
+                    let (rect,response)=ui.allocate_exact_size(egui::vec2(width,width*168.0/360.0),sense);
+                    if self.freehand{
+                        if response.drag_started()||response.clicked(){
+                            if self.paths.len()>=MAX_TEST_STROKES{self.paths.remove(0);}
+                            self.paths.push(Vec::new());self.preview_dirty=true;
+                        }
+                        if response.drag_started()||response.dragged()||response.drag_stopped()||response.clicked(){
+                            if let (Some(pos),Some(path))=(response.interact_pointer_pos(),self.paths.last_mut()){
+                                let p=StrokePoint{x:((pos.x-rect.left())/rect.width()*360.0).clamp(0.0,359.0),
+                                    y:((pos.y-rect.top())/rect.height()*168.0).clamp(0.0,167.0),pressure:self.test_pressure};
+                                if path.len()<MAX_TEST_POINTS && path.last().map_or(true,|last|{
+                                    (last.x-p.x).hypot(last.y-p.y)>=1.5||(last.pressure-p.pressure).abs()>0.02
+                                }){path.push(p);self.preview_dirty=true;}
+                            }
+                        }
+                    }
+                    let now=ctx.input(|i|i.time);
+                    if self.last_preview.as_ref()!=Some(&self.edited){self.preview_dirty=true;}
+                    if self.preview_dirty && (!response.dragged()||now-self.last_render>=0.05){
+                        self.last_preview=Some(self.edited.clone());self.last_render=now;self.preview_dirty=false;
+                        let rgb=[self.test_color.r(),self.test_color.g(),self.test_color.b()];
+                        let result=if self.freehand{custom_brush::studio_freehand(&self.edited,&self.paths,rgb)}
+                            else{custom_brush::studio_sample_color(&self.edited,rgb)};
+                        match result{
                             Ok(image)=>{
                                 if let Some(tex)=&mut self.texture{tex.set(image,egui::TextureOptions::LINEAR);}
                                 else{self.texture=Some(ctx.load_texture("Brush Studio sample",image,egui::TextureOptions::LINEAR));}
@@ -80,10 +126,10 @@ impl BrushStudio{
                             }
                             Err(e)=>{self.texture=None;self.error=e;}
                         }
-                    }
+                    }else if self.preview_dirty{ctx.request_repaint_after(std::time::Duration::from_millis(50));}
+                    ui.painter().rect_filled(rect,0.0,egui::Color32::from_gray(250));
                     if let Some(tex)=&self.texture{
-                        let width=ui.available_width().min(360.0).max(1.0);
-                        ui.add(egui::Image::new((tex.id(),egui::vec2(width,width*168.0/360.0))));
+                        ui.painter().image(tex.id(),rect,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.0,1.0)),egui::Color32::WHITE);
                     }
                     if !self.error.is_empty(){ui.colored_label(egui::Color32::LIGHT_RED,&self.error);}
                     ui.separator();
@@ -104,16 +150,58 @@ fn slider(ui:&mut egui::Ui,v:&mut f32,range:std::ops::RangeInclusive<f32>,label:
     ui.add(egui::Slider::new(v,range).text(label));
 }
 fn curve(ui:&mut egui::Ui,points:&mut Vec<[f32;2]>,label:String,lang:AppLang){
-    // Existing arbitrary curves remain intact until a user deliberately
-    // replaces them with the editable three-point response.
-    let mut midpoint=0.5;
-    if points.len()>=2{
-        if let Some(p)=points.iter().min_by(|a,b|(a[0]-0.5).abs().total_cmp(&(b[0]-0.5).abs())){midpoint=p[1].clamp(0.0,1.0);}
-    }
-    ui.horizontal(|ui|{
-        if ui.add(egui::Slider::new(&mut midpoint,0.0..=1.0).text(label)).changed(){
-            *points=vec![[0.,0.],[0.5,midpoint],[1.,1.]];
+    ui.collapsing(label,|ui|{
+        let linear=[[0.0,0.0],[1.0,1.0]];
+        let view=if points.len()>=2{points.as_slice()}else{&linear[..]};
+        let (rect,_)=ui.allocate_exact_size(egui::vec2(ui.available_width().min(260.0).max(1.0),90.0),egui::Sense::hover());
+        ui.painter().rect_filled(rect,3.0,egui::Color32::from_gray(38));
+        let pos=|p:[f32;2]|egui::pos2(rect.left()+p[0]*rect.width(),rect.bottom()-p[1]*rect.height());
+        for i in 1..4{
+            let t=i as f32/4.0;
+            ui.painter().line_segment([pos([t,0.0]),pos([t,1.0])],egui::Stroke::new(0.5,egui::Color32::DARK_GRAY));
+            ui.painter().line_segment([pos([0.0,t]),pos([1.0,t])],egui::Stroke::new(0.5,egui::Color32::DARK_GRAY));
         }
-        if ui.small_button(tr(lang,"Linear","خطي")).clicked(){points.clear();}
+        for pair in view.windows(2){ui.painter().line_segment([pos(pair[0]),pos(pair[1])],egui::Stroke::new(2.0,egui::Color32::LIGHT_BLUE));}
+        for p in view{ui.painter().circle_filled(pos(*p),3.0,egui::Color32::WHITE);}
+        ui.horizontal(|ui|{
+            if ui.small_button(tr(lang,"Add point","إضافة نقطة")).clicked(){
+                if points.len()<2{*points=linear.to_vec();}
+                if points.len()<16{
+                    if let Some(i)=widest_interval(points){
+                        let a=points[i];let b=points[i+1];
+                        points.insert(i+1,[(a[0]+b[0])*0.5,(a[1]+b[1])*0.5]);
+                    }
+                }
+            }
+            if ui.small_button(tr(lang,"Linear","خطي")).clicked(){points.clear();}
+        });
+        let mut remove=None;
+        // Curves imported from another app are preserved until explicitly
+        // edited. Large imported curves remain valid without truncation.
+        for i in 0..points.len().min(64){
+            let lo=if i==0{0.0}else{(points[i-1][0]+0.0001).min(points[i][0])};
+            let hi=if i+1==points.len(){1.0}else{(points[i+1][0]-0.0001).max(points[i][0])};
+            ui.push_id(i,|ui|{
+                ui.horizontal(|ui|{
+                    ui.add(egui::DragValue::new(&mut points[i][0]).speed(0.005).range(lo..=hi).prefix("X "));
+                    ui.add(egui::DragValue::new(&mut points[i][1]).speed(0.005).range(0.0..=1.0).prefix("Y "));
+                    if ui.add_enabled(points.len()>2,egui::Button::new("×")).clicked(){remove=Some(i);}
+                });
+            });
+        }
+        if let Some(i)=remove{points.remove(i);}
     });
+}
+fn widest_interval(points:&[[f32;2]])->Option<usize>{
+    points.windows(2).enumerate().filter(|(_,p)|p[1][0]-p[0][0]>0.0002)
+        .max_by(|(_,a),(_,b)|(a[1][0]-a[0][0]).total_cmp(&(b[1][0]-b[0][0]))).map(|(i,_)|i)
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn added_point_splits_widest_valid_interval(){
+        assert_eq!(widest_interval(&[[0.0,0.0],[0.25,0.8],[1.0,1.0]]),Some(1));
+        assert_eq!(widest_interval(&[[0.0,0.0],[0.0001,1.0]]),None);
+    }
 }

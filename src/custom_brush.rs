@@ -3612,7 +3612,17 @@ pub fn save_studio_copy(meta:&CustomBrushMeta,library:&[CustomBrushMeta])->Resul
 }
 /// Fixed pressure-ramp sample on a small local surface, with no runtime
 /// registration or edits to the original preset.
-pub fn studio_sample(meta:&CustomBrushMeta)->Result<egui::ColorImage,String>{
+pub fn studio_sample_color(meta:&CustomBrushMeta,rgb:[u8;3])->Result<egui::ColorImage,String>{
+    let points=(0..=48).map(|i|{
+        let t=i as f32/48.0;
+        crate::project::StrokePoint{x:40.0+280.0*t,y:84.0+(t*std::f32::consts::TAU).sin()*23.0,
+            pressure:0.15+0.85*(t*std::f32::consts::PI).sin()}
+    }).collect();
+    studio_freehand(meta,&[points],rgb)
+}
+/// Small dry test surface. No project mutation or runtime registration.
+pub fn studio_freehand(meta:&CustomBrushMeta,paths:&[Vec<crate::project::StrokePoint>],rgb:[u8;3])->Result<egui::ColorImage,String>{
+    if paths.len()>4||paths.iter().any(|p|p.len()>96){return Err("Too many preview points".into());}
     let draft=studio_draft(meta)?;
     let mut tips=draft.tips;
     for tip in &mut tips{
@@ -3620,19 +3630,21 @@ pub fn studio_sample(meta:&CustomBrushMeta)->Result<egui::ColorImage,String>{
         if let Some(d)=&draft.dual{apply_dual(tip,&d.mask,d.scale,d.angle_deg,d.strength);}
     }
     let brush=RuntimeBrush{meta:meta.clone(),tips,icon:None,hokusai:None};
-    let points=(0..=48).map(|i|{
-        let t=i as f32/48.0;
-        crate::project::StrokePoint{x:40.0+280.0*t,y:84.0+(t*std::f32::consts::TAU).sin()*23.0,
-            pressure:0.15+0.85*(t*std::f32::consts::PI).sin()}
-    }).collect();
-    let stroke=Stroke{points,color:[30,95,210,255],fill_color:None,base_width:meta.default_size.clamp(1.0,64.0),
-        is_vector:false,brush_preset:crate::project::KritaBrushPreset::GPenInk,opacity:meta.opacity,
-        brush_texture_id:Some(format!("custom:{}:studio-sample",meta.id)),tip_shape:crate::project::BrushTipShape::Round};
-    let (pix,x,y)=dynamic_color_raster(&stroke,&brush,[30,95,210,(meta.opacity*255.0).round() as u8])
-        .ok_or("Preview exceeds its render budget")?;
     let mut canvas=Pixmap::new(360,168).ok_or("Preview allocation failed")?;
     canvas.fill(tiny_skia::Color::from_rgba8(250,250,250,255));
-    canvas.draw_pixmap(x,y,pix.as_ref(),&PixmapPaint::default(),Transform::identity(),None);
+    for (i,points) in paths.iter().enumerate(){
+        if points.is_empty(){continue;}
+        if points.iter().any(|p|!p.x.is_finite()||!p.y.is_finite()||!p.pressure.is_finite()||
+            !(0.0..=360.0).contains(&p.x)||!(0.0..=168.0).contains(&p.y)||!(0.0..=1.0).contains(&p.pressure)){
+            return Err("Invalid preview points".into());
+        }
+        let stroke=Stroke{points:points.clone(),color:[rgb[0],rgb[1],rgb[2],255],fill_color:None,base_width:meta.default_size.clamp(1.0,64.0),
+            is_vector:false,brush_preset:crate::project::KritaBrushPreset::GPenInk,opacity:meta.opacity,
+            brush_texture_id:Some(format!("custom:{}:studio-sample-{i}",meta.id)),tip_shape:crate::project::BrushTipShape::Round};
+        let (pix,x,y)=dynamic_color_raster(&stroke,&brush,[rgb[0],rgb[1],rgb[2],(meta.opacity*255.0).round() as u8])
+            .ok_or("Preview exceeds its render budget")?;
+        canvas.draw_pixmap(x,y,pix.as_ref(),&PixmapPaint::default(),Transform::identity(),None);
+    }
     let pixels=canvas.pixels().iter().map(|p|egui::Color32::from_rgb(p.red(),p.green(),p.blue())).collect();
     Ok(egui::ColorImage{size:[360,168],pixels})
 }
