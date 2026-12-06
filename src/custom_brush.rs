@@ -19,7 +19,7 @@ use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
@@ -147,8 +147,7 @@ fn dual_from_mask(mask:TipMask,scale:f32,angle_deg:f32,strength:f32,source_mode:
 fn save_dual(dual:Option<&DualDraft>,dir:&Path)->Result<Option<DualMeta>,String>{
     let Some(d)=dual else{return Ok(None);};
     if !grain_mask_valid(&d.mask){return Err("Invalid secondary brush tip".into());}
-    let path=dir.join("dual_tip.png");
-    save_tip_png(&d.mask,&path)?;
+    let path=store_shared_mask(dir.parent().ok_or("Invalid brush directory")?,&d.mask)?;
     Ok(Some(DualMeta{independent:d.independent,spacing:d.spacing.clamp(0.1,4.0),scatter:d.scatter.clamp(0.0,3.0),
         scatter_count:d.scatter_count.clamp(1,16),count_jitter:d.count_jitter.clamp(0.0,1.0),
         scatter_both_axes:d.scatter_both_axes,scatter_pressure:d.scatter_pressure,count_pressure:d.count_pressure,
@@ -345,8 +344,7 @@ fn grain_from_mask(mask:TipMask,scale:f32,depth:f32,invert:bool)->Option<GrainDr
 fn save_grain(grain:Option<&GrainDraft>,dir:&Path)->Result<Option<GrainMeta>,String>{
     let Some(g)=grain else{return Ok(None);};
     if !grain_mask_valid(&g.mask){return Err("Invalid grain mask".into());}
-    let path=dir.join("grain.png");
-    save_tip_png(&g.mask,&path)?;
+    let path=store_shared_mask(dir.parent().ok_or("Invalid brush directory")?,&g.mask)?;
     Ok(Some(GrainMeta{dynamics:g.dynamics.clone().normalized(),canvas_fixed:g.canvas_fixed,path:path.to_string_lossy().to_string(),scale:g.scale,depth:g.depth,invert:g.invert}))
 }
 
@@ -655,11 +653,42 @@ pub struct IconImage {
 #[derive(Clone)]
 struct RuntimeBrush {
     fixed_grain:Option<GrainDraft>,
-    dual_tip:Option<TipMask>,
+    dual_tip:Option<Arc<TipMask>>,
     meta: CustomBrushMeta,
-    tips: Vec<TipMask>,
+    tips: Vec<Arc<TipMask>>,
     icon: Option<IconImage>,
     hokusai: Option<hokusai::Brush>,
+}
+
+// Shared immutable rendered masks, interned after any static grain/dual
+// transformations. Weak entries do not keep deleted brush pixels resident.
+const MAX_MASK_INTERN_ENTRIES:usize=8192;
+type MaskInternTable=HashMap<[u8;32],Weak<TipMask>>;
+static MASK_INTERN:OnceLock<Mutex<MaskInternTable>>=OnceLock::new();
+fn mask_digest(mask:&TipMask)->[u8;32]{
+    let mut hash=Sha256::new();
+    hash.update(b"stick-mask-v1");
+    hash.update(mask.width.to_le_bytes());
+    hash.update(mask.height.to_le_bytes());
+    hash.update(&mask.data);
+    hash.finalize().into()
+}
+fn intern_mask_in(table:&mut MaskInternTable,mask:TipMask)->Arc<TipMask>{
+    let key=mask_digest(&mask);
+    if let Some(old)=table.get(&key).and_then(Weak::upgrade){
+        if old.width==mask.width&&old.height==mask.height&&old.data==mask.data{return old;}
+        // A digest collision must not change the actual mask.
+        return Arc::new(mask);
+    }
+    if table.len()>=MAX_MASK_INTERN_ENTRIES{table.retain(|_,value|value.strong_count()>0);}
+    let shared=Arc::new(mask);
+    if table.len()<MAX_MASK_INTERN_ENTRIES{table.insert(key,Arc::downgrade(&shared));}
+    shared
+}
+fn intern_mask(mask:TipMask)->Arc<TipMask>{
+    let table=MASK_INTERN.get_or_init(||Mutex::new(HashMap::new()));
+    let mut table=table.lock().unwrap_or_else(|e|e.into_inner());
+    intern_mask_in(&mut table,mask)
 }
 
 static RUNTIME: OnceLock<RwLock<HashMap<String, RuntimeBrush>>> = OnceLock::new();
@@ -767,17 +796,11 @@ fn rebuild_saved_brush(meta:&mut CustomBrushMeta)->Result<bool,String>{
 
     let dir=brush_root().join(&meta.id);
     fs::create_dir_all(&dir).map_err(|e|e.to_string())?;
-    for entry in fs::read_dir(&dir).map_err(|e|e.to_string())? {
-        let Ok(entry)=entry else {continue};
-        let name=entry.file_name().to_string_lossy().to_string();
-        if name.starts_with("tip_") && name.ends_with(".png") {
-            let _=fs::remove_file(entry.path());
-        }
-    }
+    // Do not remove previously referenced local masks before metadata
+    // commits. New normalized masks are published to the immutable pool.
     let mut tip_paths=Vec::new();
-    for (i,tip) in draft.tips.iter().take(MAX_TIPS).enumerate() {
-        let path=dir.join(format!("tip_{i}.png"));
-        save_tip_png(tip,&path)?;
+    for tip in draft.tips.iter().take(MAX_TIPS) {
+        let path=store_shared_mask(&brush_root(),tip)?;
         tip_paths.push(path.to_string_lossy().to_string());
     }
     if tip_paths.is_empty(){return Err("import produced no usable brush tips".into())}
@@ -924,9 +947,8 @@ pub fn install_draft(
     } else {
         draft.tips.clone()
     };
-    for (i, tip) in tips.iter().take(MAX_TIPS).enumerate() {
-        let path = dir.join(format!("tip_{i}.png"));
-        save_tip_png(tip, &path)?;
+    for tip in tips.iter().take(MAX_TIPS) {
+        let path=store_shared_mask(&brush_root(),tip)?;
         tip_paths.push(path.to_string_lossy().to_string());
     }
 
@@ -1001,6 +1023,8 @@ fn register_meta(meta: &CustomBrushMeta) {
         meta.pressure_curves=meta.pressure_curves.normalized();
         meta.primary_dynamics=meta.primary_dynamics.normalized();
         meta.color_dynamics=meta.color_dynamics.normalized();
+        let tips=tips.into_iter().map(intern_mask).collect();
+        let dual_tip=dual_tip.map(intern_mask);
         map.insert(meta.id.clone(), RuntimeBrush { fixed_grain,dual_tip,meta, tips, icon, hokusai });
         invalidate_runtime_textures();
     }
@@ -3630,6 +3654,44 @@ fn round_tip(size:u32,hardness:f32)->TipMask{
     TipMask{width:size,height:size,data}
 }
 
+// Content-addressed, application-owned PNGs. Separate brush IDs still own
+// independent settings, original sources and icons. Deleting a brush never
+// deletes a pool mask: other presets may reference it.
+fn store_shared_mask(root:&Path,mask:&TipMask)->Result<PathBuf,String>{
+    if !grain_mask_valid(mask){return Err("Invalid shared brush mask".into());}
+    let pool=root.join("shared_masks_v1");
+    fs::create_dir_all(&pool).map_err(|e|e.to_string())?;
+    let name:String=mask_digest(mask).iter().map(|b|format!("{b:02x}")).collect();
+    let dst=pool.join(format!("{name}.png"));
+    let verify=|path:&Path|->Result<(),String>{
+        let metadata=fs::symlink_metadata(path).map_err(|e|e.to_string())?;
+        if !metadata.file_type().is_file(){return Err("Shared mask is not a regular file".into());}
+        let old=load_tip(path).ok_or("Shared mask cannot be decoded")?;
+        if old.width!=mask.width||old.height!=mask.height||old.data!=mask.data{
+            return Err("Shared mask content mismatch".into());
+        }
+        Ok(())
+    };
+    match fs::symlink_metadata(&dst){
+        Ok(_)=>{verify(&dst)?;return Ok(dst);}
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+        Err(e)=>return Err(e.to_string()),
+    }
+    let tmp=pool.join(format!("{}.tmp",pack_nonce()?));
+    let result=(||{
+        save_tip_png(mask,&tmp)?;
+        // Atomically publish complete pixels. Concurrent writers with the
+        // same digest have identical contents; an existing file is verified.
+        match fs::rename(&tmp,&dst){
+            Ok(())=>Ok(()),
+            Err(e)=>if dst.exists(){verify(&dst)}else{Err(e.to_string())},
+        }
+    })();
+    let _=fs::remove_file(&tmp);
+    result?;
+    Ok(dst)
+}
+
 fn save_tip_png(tip:&TipMask,path:&Path)->Result<(),String>{
     let gray=GrayImage::from_raw(tip.width,tip.height,tip.data.clone()).ok_or("Invalid tip image")?;
     gray.save_with_format(path,ImageFormat::Png).map_err(|e|e.to_string())
@@ -3926,7 +3988,7 @@ mod tests {
             disabled_reason:String::new(),
             compatibility_note:String::new(),
         };
-        let brush=RuntimeBrush{fixed_grain:None,dual_tip:None,meta,tips:vec![round_tip(64,0.9)],icon:None,hokusai:None};
+        let brush=RuntimeBrush{fixed_grain:None,dual_tip:None,meta,tips:vec![Arc::new(round_tip(64,0.9))],icon:None,hokusai:None};
         let stroke=Stroke{
             points:vec![
                 crate::project::StrokePoint{x:0.0,y:0.0,pressure:1.0},
@@ -3991,7 +4053,7 @@ mod tests {
             engine_version:CUSTOM_BRUSH_ENGINE_VERSION,disabled_reason:String::new(),
             compatibility_note:String::new(),
         };
-        let brush=RuntimeBrush{fixed_grain:None,dual_tip:None,meta,tips:vec![round_tip(64,0.9)],icon:None,hokusai:None};
+        let brush=RuntimeBrush{fixed_grain:None,dual_tip:None,meta,tips:vec![Arc::new(round_tip(64,0.9))],icon:None,hokusai:None};
         let stroke=Stroke{
             points:vec![
                 crate::project::StrokePoint{x:0.0,y:0.0,pressure:1.0},
@@ -4319,6 +4381,38 @@ mod dual_tests{
             tip_shape:crate::project::BrushTipShape::Round}
     }
     #[test]
+    fn shared_masks_deduplicate_and_keep_independent_brush_lifetimes(){
+        let root=std::env::temp_dir().join(format!("stick-mask-test-{}",pack_nonce().unwrap()));
+        fs::create_dir(&root).unwrap();
+        let a=TipMask{width:2,height:1,data:vec![20,255]};
+        let b=TipMask{width:2,height:1,data:vec![21,255]};
+        let first=store_shared_mask(&root,&a).unwrap();
+        assert_eq!(first,store_shared_mask(&root,&a).unwrap());
+        assert_ne!(first,store_shared_mask(&root,&b).unwrap());
+        assert_eq!(fs::read_dir(root.join("shared_masks_v1")).unwrap().count(),2);
+        let brush_a=root.join("brush_a");let brush_b=root.join("brush_b");
+        fs::create_dir(&brush_a).unwrap();fs::create_dir(&brush_b).unwrap();
+        fs::remove_dir_all(&brush_a).unwrap();
+        assert_eq!(load_tip(&first).unwrap().data,a.data);
+        fs::write(&first,b"corrupt").unwrap();
+        assert!(store_shared_mask(&root,&a).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn immutable_runtime_masks_share_pixels_and_release_unused_allocations(){
+        let mut table=MaskInternTable::new();
+        let a=TipMask{width:2,height:1,data:vec![17,255]};
+        let b=TipMask{width:1,height:2,data:a.data.clone()};
+        let first=intern_mask_in(&mut table,a.clone());
+        let same=intern_mask_in(&mut table,a.clone());
+        let different=intern_mask_in(&mut table,b);
+        assert!(Arc::ptr_eq(&first,&same));assert!(!Arc::ptr_eq(&first,&different));
+        let weak=Arc::downgrade(&first);
+        drop(first);drop(same);assert!(weak.upgrade().is_none());
+        let new=intern_mask_in(&mut table,a);
+        assert_eq!(new.data,vec![17,255]);
+    }
+    #[test]
     fn portable_pack_round_trips_resources_without_machine_paths(){
         let mut meta=dual_test_meta(1.0);meta.name="Charcoal".into();meta.group="Dry Media".into();
         meta.source_path="C:/private/user/source.abr".into();meta.icon_path="C:/private/icon.png".into();
@@ -4432,7 +4526,7 @@ mod dual_tests{
     fn primary_stamp_count_and_jitter_are_deterministic_and_bounded(){
         let mut meta=dual_test_meta(1.0);meta.dual=None;
         meta.primary_dynamics=PrimaryDynamics{scatter_count:4,..Default::default()};
-        let mut brush=RuntimeBrush{fixed_grain:None,dual_tip:None,meta,tips:vec![round_tip(24,0.9)],icon:None,hokusai:None};
+        let mut brush=RuntimeBrush{fixed_grain:None,dual_tip:None,meta,tips:vec![Arc::new(round_tip(24,0.9))],icon:None,hokusai:None};
         let mut stroke=dual_test_stroke();
         let mut four=Vec::new();emit_stamps(&stroke,&brush,Some(8000),|s|four.push(s));
         brush.meta.primary_dynamics=PrimaryDynamics::default();
@@ -4478,7 +4572,7 @@ mod dual_tests{
     #[test]
     fn transfer_dynamics_change_stamp_alpha_and_shape(){
         let mut meta=dual_test_meta(1.0);meta.dual=None;
-        let mut brush=RuntimeBrush{fixed_grain:None,dual_tip:None,meta,tips:vec![round_tip(24,0.9)],icon:None,hokusai:None};
+        let mut brush=RuntimeBrush{fixed_grain:None,dual_tip:None,meta,tips:vec![Arc::new(round_tip(24,0.9))],icon:None,hokusai:None};
         let stroke=dual_test_stroke();
         let mut old=Vec::new();emit_stamps(&stroke,&brush,None,|s|old.push((s.flow,s.across)));
         brush.meta.primary_dynamics=PrimaryDynamics{opacity_jitter:0.8,flow_jitter:0.8,roundness_jitter:0.8,..Default::default()};
@@ -4511,7 +4605,7 @@ mod dual_tests{
         let mut meta=dual_test_meta(1.0);meta.dual=None;
         let mut grain=grain_from_mask(TipMask{width:2,height:1,data:vec![64,64]},1.0,0.9,false).unwrap();
         grain.canvas_fixed=true;
-        let mut brush=RuntimeBrush{fixed_grain:Some(grain),dual_tip:None,meta,tips:vec![round_tip(24,0.9)],icon:None,hokusai:None};
+        let mut brush=RuntimeBrush{fixed_grain:Some(grain),dual_tip:None,meta,tips:vec![Arc::new(round_tip(24,0.9))],icon:None,hokusai:None};
         let mut stroke=dual_test_stroke();
         stroke.points[1].x=5010.0;
         let (textured,x,y,step)=dynamic_color_raster(&stroke,&brush,[30,80,150,255]).unwrap();
@@ -4533,12 +4627,12 @@ mod dual_tests{
     fn independent_dual_raster_contains_primary_and_secondary_coverage(){
         let stroke=dual_test_stroke();
         let mut with_meta=dual_test_meta(1.0);
-        let with_dual=RuntimeBrush{fixed_grain:None,dual_tip:Some(round_tip(12,0.9)),
-            meta:with_meta.clone(),tips:vec![round_tip(24,0.9)],icon:None,hokusai:None};
+        let with_dual=RuntimeBrush{fixed_grain:None,dual_tip:Some(Arc::new(round_tip(12,0.9))),
+            meta:with_meta.clone(),tips:vec![Arc::new(round_tip(24,0.9))],icon:None,hokusai:None};
         let (with_pix,_,_,_)=dynamic_color_raster(&stroke,&with_dual,[30,80,150,255]).unwrap();
         with_meta.dual=None;
         let primary=RuntimeBrush{fixed_grain:None,dual_tip:None,meta:with_meta,
-            tips:vec![round_tip(24,0.9)],icon:None,hokusai:None};
+            tips:vec![Arc::new(round_tip(24,0.9))],icon:None,hokusai:None};
         let (primary_pix,_,_,_)=dynamic_color_raster(&stroke,&primary,[30,80,150,255]).unwrap();
         assert_ne!(with_pix.data(),primary_pix.data(),
             "independent secondary stamps must change the rendered raster even when their coverage stays inside the primary tip");
@@ -4546,8 +4640,8 @@ mod dual_tests{
     #[test]
     fn secondary_spacing_scales_with_its_own_tip_size(){
         let mut meta=dual_test_meta(1.0);meta.spacing=0.2;
-        let brush=RuntimeBrush{fixed_grain:None,dual_tip:Some(round_tip(12,0.9)),meta,
-            tips:vec![round_tip(24,0.9)],icon:None,hokusai:None};
+        let brush=RuntimeBrush{fixed_grain:None,dual_tip:Some(Arc::new(round_tip(12,0.9))),meta,
+            tips:vec![Arc::new(round_tip(24,0.9))],icon:None,hokusai:None};
         let dual=brush.meta.dual.as_ref().unwrap();
         assert!((dual_spacing_ratio(&brush,dual)-0.2).abs()<0.001);
     }
@@ -4557,7 +4651,7 @@ mod dual_tests{
         let make=|pressure_count:bool,count:u8|{
             let mut meta=dual_test_meta(1.0);
             let d=meta.dual.as_mut().unwrap();d.scatter_count=count;d.count_jitter=0.0;d.count_pressure=pressure_count;
-            RuntimeBrush{fixed_grain:None,dual_tip:Some(round_tip(12,0.9)),meta,tips:vec![round_tip(24,0.9)],icon:None,hokusai:None}
+            RuntimeBrush{fixed_grain:None,dual_tip:Some(Arc::new(round_tip(12,0.9))),meta,tips:vec![Arc::new(round_tip(24,0.9))],icon:None,hokusai:None}
         };
         let mut single=Vec::new();emit_dual_stamps(&stroke,&make(false,1),Some(8000),|s|single.push(s));
         let mut quadruple=Vec::new();emit_dual_stamps(&stroke,&make(false,4),Some(8000),|s|quadruple.push(s));
@@ -4579,8 +4673,8 @@ mod dual_tests{
         dual.scatter=0.0;
         dual.scatter_count=16;
         dual.count_jitter=0.0;
-        let brush=RuntimeBrush{fixed_grain:None,dual_tip:Some(round_tip(12,0.9)),
-            meta,tips:vec![round_tip(24,0.9)],icon:None,hokusai:None};
+        let brush=RuntimeBrush{fixed_grain:None,dual_tip:Some(Arc::new(round_tip(12,0.9))),
+            meta,tips:vec![Arc::new(round_tip(24,0.9))],icon:None,hokusai:None};
         for budget in [2usize,17,128,8000]{
             let mut stamps=Vec::new();
             emit_dual_stamps(&stroke,&brush,Some(budget),|s|stamps.push(s));
@@ -4603,8 +4697,8 @@ mod dual_tests{
             let mut meta=dual_test_meta(spacing);
             let d=meta.dual.as_mut().unwrap();d.size_jitter=0.25;d.scatter_both_axes=true;
             d.scatter_pressure=true;d.flip_x=true;d.flip_y=true;
-            RuntimeBrush{fixed_grain:None,dual_tip:Some(round_tip(12,0.9)),meta,
-                tips:vec![round_tip(24,0.9)],icon:None,hokusai:None}
+            RuntimeBrush{fixed_grain:None,dual_tip:Some(Arc::new(round_tip(12,0.9))),meta,
+                tips:vec![Arc::new(round_tip(24,0.9))],icon:None,hokusai:None}
         };
         let mut normal=Vec::new();emit_dual_stamps(&stroke,&make(1.0),Some(8000),|s|normal.push(s));
         let mut dense=Vec::new();emit_dual_stamps(&stroke,&make(0.5),Some(8000),|s|dense.push(s));
@@ -5131,15 +5225,15 @@ fn install_portable(root:&Path,brush:PortableBrush)->Result<CustomBrushMeta,Stri
     let result=(||{
         meta.id=id;
         meta.tip_paths.clear();
-        for (i,tip) in brush.tips.iter().enumerate(){
-            let path=dir.join(format!("tip_{i}.png"));save_tip_png(tip,&path)?;
+        for tip in &brush.tips{
+            let path=store_shared_mask(root,tip)?;
             meta.tip_paths.push(path.to_string_lossy().into_owned());
         }
         if let (Some(g),Some(mask))=(&mut meta.grain,brush.grain){
-            let path=dir.join("grain.png");save_tip_png(&mask,&path)?;g.path=path.to_string_lossy().into_owned();
+            let path=store_shared_mask(root,&mask)?;g.path=path.to_string_lossy().into_owned();
         }
         if let (Some(d),Some(mask))=(&mut meta.dual,brush.dual){
-            let path=dir.join("dual_tip.png");save_tip_png(&mask,&path)?;d.path=path.to_string_lossy().into_owned();
+            let path=store_shared_mask(root,&mask)?;d.path=path.to_string_lossy().into_owned();
         }
         let icon_path=dir.join("icon.png");
         if let Some(icon)=brush.icon{save_icon_png(&icon,&icon_path)?;}
@@ -5205,7 +5299,8 @@ pub fn studio_freehand(meta:&CustomBrushMeta,resources:&StudioResources,paths:&[
     for tip in &mut tips{
         if let Some(d)=&draft.dual{if !d.independent{apply_dual(tip,&d.mask,d.scale,d.angle_deg,d.strength,&d.source_mode);}}
     }
-    let dual_tip=draft.dual.as_ref().filter(|d|d.independent).map(|d|d.mask.clone());
+    let dual_tip=draft.dual.as_ref().filter(|d|d.independent).map(|d|Arc::new(d.mask.clone()));
+    let tips=tips.into_iter().map(Arc::new).collect();
     let brush=RuntimeBrush{fixed_grain,dual_tip,meta:meta.clone(),tips,icon:None,hokusai:None};
     let mut canvas=Pixmap::new(360,168).ok_or("Preview allocation failed")?;
     canvas.fill(tiny_skia::Color::from_rgba8(250,250,250,255));
