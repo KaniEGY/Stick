@@ -7,7 +7,8 @@ use std::fs;
 use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use std::thread;
 use std::process::{Command, Stdio};
 use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
@@ -83,8 +84,56 @@ impl ImageExportFormat {
 }
 
 const MAX_FFMPEG_ARCHIVE_BYTES: usize = 180 * 1024 * 1024;
+const MAX_FFMPEG_STDERR_CAPTURE_BYTES: usize = 256 * 1024;
+const FFMPEG_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_FFMPEG_EXE_BYTES: u64 = 350 * 1024 * 1024;
 const MAX_FFMPEG_ZIP_ENTRIES: usize = 20_000;
+
+fn hide_ffmpeg_console(command:&mut Command){
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
+// Retain only a bounded diagnostic prefix while continuing to drain the pipe.
+// Stopping at the cap could block FFmpeg once the OS pipe fills.
+fn read_capped_and_drain<R:Read>(mut reader:R,limit:usize)->Vec<u8>{
+    let mut retained=Vec::with_capacity(limit.min(64*1024));
+    let mut buffer=[0u8;8192];
+    loop{
+        match reader.read(&mut buffer){
+            Ok(0)|Err(_)=>break,
+            Ok(read)=>{
+                let remaining=limit.saturating_sub(retained.len());
+                if remaining>0{retained.extend_from_slice(&buffer[..read.min(remaining)]);}
+            }
+        }
+    }
+    retained
+}
+
+fn ffmpeg_on_path_responds()->bool{
+    let mut command=Command::new("ffmpeg");
+    command.arg("-version").stdout(Stdio::null()).stderr(Stdio::null());
+    hide_ffmpeg_console(&mut command);
+    let Ok(mut child)=command.spawn() else{return false;};
+    let deadline=Instant::now()+FFMPEG_VERSION_PROBE_TIMEOUT;
+    loop{
+        match child.try_wait(){
+            Ok(Some(status))=>return status.success(),
+            Ok(None) if Instant::now()<deadline=>thread::sleep(Duration::from_millis(40)),
+            _=>{
+                let _=child.kill();
+                let _=child.wait();
+                return false;
+            }
+        }
+    }
+}
 
 fn parse_sha256_checksum(text: &str) -> Option<[u8; 32]> {
     let token = text.split_whitespace().next()?;
@@ -121,10 +170,8 @@ pub fn find_ffmpeg_executable() -> Option<PathBuf> {
             return Some(local_ffmpeg);
         }
     }
-    if let Ok(output) = Command::new("ffmpeg").arg("-version").output() {
-        if output.status.success() {
-            return Some(PathBuf::from("ffmpeg"));
-        }
+    if ffmpeg_on_path_responds() {
+        return Some(PathBuf::from("ffmpeg"));
     }
     let common_paths = [
         r"C:\ffmpeg\bin\ffmpeg.exe",
@@ -899,6 +946,7 @@ pub fn export_video_multi_format(
     // Stream raw frames directly to the encoder: no intermediate PNG
     // compression/decompression, no temporary frame directory.
     let mut cmd = Command::new(&ffmpeg_bin);
+    hide_ffmpeg_console(&mut cmd);
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo",
         "-pixel_format", "rgba", "-video_size", &size, "-framerate", &fps,
         "-i", "pipe:0", "-an"]);
@@ -933,10 +981,8 @@ pub fn export_video_multi_format(
     let mut stdin = child.stdin.take().ok_or("FFmpeg stdin unavailable")?;
     let mut stderr = child.stderr.take().ok_or("FFmpeg stderr unavailable")?;
     // Drain stderr concurrently so an encoder error can never block the pipe.
-    let stderr_reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stderr.read_to_end(&mut bytes);
-        bytes
+    let stderr_reader = thread::spawn(move || {
+        read_capped_and_drain(stderr,MAX_FFMPEG_STDERR_CAPTURE_BYTES)
     });
 
     let write_result: Result<(), String> = (|| {
@@ -1001,8 +1047,9 @@ pub fn extract_video_frames(video_path: &Path, fps: u32, max_frames: usize) -> R
     let out_dir = new_video_import_dir(&root)?;
     let result = (|| {
         let pattern = out_dir.join("vid_%08d.png");
-        let status = Command::new(&ffmpeg_bin)
-            .args(["-y", "-i"]).arg(video_path)
+        let mut command=Command::new(&ffmpeg_bin);
+        hide_ffmpeg_console(&mut command);
+        let status = command.args(["-y", "-i"]).arg(video_path)
             .args(["-vf", &format!("fps={}", fps.max(1)), "-frames:v",
                 &max_frames.saturating_add(1).to_string()])
             .arg(&pattern)
@@ -1346,6 +1393,16 @@ mod layer_opacity_tests {
 #[cfg(test)]
 mod ffmpeg_security_tests {
     use super::*;
+
+    #[test]
+    fn ffmpeg_stderr_capture_is_bounded_but_fully_drained(){
+        let payload=vec![b'x';MAX_FFMPEG_STDERR_CAPTURE_BYTES+32_768];
+        let mut source=Cursor::new(payload);
+        let retained=read_capped_and_drain(&mut source,MAX_FFMPEG_STDERR_CAPTURE_BYTES);
+        assert_eq!(retained.len(),MAX_FFMPEG_STDERR_CAPTURE_BYTES);
+        assert_eq!(source.position(),(MAX_FFMPEG_STDERR_CAPTURE_BYTES+32_768) as u64);
+        assert!(retained.iter().all(|&byte|byte==b'x'));
+    }
 
     #[test]
     fn checksum_parser_requires_64_hex_characters() {
