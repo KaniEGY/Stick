@@ -140,3 +140,7 @@ The independent secondary-stamp mode now retains and applies scatter count (1–
 ## Long secondary stroke budget
 
 The independent secondary sampler reserves its total stamp budget across the full path, taking Count into account before sampling centers. This prevents high-count live previews from dropping the tail. Preview retains the existing 8,000-secondary-stamp budget; direct export is bounded at 64,000 secondary stamps rather than potentially 320,000. On extreme paths density is reduced to preserve both endpoints; short ordinary strokes retain their configured spacing and count. A regression covers a 40,000-unit path with Count 16, several small budgets, zero budget and export.
+
+## Imported texture cache lifecycle
+
+Custom primary and secondary RGB tip textures and brush icons share a per-egui-context LRU with a 64 MiB RGBA payload budget and 256-entry limit. Runtime register, refresh and removal advance a process-local generation; the next tip/icon lookup discards stale entries. The generation also participates in dynamic-raster signatures and native Hokusai stroke cache identities, preventing stale brush preview after a preset is changed. Raster caches retain their existing independent limits. The budgets count resident cache payload, not transient uploads or all process/GPU allocations. Regression tests cover LRU recency, byte and entry limits, generation invalidation and actual texture handle reuse.

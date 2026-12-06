@@ -451,6 +451,11 @@ struct RuntimeBrush {
 }
 
 static RUNTIME: OnceLock<RwLock<HashMap<String, RuntimeBrush>>> = OnceLock::new();
+// Cache generation changes while holding the runtime write lock. Readers
+// cannot observe newly registered masks with an old generation.
+static RUNTIME_GENERATION: AtomicU64 = AtomicU64::new(1);
+fn runtime_generation()->u64{RUNTIME_GENERATION.load(Ordering::Relaxed)}
+fn invalidate_runtime_textures(){RUNTIME_GENERATION.fetch_add(1,Ordering::Relaxed);}
 
 fn runtime() -> &'static RwLock<HashMap<String, RuntimeBrush>> {
     RUNTIME.get_or_init(|| RwLock::new(HashMap::new()))
@@ -593,6 +598,7 @@ pub fn delete_brush(id: &str) {
     let _ = fs::remove_dir_all(brush_root().join(id));
     if let Ok(mut map) = runtime().write() {
         map.remove(id);
+        invalidate_runtime_textures();
     }
 }
 
@@ -723,12 +729,14 @@ fn register_meta(meta: &CustomBrushMeta) {
         meta.pressure_curves=meta.pressure_curves.normalized();
         meta.color_dynamics=meta.color_dynamics.normalized();
         map.insert(meta.id.clone(), RuntimeBrush { fixed_grain,dual_tip,meta, tips, icon, hokusai });
+        invalidate_runtime_textures();
     }
 }
 
 fn refresh_runtime(list: &[CustomBrushMeta]) {
     if let Ok(mut map) = runtime().write() {
         map.clear();
+        invalidate_runtime_textures();
     }
     for meta in list {
         register_meta(meta);
@@ -781,24 +789,68 @@ pub fn stroke_cache_token(stroke: &Stroke) -> String {
     format!("legacy-{:016x}", hasher.finish())
 }
 
+// Bound resident RGBA payload for imported tip and icon textures across
+// brushes and selected colors. This is not a total VRAM or process-memory limit.
+const MAX_TIP_TEXTURE_BYTES:u64=64*1024*1024;
+const MAX_TIP_TEXTURE_ENTRIES:usize=256;
+
+#[derive(Clone,Default)]
+struct TipTextureCacheOrder{
+    generation:u64,
+    entries:Vec<(egui::Id,u64)>,
+}
+impl TipTextureCacheOrder{
+    fn touch(&mut self,generation:u64,key:egui::Id,bytes:u64)->Vec<egui::Id>{
+        let mut evicted=Vec::new();
+        if self.generation!=generation{
+            evicted.extend(self.entries.drain(..).map(|(id,_)|id));
+            self.generation=generation;
+        }
+        self.entries.retain(|(id,_)|*id!=key);
+        self.entries.push((key,bytes));
+        let mut total=self.entries.iter().fold(0u64,|n,(_,size)|n.saturating_add(*size));
+        while self.entries.len()>1&&(self.entries.len()>MAX_TIP_TEXTURE_ENTRIES||total>MAX_TIP_TEXTURE_BYTES){
+            let (old,size)=self.entries.remove(0);
+            total=total.saturating_sub(size);
+            evicted.push(old);
+        }
+        evicted
+    }
+}
+fn cached_tip_texture(
+    ctx:&egui::Context,generation:u64,key:egui::Id,bytes:u64,
+    create:impl FnOnce()->egui::TextureHandle,
+)->egui::TextureHandle{
+    let order_key=egui::Id::new("stick_custom_tip_texture_lru_v1");
+    let cached=ctx.data_mut(|data|{
+        let mut order=data.get_temp::<TipTextureCacheOrder>(order_key).unwrap_or_default();
+        for old in order.touch(generation,key,bytes){data.remove::<egui::TextureHandle>(old);}
+        data.insert_temp(order_key,order);
+        data.get_temp::<egui::TextureHandle>(key)
+    });
+    cached.unwrap_or_else(||{
+        let handle=create();
+        ctx.data_mut(|data|data.insert_temp(key,handle.clone()));
+        handle
+    })
+}
+
 pub fn draw_icon(painter: &egui::Painter, rect: egui::Rect, id: &str) -> bool {
     let Ok(map) = runtime().read() else { return false };
     let Some(brush) = map.get(id) else { return false };
     let Some(icon) = brush.icon.as_ref() else { return false };
     let ctx = painter.ctx();
-    let key = egui::Id::new(("stick_custom_brush_icon", id.to_owned()));
-    let cached = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key));
-    let tex = cached.unwrap_or_else(|| {
+    let generation=runtime_generation();
+    let key=egui::Id::new(("stick_custom_brush_icon",generation,id));
+    let tex=cached_tip_texture(ctx,generation,key,u64::from(icon.width)*u64::from(icon.height)*4,||{
         let pixels = icon.rgba.chunks_exact(4)
             .map(|p| egui::Color32::from_rgba_unmultiplied(p[0],p[1],p[2],p[3]))
             .collect();
-        let handle = ctx.load_texture(
+        ctx.load_texture(
             format!("custom brush icon {id}"),
             egui::ColorImage { size:[icon.width as usize,icon.height as usize], pixels },
             egui::TextureOptions::LINEAR,
-        );
-        ctx.data_mut(|d| d.insert_temp(key, handle.clone()));
-        handle
+        )
     });
     painter.image(tex.id(), rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0,1.0)), egui::Color32::WHITE);
     true
@@ -857,6 +909,7 @@ fn dynamic_color_preview(painter:&egui::Painter,stroke:&Stroke,brush:&RuntimeBru
     // a new texture on every pointer sample.
     let key=egui::Id::new(("stick_color_dynamics",stroke_custom_id(stroke),stroke_cache_token(stroke)));
     let mut hash=std::collections::hash_map::DefaultHasher::new();
+    runtime_generation().hash(&mut hash);
     rgba.hash(&mut hash);stroke.base_width.to_bits().hash(&mut hash);
     for p in &stroke.points{p.x.to_bits().hash(&mut hash);p.y.to_bits().hash(&mut hash);p.pressure.to_bits().hash(&mut hash);}
     let signature=hash.finish();
@@ -905,8 +958,9 @@ pub fn preview(
     let Ok(map)=runtime().read() else { return false };
     let Some(brush)=map.get(id) else { return false };
     if !brush.meta.disabled_reason.is_empty() { return true; }
+    let generation=runtime_generation();
     if let Some(hokusai) = brush.hokusai.as_ref() {
-        let cache_id = format!("{}:{}", id, stroke_cache_token(stroke));
+        let cache_id = format!("{generation}:{id}:{}",stroke_cache_token(stroke));
         if crate::hokusai_engine::preview(painter, stroke, rgba, &to_screen, hokusai, &cache_id) {
             return true;
         }
@@ -921,32 +975,27 @@ pub fn preview(
         // Match built-in texture brushes: cache the actual selected RGB in the
         // alpha mask, rather than multiplying a white texture by a colored
         // translucent vertex in the preview shader.
-        let key=egui::Id::new(("stick_custom_brush_tip_rgb",id.to_owned(),i,rgba[0],rgba[1],rgba[2]));
-        let cached=ctx.data(|d|d.get_temp::<egui::TextureHandle>(key));
-        let tex=cached.unwrap_or_else(||{
+        let key=egui::Id::new(("stick_custom_brush_tip_rgb",generation,id,i,rgba[0],rgba[1],rgba[2]));
+        let tex=cached_tip_texture(ctx,generation,key,u64::from(tip.width)*u64::from(tip.height)*4,||{
             let pixels=tip.data.iter()
                 .map(|&a|egui::Color32::from_rgba_unmultiplied(rgba[0],rgba[1],rgba[2],a))
                 .collect();
-            let handle=ctx.load_texture(
+            ctx.load_texture(
                 format!("custom brush tip {id}:{i}"),
                 egui::ColorImage{size:[tip.width as usize,tip.height as usize],pixels},
                 egui::TextureOptions::LINEAR,
-            );
-            ctx.data_mut(|d|d.insert_temp(key,handle.clone()));
-            handle
+            )
         });
         meshes.push(egui::Mesh::with_texture(tex.id()));
     }
 
     let mut dual_mesh=if independent_dual{
         brush.dual_tip.as_ref().map(|tip|{
-            let key=egui::Id::new(("stick_custom_dual_tip_rgb",id.to_owned(),rgba[0],rgba[1],rgba[2]));
-            let cached=ctx.data(|d|d.get_temp::<egui::TextureHandle>(key));
-            let tex=cached.unwrap_or_else(||{
+            let key=egui::Id::new(("stick_custom_dual_tip_rgb",generation,id,rgba[0],rgba[1],rgba[2]));
+            let tex=cached_tip_texture(ctx,generation,key,u64::from(tip.width)*u64::from(tip.height)*4,||{
                 let pixels=tip.data.iter().map(|&a|egui::Color32::from_rgba_unmultiplied(rgba[0],rgba[1],rgba[2],a)).collect();
-                let handle=ctx.load_texture(format!("custom dual brush tip {id}"),
-                    egui::ColorImage{size:[tip.width as usize,tip.height as usize],pixels},egui::TextureOptions::LINEAR);
-                ctx.data_mut(|d|d.insert_temp(key,handle.clone()));handle
+                ctx.load_texture(format!("custom dual brush tip {id}"),
+                    egui::ColorImage{size:[tip.width as usize,tip.height as usize],pixels},egui::TextureOptions::LINEAR)
             });
             egui::Mesh::with_texture(tex.id())
         })
@@ -4137,5 +4186,47 @@ mod canvas_grain_tests{
             let g=map_abr_preset(b,Path::new("paper.abr")).unwrap().grain.unwrap();
             assert_eq!(g.canvas_fixed,!each_tip);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tip_texture_cache_tests{
+    use super::*;
+    #[test]
+    fn evicts_oldest_by_byte_budget_and_refreshes_recency(){
+        let mut order=TipTextureCacheOrder::default();
+        let a=egui::Id::new("a");let b=egui::Id::new("b");let c=egui::Id::new("c");
+        let bytes=MAX_TIP_TEXTURE_BYTES/2;
+        assert!(order.touch(1,a,bytes).is_empty());
+        assert!(order.touch(1,b,bytes).is_empty());
+        assert!(order.touch(1,a,bytes).is_empty());
+        assert_eq!(order.touch(1,c,bytes),vec![b]);
+        assert_eq!(order.entries,vec![(a,bytes),(c,bytes)]);
+    }
+    #[test]
+    fn bounds_count_and_discards_stale_generation(){
+        let mut order=TipTextureCacheOrder::default();
+        for i in 0..MAX_TIP_TEXTURE_ENTRIES+3{
+            order.touch(1,egui::Id::new(i),4);
+        }
+        assert_eq!(order.entries.len(),MAX_TIP_TEXTURE_ENTRIES);
+        assert_eq!(order.entries[0].0,egui::Id::new(3usize));
+        let key=egui::Id::new("new_generation");
+        assert_eq!(order.touch(2,key,4).len(),MAX_TIP_TEXTURE_ENTRIES);
+        assert_eq!(order.entries,vec![(key,4)]);
+    }
+    #[test]
+    fn cached_texture_reuses_handle_and_reloads_after_generation_change(){
+        let ctx=egui::Context::default();
+        let key=|generation|egui::Id::new(("test_tip",generation));
+        let first=cached_tip_texture(&ctx,1,key(1),4,||ctx.load_texture("first",
+            egui::ColorImage{size:[1,1],pixels:vec![egui::Color32::WHITE]},egui::TextureOptions::LINEAR));
+        let second=cached_tip_texture(&ctx,1,key(1),4,||panic!("cache miss"));
+        assert_eq!(first.id(),second.id());
+        let replacement=cached_tip_texture(&ctx,2,key(2),4,||ctx.load_texture("replacement",
+            egui::ColorImage{size:[1,1],pixels:vec![egui::Color32::BLACK]},egui::TextureOptions::LINEAR));
+        assert_ne!(first.id(),replacement.id());
+        assert!(ctx.data(|data|data.get_temp::<egui::TextureHandle>(key(1))).is_none());
     }
 }
