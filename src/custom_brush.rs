@@ -171,7 +171,7 @@ fn sample_mask(mask:&TipMask,x:f32,y:f32)->f32{
     a*(1.0-fy)+b*fy
 }
 fn dual_blend_mode_supported(mode:&str)->bool{
-    matches!(mode,"Nrml"|"normal"|"Mltp"|"multiply"|"Drkn"|"darken"|"Lghn"|"lighten"|
+    matches!(mode,"unspecified"|"Nrml"|"normal"|"Mltp"|"multiply"|"Drkn"|"darken"|"Lghn"|"lighten"|
         "Scrn"|"screen"|"Ovrl"|"overlay"|"SftL"|"softLight"|"HrdL"|"hardLight"|
         "CBrn"|"colorBurn"|"CDdg"|"colorDodge"|"linearBurn"|"hardMix"|"Dfrn"|"difference"|
         "Xclu"|"exclusion"|"Sbtr"|"subtract"|"Add "|"Add"|"linearDodge"|"Div "|"divide")
@@ -226,7 +226,6 @@ fn apply_dual(tip:&mut TipMask,secondary:&TipMask,scale:f32,angle_deg:f32,streng
             tip.data[i]=((original+(combined-original)*strength)*255.0).round().clamp(0.0,255.0) as u8;
         }
     }
-}
 }
 
 /// Independent texture resource. The first implementation repeats the grain
@@ -3681,6 +3680,7 @@ mod dual_tests{
         assert!((dual_blend_alpha(a,b,"Ovrl")-0.25).abs()<0.001);
         assert!((dual_blend_alpha(a,b,"unknown")-0.125).abs()<0.001);
     }
+    #[test]
     fn secondary_rotation_changes_coverage(){
         let secondary=TipMask{width:2,height:2,data:vec![255,0,0,0]};
         let mut tip=TipMask{width:2,height:2,data:vec![255;4]};

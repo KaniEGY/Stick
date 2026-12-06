@@ -84,7 +84,7 @@ impl BrushStudio{
                             slider(ui,&mut d.strength,0.0..=1.0,tr(lang,"Strength","القوة"));
                             ui.checkbox(&mut d.independent,tr(lang,"Independent secondary stamps","أختام مستقلة للرأس الثاني"));
                             if !d.independent{
-                                let selected=DUAL_BLEND_OPTIONS.iter().find(|(key,_,_)|*key==d.source_mode).map(|(_,en,ar)|tr(lang,en,ar))
+                                let selected=DUAL_BLEND_OPTIONS.iter().find(|(key,_,_)|*key==d.source_mode.as_str()).map(|(_,en,ar)|tr(lang,*en,*ar))
                                     .unwrap_or_else(||tr(lang,"Multiply (fallback)","ضرب (افتراضي)"));
                                 egui::ComboBox::from_label(tr(lang,"Dual mask blend mode","وضع دمج قناع الرأس الثاني"))
                                     .selected_text(selected).show_ui(ui,|ui|{
