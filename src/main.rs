@@ -139,7 +139,7 @@ enum ExportTaskState {
 enum VideoImportTaskState {
     Idle,
     Running,
-    Ready(Arc<Vec<PathBuf>>),
+    Ready(Arc<Vec<PathBuf>>,bool),
     Failed(String),
 }
 
@@ -5353,14 +5353,14 @@ impl StickApp {
             let result=exporter::extract_video_frames(&path,fps,available);
             let mut state=state_arc.lock().unwrap_or_else(|poison|poison.into_inner());
             *state=match result{
-                Ok(frames)=>VideoImportTaskState::Ready(Arc::new(frames)),
+                Ok((frames,truncated))=>VideoImportTaskState::Ready(Arc::new(frames),truncated),
                 Err(error)=>VideoImportTaskState::Failed(error),
             };
             ctx.request_repaint();
         });
     }
 
-    fn apply_imported_video_frames(&mut self,frames:&[PathBuf]){
+    fn apply_imported_video_frames(&mut self,frames:&[PathBuf],source_truncated:bool){
         if frames.is_empty(){
             self.project_notice_title=tr(self.config.lang,"Video import failed","تعذر استيراد الفيديو").to_string();
             self.project_notice_body=tr(self.config.lang,"FFmpeg did not produce any frames.","لم ينتج FFmpeg أي إطارات.").to_string();
@@ -5370,10 +5370,15 @@ impl StickApp {
         let available=timeline_ops::MAX_TIMELINE_FRAMES.saturating_sub(self.current_frame.saturating_sub(1));
         let count=frames.len().min(available);
         if count==0{
+            exporter::discard_imported_video_frames(frames);
             self.project_notice_title=tr(self.config.lang,"Video import failed","تعذر استيراد الفيديو").to_string();
             self.project_notice_body=tr(self.config.lang,"The timeline has no remaining frame capacity.","لا توجد مساحة إطارات متبقية في الخط الزمني.").to_string();
             self.show_project_notice=true;
             return;
+        }
+        let timeline_truncated=source_truncated||count<frames.len();
+        if count<frames.len(){
+            exporter::discard_imported_video_frame_files(&frames[count..]);
         }
         self.save_undo_state();
         let needed_len=self.current_frame.saturating_add(count.saturating_sub(1));
@@ -5406,11 +5411,13 @@ impl StickApp {
         self.active_tool_ui=ActiveToolUI::FreeTransform;
         self.has_unsaved_changes=true;
         self.play_sfx(SfxType::NewFrame);
-        if count<frames.len(){
+        if timeline_truncated{
             self.project_notice_title=tr(self.config.lang,"Video partially imported","تم استيراد جزء من الفيديو").to_string();
             self.project_notice_body=format!(
-                "{} / {} {}",
-                count,frames.len(),tr(self.config.lang,"frames fit in the remaining timeline.","إطارًا فقط تناسب المساحة المتبقية في الخط الزمني.")
+                "{} {}",
+                count,tr(self.config.lang,
+                    "frames imported; the source continues beyond the available timeline.",
+                    "إطار تم استيرادها؛ الفيديو الأصلي أطول من المساحة المتاحة في الخط الزمني.")
             );
             self.show_project_notice=true;
         }else{
@@ -5438,7 +5445,7 @@ impl StickApp {
                     });
                 ctx.request_repaint_after(Duration::from_millis(250));
             },
-            VideoImportTaskState::Ready(frames)=>{
+            VideoImportTaskState::Ready(frames,source_truncated)=>{
                 let mut action=0u8;
                 egui::Window::new(tr(self.config.lang,"Video ready","الفيديو جاهز"))
                     .id(egui::Id::new("stick_video_import_ready"))
@@ -5457,7 +5464,7 @@ impl StickApp {
                     *self.video_import_task_state.lock()
                         .unwrap_or_else(|poison|poison.into_inner())=VideoImportTaskState::Idle;
                     if action==1{
-                        self.apply_imported_video_frames(frames.as_slice());
+                        self.apply_imported_video_frames(frames.as_slice(),source_truncated);
                     }else{
                         exporter::discard_imported_video_frames(frames.as_slice());
                     }

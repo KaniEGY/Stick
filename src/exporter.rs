@@ -1034,7 +1034,7 @@ fn new_video_import_dir(root: &Path) -> Result<PathBuf, String> {
     Err("Could not create a unique video import directory.".into())
 }
 
-pub fn extract_video_frames(video_path: &Path, fps: u32, max_frames: usize) -> Result<Vec<PathBuf>, String> {
+pub fn extract_video_frames(video_path: &Path, fps: u32, max_frames: usize) -> Result<(Vec<PathBuf>,bool), String> {
     if max_frames == 0 { return Err("The timeline has no room for this video.".into()); }
     let exe_dir = std::env::current_exe()
         .ok()
@@ -1060,34 +1060,55 @@ pub fn extract_video_frames(video_path: &Path, fps: u32, max_frames: usize) -> R
             .filter_map(|e| e.ok().map(|entry| entry.path()))
             .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("png"))
             .collect();
-        if files.is_empty() || files.len() > max_frames {
-            return Err("Video is empty or exceeds the remaining timeline capacity.".into());
+        if files.is_empty() {
+            return Err("Video contains no decodable frames.".into());
         }
         files.sort();
-        Ok(files)
+        let truncated=files.len()>max_frames;
+        if truncated {
+            if let Some(extra)=files.pop(){let _=fs::remove_file(extra);}
+        }
+        Ok((files,truncated))
     })();
     if result.is_err() { let _ = fs::remove_dir_all(&out_dir); }
     result
+}
+
+fn is_generated_video_frame_name(name:&str)->bool{
+    let bytes=name.as_bytes();
+    bytes.len()==16&&&bytes[..4]==b"vid_"&&
+        bytes[4..12].iter().all(u8::is_ascii_digit)&&&bytes[12..]==b".png"
+}
+
+fn validated_video_import_dir(frames:&[PathBuf])->Option<PathBuf>{
+    let parent=frames.first()?.parent()?;
+    if frames.iter().any(|path|{
+        path.parent()!=Some(parent)||
+        !path.file_name().and_then(|name|name.to_str()).is_some_and(is_generated_video_frame_name)
+    }){return None;}
+    let root=std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir).join("Stick").join("ImportedVideo");
+    let root=fs::canonicalize(root).ok()?;
+    let directory=fs::canonicalize(parent).ok()?;
+    if directory.starts_with(&root)&&directory.parent()==Some(root.as_path())&&
+        directory.file_name().and_then(|name|name.to_str()).is_some_and(|name|name.starts_with("video_")){
+        Some(directory)
+    }else{None}
+}
+
+/// Remove selected generated frames without touching the frames retained by a partial import.
+pub fn discard_imported_video_frame_files(frames:&[PathBuf]){
+    let Some(directory)=validated_video_import_dir(frames) else{return;};
+    for path in frames{
+        if let Some(name)=path.file_name(){let _=fs::remove_file(directory.join(name));}
+    }
 }
 
 /// Remove only a video-import directory created by Stick. Every file must be
 /// one of the generated frame names and the canonical directory must remain
 /// under Stick's dedicated ImportedVideo root.
 pub fn discard_imported_video_frames(frames:&[PathBuf]){
-    let Some(parent)=frames.first().and_then(|path|path.parent()) else{return;};
-    if frames.is_empty()||frames.iter().any(|path|{
-        path.parent()!=Some(parent)||
-        !path.file_name().and_then(|name|name.to_str()).is_some_and(|name|{
-            name.starts_with("vid_")&&name.ends_with(".png")
-        })
-    }){return;}
-    let root=std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir).join("Stick").join("ImportedVideo");
-    let (Ok(root),Ok(directory))=(fs::canonicalize(&root),fs::canonicalize(parent)) else{return;};
-    if directory.starts_with(&root)&&directory.parent()==Some(root.as_path())&&
-        directory.file_name().and_then(|name|name.to_str()).is_some_and(|name|name.starts_with("video_")){
-        let _=fs::remove_dir_all(directory);
-    }
+    if let Some(directory)=validated_video_import_dir(frames){let _=fs::remove_dir_all(directory);}
 }
 
 #[cfg(test)]
@@ -1413,6 +1434,16 @@ mod layer_opacity_tests {
 #[cfg(test)]
 mod ffmpeg_security_tests {
     use super::*;
+
+    #[test]
+    fn imported_video_frame_names_are_strictly_generated_names(){
+        assert!(is_generated_video_frame_name("vid_00000001.png"));
+        assert!(is_generated_video_frame_name("vid_12345678.png"));
+        assert!(!is_generated_video_frame_name("vid_1.png"));
+        assert!(!is_generated_video_frame_name("vid_00000001.exe"));
+        assert!(!is_generated_video_frame_name("vid_00000001.png/../other"));
+        assert!(!is_generated_video_frame_name("other_00000001.png"));
+    }
 
     #[test]
     fn ffmpeg_stderr_capture_is_bounded_but_fully_drained(){
