@@ -72,6 +72,19 @@ impl BrushStudio{
                         ui.checkbox(&mut d.flip_x,tr(lang,"Random horizontal flip","قلب أفقي عشوائي"));
                         ui.checkbox(&mut d.flip_y,tr(lang,"Random vertical flip","قلب رأسي عشوائي"));
                     });
+                    ui.collapsing(tr(lang,"Transfer and roundness","تدفق الحبر والاستدارة"),|ui|{
+                        let d=&mut self.edited.primary_dynamics;
+                        slider(ui,&mut d.opacity_jitter,0.0..=1.0,tr(lang,"Opacity jitter","عشوائية الشفافية"));
+                        slider(ui,&mut d.opacity_min,0.0..=1.0,tr(lang,"Opacity jitter minimum","أدنى شفافية للعشوائية"));
+                        slider(ui,&mut d.flow_jitter,0.0..=1.0,tr(lang,"Flow jitter","عشوائية التدفق"));
+                        slider(ui,&mut d.flow_min,0.0..=1.0,tr(lang,"Minimum flow factor","أدنى معامل للتدفق"));
+                        ui.checkbox(&mut d.flow_pressure,tr(lang,"Flow follows pressure","التدفق يتبع الضغط"));
+                        slider(ui,&mut d.roundness_jitter,0.0..=1.0,tr(lang,"Roundness jitter","عشوائية الاستدارة"));
+                        slider(ui,&mut d.roundness_min,0.05..=1.0,tr(lang,"Minimum relative roundness","أدنى استدارة نسبية"));
+                        ui.checkbox(&mut d.roundness_pressure,tr(lang,"Roundness follows pressure","الاستدارة تتبع الضغط"));
+                        ui.small(tr(lang,"Opacity and flow factors multiply per stamp; roundness scales the existing tip shape.",
+                            "معاملات الشفافية والتدفق بتتضرب لكل ختم، والاستدارة بتغيّر شكل الرأس الموجود."));
+                    });
                     ui.collapsing(tr(lang,"Pen pressure","ضغط القلم"),|ui|{
                         let m=&mut self.edited;
                         slider(ui,&mut m.size_pressure,0.0..=1.0,tr(lang,"Size response","استجابة الحجم"));

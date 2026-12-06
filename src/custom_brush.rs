@@ -362,6 +362,14 @@ impl PressureCurves{
 #[derive(Serialize,Deserialize,Clone,Debug,PartialEq)]
 #[serde(default)]
 pub struct PrimaryDynamics{
+    pub opacity_jitter:f32,
+    pub opacity_min:f32,
+    pub flow_jitter:f32,
+    pub flow_min:f32,
+    pub flow_pressure:bool,
+    pub roundness_jitter:f32,
+    pub roundness_min:f32,
+    pub roundness_pressure:bool,
     pub size_jitter:f32,
     pub angle_jitter:f32,
     pub scatter_count:u8,
@@ -374,18 +382,45 @@ pub struct PrimaryDynamics{
 }
 impl Default for PrimaryDynamics{
     fn default()->Self{
-        Self{size_jitter:0.0,angle_jitter:0.0,scatter_count:1,count_jitter:0.0,
+        Self{opacity_jitter:0.0,opacity_min:0.0,flow_jitter:0.0,flow_min:0.0,
+            flow_pressure:false,roundness_jitter:0.0,roundness_min:0.05,roundness_pressure:false,
+            size_jitter:0.0,angle_jitter:0.0,scatter_count:1,count_jitter:0.0,
             scatter_both_axes:false,scatter_pressure:false,count_pressure:false,flip_x:false,flip_y:false}
     }
 }
 impl PrimaryDynamics{
     fn normalized(mut self)->Self{
         let clamp=|v:f32,max:f32|if v.is_finite(){v.clamp(0.0,max)}else{0.0};
+        self.opacity_jitter=clamp(self.opacity_jitter,1.0);
+        self.opacity_min=clamp(self.opacity_min,1.0);
+        self.flow_jitter=clamp(self.flow_jitter,1.0);
+        self.flow_min=clamp(self.flow_min,1.0);
+        self.roundness_jitter=clamp(self.roundness_jitter,1.0);
+        self.roundness_min=clamp(self.roundness_min,1.0).max(0.05);
         self.size_jitter=clamp(self.size_jitter,1.0);
         self.angle_jitter=clamp(self.angle_jitter,180.0);
         self.count_jitter=clamp(self.count_jitter,1.0);
         self.scatter_count=self.scatter_count.clamp(1,16);
         self
+    }
+    // A minimum is a lower bound on the random reduction, never an
+    // instruction to increase an already lower pressure-controlled value.
+    fn jitter_factor(level:f32,minimum:f32,jitter:f32,noise:f32)->f32{
+        let floor=minimum.min(level);
+        level-(level-floor)*jitter*noise
+    }
+    fn pressure_factor(p:f32,minimum:f32,enabled:bool)->f32{
+        if enabled{minimum+(1.0-minimum)*p.clamp(0.0,1.0)}else{1.0}
+    }
+    fn roundness_factor(&self,p:f32,noise:f32)->f32{
+        Self::jitter_factor(Self::pressure_factor(p,self.roundness_min,self.roundness_pressure),
+            self.roundness_min,self.roundness_jitter,noise).clamp(0.05,1.0)
+    }
+    fn transfer_factor(&self,opacity:f32,p:f32,opacity_noise:f32,flow_noise:f32)->f32{
+        let opacity=Self::jitter_factor(opacity,self.opacity_min,self.opacity_jitter,opacity_noise);
+        let flow=Self::jitter_factor(Self::pressure_factor(p,self.flow_min,self.flow_pressure),
+            self.flow_min,self.flow_jitter,flow_noise);
+        opacity*flow
     }
     fn count(&self,p:f32,seed:u32,ordinal:u32)->u32{
         let max=self.scatter_count.clamp(1,16) as u32;
@@ -1260,7 +1295,8 @@ fn emit_primary_dynamic_stamps(stroke:&Stroke,brush:&RuntimeBrush,d:&PrimaryDyna
         let p=(2.0*dab.radius/stroke.base_width.max(0.001)).clamp(0.0,1.5);
         let (size_p,opacity_p)=brush.meta.pressure_curves.response(p);
         let r=(stroke.base_width*0.5*((1.0-brush.meta.size_pressure)+brush.meta.size_pressure*size_p)*brush.meta.tip_scale).max(0.25);
-        let flow=brush.meta.flow*((1.0-brush.meta.opacity_pressure)+brush.meta.opacity_pressure*opacity_p).clamp(0.02,1.5);
+        let opacity_response=((1.0-brush.meta.opacity_pressure)+brush.meta.opacity_pressure*opacity_p).clamp(0.02,1.5);
+        let overall_pressure=curve_value(&brush.meta.pressure_curves.overall,p).clamp(0.0,1.0);
         for copy in 0..d.count(p,seed,ordinal).min(copies as u32){
             if emitted>=budget{return;}
             let salt=seed.wrapping_add(ordinal.wrapping_mul(0x9e3779b9)).wrapping_add(copy.wrapping_mul(0x85ebca6b));
@@ -1286,7 +1322,9 @@ fn emit_primary_dynamic_stamps(stroke:&Stroke,brush:&RuntimeBrush,d:&PrimaryDyna
             }else{emitted%brush.tips.len()};
             let tip=&brush.tips[idx];let max_side=tip.width.max(tip.height).max(1) as f32;
             let hw=size*tip.width as f32/max_side*if d.flip_x&&noise(79)<0.5{-1.0}else{1.0};
-            let hh=size*tip.height as f32/max_side*if d.flip_y&&noise(83)<0.5{-1.0}else{1.0};
+            let hh=size*tip.height as f32/max_side*d.roundness_factor(overall_pressure,noise(101))*
+                if d.flip_y&&noise(83)<0.5{-1.0}else{1.0};
+            let flow=brush.meta.flow*d.transfer_factor(opacity_response,overall_pressure,noise(103),noise(107));
             emit(Stamp{center:[x,y],along:[cos*hw,sin*hw],across:[-sin*hh,cos*hh],flow,tip_index:idx,is_dual:false});
             emitted+=1;
         }
@@ -2093,6 +2131,20 @@ fn map_abr_preset(brush:crate::procraft_abr::AbrBrush,path:&Path)->Option<Import
         primary_dynamics.size_jitter=d.size_jitter;
         primary_dynamics.angle_jitter=d.angle_jitter*360.0;
         primary_dynamics.flip_x=d.flip_x;primary_dynamics.flip_y=d.flip_y;
+        primary_dynamics.roundness_jitter=d.roundness_jitter;
+        primary_dynamics.roundness_pressure=d.roundness_control==BY_PRESSURE;
+        // Imported tips already contain the base roundness. The new factor
+        // is relative to that baked aspect, not a second absolute flattening.
+        if primary_dynamics.roundness_jitter>0.0||primary_dynamics.roundness_pressure{
+            primary_dynamics.roundness_min=(d.min_roundness/roundness).clamp(0.05,1.0);
+        }
+    }
+    if d.paint{
+        primary_dynamics.opacity_jitter=d.opacity_jitter;
+        if d.opacity_jitter>0.0{primary_dynamics.opacity_min=d.opacity_min;}
+        primary_dynamics.flow_jitter=d.flow_jitter;
+        primary_dynamics.flow_pressure=d.flow_control==BY_PRESSURE;
+        if d.flow_jitter>0.0||primary_dynamics.flow_pressure{primary_dynamics.flow_min=d.flow_min;}
     }
     if let Some(s)=brush.scatter{
         primary_dynamics.scatter_count=s.count.clamp(1,16) as u8;
@@ -2152,9 +2204,8 @@ fn map_abr_preset(brush:crate::procraft_abr::AbrBrush,path:&Path)->Option<Import
     if brush.color.is_some_and(|c|c.background>0.0){unsupported.push("foreground/background color mixing");}
     if brush.noise{unsupported.push("noise");}
     if brush.blend.as_deref().is_some_and(|s|s!="Nrml"){unsupported.push("blend mode");}
-    if d.roundness_jitter>0.0 || d.opacity_jitter>0.0 || d.flow_jitter>0.0{unsupported.push("roundness/opacity/flow jitter");}
-    if d.paint && d.flow_control!=0{unsupported.push("flow pressure");}
-    if d.tip && (d.size_control!=0 && d.size_control!=BY_PRESSURE || d.angle_control!=0 && d.angle_control!=ANGLE_BY_DIRECTION || d.roundness_control!=0){unsupported.push("other stylus controls");}
+    if d.paint && d.flow_control!=0&&d.flow_control!=BY_PRESSURE{unsupported.push("other flow stylus controls");}
+    if d.tip && (d.size_control!=0 && d.size_control!=BY_PRESSURE || d.angle_control!=0 && d.angle_control!=ANGLE_BY_DIRECTION || d.roundness_control!=0&&d.roundness_control!=BY_PRESSURE){unsupported.push("other stylus controls");}
     if d.paint && d.opacity_control!=0 && d.opacity_control!=BY_PRESSURE{unsupported.push("other opacity controls");}
     if brush.scatter.is_some_and(|s|(s.control!=0&&s.control!=BY_PRESSURE)||(s.count_control!=0&&s.count_control!=BY_PRESSURE)){unsupported.push("other scatter stylus controls");}
     let limitations=if unsupported.is_empty(){"No additional recognized unsupported settings.".to_owned()}else{format!("Not rendered: {}.",unsupported.join(", "))};
@@ -3983,6 +4034,54 @@ mod dual_tests{
         assert_eq!(d.size_jitter,0.4);assert_eq!(d.angle_jitter,90.0);assert!(d.flip_x);
         assert_eq!(d.scatter_count,7);assert_eq!(d.count_jitter,0.3);
         assert!(d.scatter_both_axes&&d.scatter_pressure&&d.count_pressure);
+    }
+    #[test]
+    fn primary_transfer_has_neutral_defaults_and_bounded_factors(){
+        let default=PrimaryDynamics::default();
+        assert_eq!(default.transfer_factor(0.3,0.0,0.9,0.9),0.3);
+        assert_eq!(default.roundness_factor(0.0,0.9),1.0);
+        let d=PrimaryDynamics{opacity_jitter:1.0,opacity_min:0.2,flow_jitter:1.0,flow_min:0.4,
+            flow_pressure:true,roundness_jitter:1.0,roundness_min:0.25,roundness_pressure:true,..Default::default()};
+        assert!((d.transfer_factor(1.0,1.0,1.0,1.0)-0.08).abs()<1e-5);
+        assert!((d.transfer_factor(0.1,0.0,1.0,1.0)-0.04).abs()<1e-5);
+        assert!((d.transfer_factor(1.0,0.0,0.0,0.0)-0.4).abs()<1e-5);
+        assert_eq!(d.roundness_factor(0.0,0.0),0.25);
+        assert_eq!(d.roundness_factor(1.0,0.0),1.0);
+        assert_eq!(d.roundness_factor(1.0,1.0),0.25);
+        assert_eq!(serde_json::from_str::<PrimaryDynamics>(&serde_json::to_string(&d).unwrap()).unwrap(),d);
+        let invalid=PrimaryDynamics{flow_min:f32::NAN,opacity_jitter:3.0,roundness_min:-1.0,..Default::default()}.normalized();
+        assert_eq!(invalid.flow_min,0.0);assert_eq!(invalid.opacity_jitter,1.0);assert_eq!(invalid.roundness_min,0.05);
+    }
+    #[test]
+    fn transfer_dynamics_change_stamp_alpha_and_shape(){
+        let mut meta=dual_test_meta(1.0);meta.dual=None;
+        let mut brush=RuntimeBrush{fixed_grain:None,dual_tip:None,meta,tips:vec![round_tip(24,0.9)],icon:None,hokusai:None};
+        let stroke=dual_test_stroke();
+        let mut old=Vec::new();emit_stamps(&stroke,&brush,None,|s|old.push((s.flow,s.across)));
+        brush.meta.primary_dynamics=PrimaryDynamics{opacity_jitter:0.8,flow_jitter:0.8,roundness_jitter:0.8,..Default::default()};
+        let collect=||{let mut v=Vec::new();emit_stamps(&stroke,&brush,None,|s|v.push((s.flow,s.across)));v};
+        let new=collect();assert_eq!(new,collect());assert_eq!(new.len(),old.len());
+        assert!(new.iter().zip(&old).any(|(n,o)|n.0<o.0));
+        assert!(new.iter().zip(&old).any(|(n,o)|n.1[0].hypot(n.1[1])<o.1[0].hypot(o.1[1])));
+        let mut low=stroke.clone();for p in &mut low.points{p.pressure=0.1;}
+        brush.meta.primary_dynamics=PrimaryDynamics{flow_pressure:true,flow_min:0.2,roundness_pressure:true,roundness_min:0.2,..Default::default()};
+        let mut high=Vec::new();emit_stamps(&stroke,&brush,None,|s|high.push(s));
+        let mut low_stamps=Vec::new();emit_stamps(&low,&brush,None,|s|low_stamps.push(s));
+        assert!(low_stamps[0].flow<high[0].flow);
+        assert!(low_stamps[0].across[1].abs()<high[0].across[1].abs());
+    }
+    #[test]
+    fn abr_transfer_and_relative_roundness_mapping(){
+        use crate::procraft_abr::{AbrBrush,AbrDynamics,BY_PRESSURE};
+        let b=AbrBrush{roundness:Some(0.5),dynamics:AbrDynamics{tip:true,roundness_control:BY_PRESSURE,
+            roundness_jitter:0.4,min_roundness:0.25,paint:true,opacity_jitter:0.3,opacity_min:0.2,
+            flow_control:BY_PRESSURE,flow_jitter:0.6,flow_min:0.1,..Default::default()},..Default::default()};
+        let draft=map_abr_preset(b,Path::new("transfer.abr")).unwrap();
+        let d=draft.primary_dynamics;
+        assert!(d.flow_pressure&&d.roundness_pressure);
+        assert_eq!(d.opacity_jitter,0.3);assert_eq!(d.opacity_min,0.2);
+        assert_eq!(d.flow_jitter,0.6);assert_eq!(d.flow_min,0.1);
+        assert_eq!(d.roundness_jitter,0.4);assert_eq!(d.roundness_min,0.5);
     }
     #[test]
     fn independent_dual_raster_contains_primary_and_secondary_coverage(){
