@@ -82,7 +82,7 @@ An independently implemented, bounded NSKeyedArchiver reader using the Rust plis
 
 ## Follow-up: Photoshop ABR descriptors
 
-Vendored ProCraft's standalone ABR reader from commit `e2450d559a711df9ced8884bbda577d55186f2b8` under MIT, with attribution and its original parser tests, including damaged-file tests. Stick maps real sampled/computed tips, diameter, spacing, angle, roundness, fixed flips, basic pressure, tool opacity/flow and lateral scatter. Original ABR files remain available; unsupported dynamics are reported. Grain, dual masks, wet mixing, nonlinear curves, exact transfer and advanced scatter remain unsupported. Legacy preview reader remains a compatibility fallback. No ProCraft GPU code is included.
+Vendored ProCraft's standalone ABR reader from commit `e2450d559a711df9ced8884bbda577d55186f2b8` under MIT, with attribution and its original parser tests, including damaged-file tests. Stick maps real sampled/computed tips, diameter, spacing, angle, roundness, fixed flips, basic pressure, tool opacity/flow and lateral scatter. Original ABR files remain available; unsupported dynamics are reported. Dual masks now support mapped blend modes and an optional independent secondary-stamp stream with count, count jitter, scatter, pressure control, size jitter and deterministic flips. Grain, wet mixing, nonlinear curves, exact transfer and secondary tilt-only dynamics remain unsupported. Legacy preview reader remains a compatibility fallback. No ProCraft GPU code is included.
 
 ## Follow-up: pressure response curves
 
@@ -94,7 +94,7 @@ ABR and keyed .brush/.brushset/.brushlibrary imports now retain embedded graysca
 
 ## Follow-up: dual brush stage 1
 
-ABR secondary descriptors and keyed Sub01 brush folders now produce an independent secondary tip resource (`dual_tip.png`). Metadata retains relative size, angle, strength and original blend-mode label. The runtime combines the primary tip and secondary tip in a bounded bilinear local coverage intersection, after grain, once per library registration. The same combined mask is used for preview and export. This is intentionally not Photoshop's independent secondary stroke stream, spacing/scatter/count dynamics or proprietary dual modes. Keyed Sub01 folders are not treated as independent brushes at the root. Tests cover mask intersection, strength, rotation, ABR mapping and metadata round-trip. Existing installed brushes require reimport for this new mapping.
+ABR secondary descriptors and keyed Sub01 brush folders now produce an independent secondary tip resource (`dual_tip.png`). Metadata retains relative size, angle, strength and original blend-mode label. The runtime combines the primary tip and secondary tip in a bounded bilinear local coverage intersection, after grain, once per library registration. The same combined mask is used for preview and export. This stage originally provided a bounded local mask-combination path. The later dual-blend update adds supported ABR blend mappings to this legacy mode, while the independent secondary stream remains an opt-in mode. Keyed Sub01 folders are not treated as independent brushes at the root. Tests cover mask combination, strength, rotation, ABR mapping and metadata round-trip. Existing installed brushes require reimport for newly mapped source metadata.
 
 ## Follow-up: wet pickup stage 1
 
@@ -118,11 +118,11 @@ Grain metadata adds an optional canvas-fixed flag (legacy defaults to tip-local)
 
 ## Follow-up: independent dual-tip stamp stream
 
-Dual metadata gains backward-compatible optional fields: independent (default false), relative spacing (default 1.0), scatter, follow-stroke rotation and angle jitter. Legacy ABR dual presets continue to use the existing mask-intersection renderer. Users can opt into an independent secondary dab stream in Brush Studio; it has its own spacing multiplier, scale, scatter and deterministic angle jitter, and can follow stroke direction. The shared ordered raster path composites both streams for preview/export and wet pickup, while preserving the primary tip's normal renderer for legacy presets. Dry Studio preview uses the same stream. This is not yet a full Photoshop/Krita dual-brush implementation: secondary blend modes, separate tip collections, count/jitter controls and live wet mixing remain unsupported. Raster path bounds remain in force. Existing JSON metadata deserializes with legacy behavior.
+Dual metadata gains backward-compatible optional fields: independent (default false), relative spacing (default 1.0), scatter, count (1–16), count jitter, both-axis scatter, pressure-controlled count/scatter, size jitter, X/Y flips, follow-stroke rotation and angle jitter. Legacy ABR dual presets continue to use mask mode by default. Users can opt into an independent secondary dab stream in Brush Studio; it has its own spacing multiplier and scale, deterministic scatter/count variation, pressure response inherited from the primary brush, random flips and optional stroke-following rotation. The shared ordered raster path composites both streams for preview/export and wet pickup, while preserving the primary tip's normal renderer for legacy presets. Dry Studio preview uses the same stream. This is not yet full Photoshop/Krita parity: secondary tilt-specific dynamics, separate secondary tip collections and live wet mixing remain unsupported. Raster path bounds remain in force. Existing JSON metadata deserializes with legacy behavior.
 
 ## Dual stream verification
 
-The dual stream has dedicated regression coverage: legacy JSON defaults to mask mode; new metadata round-trips; independent secondary stamps preserve a stable seed across redraw/export; and reducing its spacing multiplier increases dab count without changing the primary spacing. Wet pickup now consumes both primary and independent secondary stamps in the same ordered stream.
+The dual stream has dedicated regression coverage: legacy JSON defaults to mask mode; new metadata round-trips; independent secondary stamps preserve a stable seed across redraw/export; changing spacing alters only the secondary stream; count and pressure controls are deterministic; and both streams change the shared raster output. Wet pickup now consumes both primary and independent secondary stamps in the same ordered stream.
 
 ## ProCraft secondary brush settings
 
