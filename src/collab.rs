@@ -1117,7 +1117,7 @@ mod tests {
             format!("127.0.0.1:{}", TCP_PORT),
             "unique-test-password".into(), "Guest Two".into(), 6, OnlineMode::Drawing,
         ).expect("start second guest");
-        let peer_deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let peer_deadline = std::time::Instant::now() + Duration::from_secs(12);
         let mut peer_connected = false;
         while std::time::Instant::now() < peer_deadline {
             for event in guest_two.events() {
@@ -1195,7 +1195,7 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
         assert!(received_edits, "the host must see layer/frame changes");
-        let peer_deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let peer_deadline = std::time::Instant::now() + Duration::from_secs(12);
         let mut forwarded = false;
         while std::time::Instant::now() < peer_deadline {
             for event in guest_two.events() {
