@@ -260,6 +260,27 @@ impl BrushStudio{
                         if self.edited.wet_color_model==M::RybArtistic{
                             ui.small(tr(lang,"Approximate artist's color wheel, not physical spectral pigments. Applies only to wet strokes.","تقريب فني لدائرة الألوان وليس محاكاة طيفية فيزيائية. يعمل مع الفرش الرطبة فقط."));
                         }
+                        let mut media=self.edited.media.is_some();
+                        if ui.checkbox(&mut media,tr(lang,"Artistic media controls","إعدادات الوسائط الفنية")).changed(){
+                            self.edited.media=media.then(custom_brush::MediaSettings::default);
+                        }
+                        if let Some(m)=self.edited.media.as_mut(){
+                            use custom_brush::{MediaKind as K,MediaSettings};
+                            let mut kind=m.kind;
+                            ui.horizontal_wrapped(|ui|{
+                                ui.selectable_value(&mut kind,K::Oil,tr(lang,"Oil","زيتي"));
+                                ui.selectable_value(&mut kind,K::Watercolor,tr(lang,"Watercolor","مائي"));
+                                ui.selectable_value(&mut kind,K::Ink,tr(lang,"Ink","حبر"));
+                            });
+                            if kind!=m.kind{*m=MediaSettings::preset(kind);}
+                            if ui.button(tr(lang,"Reset media preset","إعادة ضبط الوسيط")).clicked(){*m=MediaSettings::preset(m.kind);}
+                            slider(ui,&mut m.viscosity,0.0..=1.0,tr(lang,"Viscosity","اللزوجة"));
+                            slider(ui,&mut m.fluidity,0.0..=1.0,tr(lang,"Fluidity","السيولة"));
+                            slider(ui,&mut m.paint_load,0.0..=1.0,tr(lang,"Paint load","تحميل اللون"));
+                            slider(ui,&mut m.dilution,0.0..=1.0,tr(lang,"Dilution","التخفيف"));
+                            slider(ui,&mut m.accumulation,0.0..=1.0,tr(lang,"Accumulation","التراكم"));
+                            ui.small(tr(lang,"Artistic per-dab approximation; no fluid spread, drying or impasto geometry. Legacy smudge settings are preserved but inactive.","تقريب فني لكل ختم دون انتشار السوائل أو الجفاف أو تضاريس الألوان. إعدادات السحب القديمة محفوظة لكنها غير نشطة."));
+                        }else{
                         let mut explicit=self.edited.smudge.is_some();
                         if ui.checkbox(&mut explicit,tr(lang,"Independent smudge controls","إعدادات مستقلة لسحب الألوان")).changed(){
                             self.edited.smudge=explicit.then(custom_brush::SmudgeSettings::default);
@@ -273,6 +294,7 @@ impl BrushStudio{
                             ui.small(tr(lang,"100% mix carries sampled color only; no foreground paint on a blank layer.","عند 100% يتم نقل اللون الملتقط فقط دون إضافة لون الفرشة إلى طبقة فارغة."));
                         }else{
                             slider(ui,&mut self.edited.wet_mix,0.0..=1.0,tr(lang,"Legacy wet pickup","التقاط اللون بالنظام القديم"));
+                        }
                         }
                     });
                     ui.small(tr(lang,"Wet tests sample colored swatches, not the white display paper. Canvas wet preview is bounded; large strokes are resolved on release.","التجربة الرطبة تلتقط اللون من المساحات الملونة وليس ورق العرض الأبيض. معاينة اللوحة محدودة والضربات الكبيرة تُعالج عند رفع القلم."));
