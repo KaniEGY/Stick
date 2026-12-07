@@ -2255,6 +2255,7 @@ struct StickApp {
     new_symbol_name: String,
     allow_close: bool,
     current_stroke: Option<Stroke>,
+    wet_preview_cache:custom_brush::WetPreviewCache,
     stylus_tracker: TouchPressureTracker,
     native_pen:stylus::NativePenMonitor,
     texture_cache: HashMap<String, egui::TextureHandle>,
@@ -2497,6 +2498,7 @@ impl StickApp {
             new_symbol_name: "Symbol_1".to_string(),
             allow_close: false,
             current_stroke: None,
+            wet_preview_cache:Default::default(),
             stylus_tracker: TouchPressureTracker::default(),
             native_pen:Default::default(),
             texture_cache: HashMap::new(),
@@ -4457,6 +4459,7 @@ impl StickApp {
             return;
         }
         self.save_undo_state();
+        self.wet_preview_cache.clear();
         let vector = self.active_tool_ui == ActiveToolUI::VectorPen;
         self.current_stroke = Some(Stroke {
             points: vec![point], color: self.brush_color, fill_color: None, is_vector: vector,
@@ -4473,6 +4476,7 @@ impl StickApp {
     fn finish_freehand_stroke(&mut self, endpoint: Option<egui::Pos2>, now_time: f64) {
         self.stabilized_cursor = None;
         self.frame_velocity.reset();
+        self.wet_preview_cache.clear();
         let Some(mut stroke) = self.current_stroke.take() else { return };
         if let (Some(raw), Some(last)) = (endpoint.filter(|_| !stroke.is_vector), stroke.points.last()) {
             let end = self.snap_drawing_point(egui::pos2(last.x, last.y), raw);
@@ -13031,7 +13035,7 @@ impl eframe::App for StickApp {
                         if layer.background.is_some()||layer.effect!=crate::project::LayerEffectPreset::None{return None;}
                         let frame=self.project.evaluate_layer_at_frame(layer,self.current_frame);
                         if !frame.media_items.is_empty()||!frame.text_items.is_empty()||!frame.symbol_instances.is_empty(){return None;}
-                        custom_brush::wet_mix_preview(&previews[0],&frame.strokes,self.project.width,self.project.height)
+                        custom_brush::wet_mix_preview(&mut self.wet_preview_cache,&previews[0],&frame.strokes,self.project.width,self.project.height)
                     })
                 }else{None};
                 if let Some((mut pix,origin))=wet_preview{
@@ -13040,6 +13044,7 @@ impl eframe::App for StickApp {
                         mask.clip_brush_crop(pix.data_mut(),origin,size));
                     if visible{raster_patch::preview_pixmap(&painter,&pix,origin,8,&to_screen);}
                 }else{
+                self.wet_preview_cache.clear();
                 for (slot,preview) in previews.into_iter().enumerate() {
                     if let Some(mask)=self.pixel_selection.as_ref() {
                         raster_patch::preview_clipped(&painter,&preview,self.project.width,self.project.height,mask,slot,&to_screen);
@@ -13056,7 +13061,7 @@ impl eframe::App for StickApp {
                     }
                 }
                 }
-            }
+            }else{self.wet_preview_cache.clear();}
             if let (Some(p0), Some(p1)) = (self.shape_drag_start, self.shape_drag_current) {
                 let mut shape = build_geometric_stroke(self.selected_shape_kind, p0, p1, self.brush_color, self.shape_outline_size);
                 shape.opacity = self.shape_opacity;

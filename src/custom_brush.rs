@@ -1463,7 +1463,7 @@ pub fn export(
     true
 }
 
-#[derive(Clone,Copy)]
+#[derive(Clone,Copy,PartialEq)]
 struct Stamp {
     center:[f32;2],
     along:[f32;2],
@@ -4863,6 +4863,7 @@ impl WetBudget{
         w>0&&h>0&&u64::from(w)*u64::from(h)<=self.pixels&&work<=self.work
     }
 }
+#[derive(Clone,Copy)]
 struct WetReservoir{paint:[f32;3],loaded:[f32;3],amount:f32}
 impl WetReservoir{
     fn new(paint:[f32;3],amount:f32)->Self{Self{paint,loaded:paint,amount}}
@@ -4896,18 +4897,47 @@ pub fn wet_mix_patch(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32)->Result<Stro
     let (overlay,origin)=wet_mix_render(stroke,previous,w,h,WET_COMMIT)?;
     crate::raster_patch::from_pixmap(&overlay,origin).ok_or_else(||"Wet stroke produced no visible pixels".into())
 }
-/// Preview uses the very same dab evaluator, but cannot consume the full
-/// commit budget on each UI frame. Unsupported/large histories fall back.
-pub fn wet_mix_preview(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32)->Option<(Pixmap,(u32,u32))>{
+/// Cache one transient wet contact, never serialized with the document.
+/// Exact history equality is intentional: edits, undo, collaboration and
+/// keyframe changes must not accidentally reuse an obsolete backdrop.
+#[derive(Default)]
+pub struct WetPreviewCache{
+    entry:Option<WetPreviewEntry>,
+}
+impl WetPreviewCache{
+    pub fn clear(&mut self){self.entry=None;}
+}
+struct WetPreviewEntry{
+    generation:u64, history:Vec<Stroke>, key:WetRenderKey, stamps:Vec<Stamp>,
+    back:Pixmap, overlay:Pixmap, reservoir:WetReservoir,
+}
+#[derive(Clone,PartialEq)]
+struct WetRenderKey{
+    canvas:(u32,u32),crop:(u32,u32,u32,u32),brush_id:String,
+    paint:[f32;3],amount:f32,alpha:f32,seed:u32,
+}
+fn reusable_prefix(old:&[Stamp],new:&[Stamp])->Option<usize>{
+    new.starts_with(old).then_some(old.len())
+}
+/// Preview uses the same evaluator as commit; cache hits reuse the actual
+/// premultiplied surfaces and the reservoir, not an encoded image.
+pub fn wet_mix_preview(cache:&mut WetPreviewCache,stroke:&Stroke,previous:&[Stroke],w:u32,h:u32)->Option<(Pixmap,(u32,u32))>{
+    let result=wet_mix_preview_inner(cache,stroke,previous,w,h);
+    if result.is_none(){cache.clear();}
+    result
+}
+fn wet_mix_preview_inner(cache:&mut WetPreviewCache,stroke:&Stroke,previous:&[Stroke],w:u32,h:u32)->Option<(Pixmap,(u32,u32))>{
     if !WET_PREVIEW.accepts_history(previous){return None;}
     // Replaying compressed patches and complex imported strokes can cost
     // substantially more than their point counts imply. Bound live history.
     let mut replay_pixels=0u64;
+    let mut replay_encoded=0usize;
     let mut replay_work=0u64;
     for s in previous{
         if crate::raster_patch::is_patch(s){
             replay_pixels=replay_pixels.saturating_add(crate::raster_patch::preview_patch_pixels(s)?);
-            if replay_pixels>512*1024{return None;}
+            replay_encoded=replay_encoded.saturating_add(s.brush_texture_id.as_ref()?.len());
+            if replay_pixels>512*1024||replay_encoded>2*1024*1024{return None;}
         }else{
             if s.brush_texture_id.is_some()||!s.base_width.is_finite()||s.base_width.abs()>128.0||
                 s.points.iter().any(|p|!p.x.is_finite()||!p.y.is_finite()){return None;}
@@ -4919,15 +4949,22 @@ pub fn wet_mix_preview(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32)->Option<(P
             if replay_work>1024*1024{return None;}
         }
     }
-    wet_mix_render(stroke,previous,w,h,WET_PREVIEW).ok()
+    let id=stroke_custom_id(stroke)?;
+    // Snapshot brush and generation under the same read lock.
+    let (brush,generation)={
+        let map=runtime().read().ok()?;
+        (map.get(id)?.clone(),runtime_generation())
+    };
+    render_wet_dabs(stroke,previous,w,h,WET_PREVIEW,&brush,Some((cache,generation))).ok()
 }
 fn wet_mix_render(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBudget)->Result<(Pixmap,(u32,u32)),String>{
     let id=stroke_custom_id(stroke).ok_or("Missing wet brush")?;
     // Clone before replaying: export also takes the runtime lock.
     let brush=runtime().read().ok().and_then(|m|m.get(id).cloned()).ok_or("Wet brush unavailable")?;
-    render_wet_dabs(stroke,previous,w,h,budget,&brush)
+    render_wet_dabs(stroke,previous,w,h,budget,&brush,None)
 }
-fn render_wet_dabs(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBudget,brush:&RuntimeBrush)->Result<(Pixmap,(u32,u32)),String>{
+fn render_wet_dabs(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBudget,brush:&RuntimeBrush,
+    mut cache:Option<(&mut WetPreviewCache,u64)>)->Result<(Pixmap,(u32,u32)),String>{
     let amount=brush.meta.wet_mix.clamp(0.0,1.0);
     if !amount.is_finite()||amount<=0.01||brush.tips.is_empty(){return Err("No wet brush coverage".into());}
     if stroke.points.is_empty()||stroke.points.len()>budget.points||!stroke.base_width.is_finite()||
@@ -4960,15 +4997,25 @@ fn render_wet_dabs(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBudge
     let y1=(max_y+2.0).ceil().clamp(0.0,h as f32) as u32;
     let (cw,ch)=(x1.saturating_sub(x0),y1.saturating_sub(y0));
     if !budget.accepts_crop(cw,ch,work){return Err("Wet mix crop exceeds bounds".into());}
-    let mut back=Pixmap::new(cw,ch).ok_or("Could not allocate wet backdrop")?;
-    let mut overlay=Pixmap::new(cw,ch).ok_or("Could not allocate wet overlay")?;
-    let ts=Transform::from_translate(-(x0 as f32),-(y0 as f32));
-    for old in previous{crate::exporter::draw_skia_stroke(&mut back,old,ts);}
     let paint=[stroke.color[0],stroke.color[1],stroke.color[2]].map(|v|v as f32/255.0);
-    let mut reservoir=WetReservoir::new(paint,amount);
     let alpha=stroke.color[3] as f32/255.0*stroke.opacity.clamp(0.0,1.0);
     let seed=hash_id(&stroke_cache_token(stroke));
-    for (ordinal,stamp) in stamps.into_iter().enumerate(){
+    let key=WetRenderKey{canvas:(w,h),crop:(x0,y0,cw,ch),brush_id:brush.meta.id.clone(),paint,amount,alpha,seed};
+    let cached=cache.as_mut().and_then(|(cache,generation)|{
+        let entry=cache.entry.take()?;
+        if entry.generation!=*generation||entry.key!=key||entry.history!=previous{return None;}
+        let start=reusable_prefix(&entry.stamps,&stamps)?;
+        Some((entry.back,entry.overlay,entry.reservoir,start,entry.history))
+    });
+    let (mut back,mut overlay,mut reservoir,start,history)=if let Some(cached)=cached{cached}else{
+        let mut back=Pixmap::new(cw,ch).ok_or("Could not allocate wet backdrop")?;
+        let overlay=Pixmap::new(cw,ch).ok_or("Could not allocate wet overlay")?;
+        let ts=Transform::from_translate(-(x0 as f32),-(y0 as f32));
+        for old in previous{crate::exporter::draw_skia_stroke(&mut back,old,ts);}
+        (back,overlay,WetReservoir::new(paint,amount),0,
+            if cache.is_some(){previous.to_vec()}else{Vec::new()})
+    };
+    for (ordinal,stamp) in stamps.iter().copied().enumerate().skip(start){
         let depth=grain_stamp_depth(brush.fixed_grain.as_ref(),stamp.pressure,seed,ordinal as u32);
         let cx=stamp.center[0]-x0 as f32;let cy=stamp.center[1]-y0 as f32;
         let rgb=reservoir.dab(pickup_color(&back,cx,cy));
@@ -4995,11 +5042,40 @@ fn render_wet_dabs(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBudge
             over_pixel(&mut overlay.data_mut()[i..i+4],rgb,a);
         }}
     }
+    if let Some((cache,generation))=cache{
+        // Do not keep a result computed across a runtime-library change.
+        if runtime_generation()==generation{
+            cache.entry=Some(WetPreviewEntry{generation,history,key,stamps,back,
+                overlay:overlay.clone(),reservoir});
+        }else{cache.clear();}
+    }
     Ok((overlay,(x0,y0)))
 }
 #[cfg(test)]
 mod wet_mix_tests{
     use super::*;
+    #[test]
+    fn wet_cache_reuses_only_an_exact_dab_prefix(){
+        let a=Stamp{center:[2.,3.],along:[1.,0.],across:[0.,1.],
+            flow:0.5,pressure:1.,tip_index:0,is_dual:false};
+        let b=Stamp{center:[4.,3.],..a};
+        assert_eq!(reusable_prefix(&[a],&[a,b]),Some(1));
+        assert_eq!(reusable_prefix(&[a,b],&[a,b]),Some(2));
+        assert_eq!(reusable_prefix(&[a,b],&[a]),None);
+        assert_eq!(reusable_prefix(&[a],&[Stamp{flow:0.7,..a},b]),None);
+        assert_eq!(reusable_prefix(&[a],&[Stamp{is_dual:true,..a}]),None);
+    }
+    #[test]
+    fn reservoir_checkpoint_continues_exactly(){
+        let samples=[Some([0.,0.,1.]),None,Some([0.,1.,0.]),Some([1.,0.,0.])];
+        let mut full=WetReservoir::new([1.,0.,0.],0.6);
+        let all:Vec<_>=samples.into_iter().map(|s|full.dab(s)).collect();
+        let mut prefix=WetReservoir::new([1.,0.,0.],0.6);
+        prefix.dab(samples[0]);prefix.dab(samples[1]);
+        let mut restored=prefix;
+        assert_eq!(restored.dab(samples[2]),all[2]);
+        assert_eq!(restored.dab(samples[3]),all[3]);
+    }
     #[test]
     fn wet_reservoir_keeps_legacy_pickup_and_retention(){
         let mut r=WetReservoir::new([1.,0.,0.],0.5);
