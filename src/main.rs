@@ -3533,6 +3533,40 @@ impl StickApp {
         self.refresh_pixel_selection_preview(ctx);
     }
 
+    fn clear_selected_raster_pixels(&mut self){
+        let lang=self.config.lang;
+        if self.is_active_layer_locked()||self.editing_symbol_name.is_some()||
+            self.pixel_selection_context!=Some(self.selection_context()){return;}
+        let Some(mask)=self.pixel_selection.as_ref() else{return;};
+        let Some(layer)=self.project.layers.get(self.active_layer_idx) else{return;};
+        let Some(frame)=layer.keyframes.get(&self.current_frame) else{
+            self.status_message=tr(lang,"Select an authored raster keyframe first","اختر فريم راستر أصلي أولًا");return;
+        };
+        if layer.is_guide||layer.background.is_some()||layer.effect!=LayerEffectPreset::None||
+            !frame.media_items.is_empty()||!frame.text_items.is_empty()||!frame.symbol_instances.is_empty()||
+            frame.motion_tween||frame.tween_mode!=crate::project::TweenMode::None{
+            self.status_message=tr(lang,"Replacement requires an ordinary raster-only keyframe without effects or tweening",
+                "الاستبدال يتطلب فريم راستر فقط بدون مؤثرات أو تحريك تلقائي");return;
+        }
+        let replacement=match raster_patch::clear_composited_selection(&frame.strokes,self.project.width,self.project.height,mask){
+            Ok(Some(strokes))=>strokes,
+            Ok(None)=>return,
+            Err(e)=>{self.status_message=e;return;}
+        };
+        self.save_undo_state();
+        if let Some(frame)=self.project.layers.get_mut(self.active_layer_idx)
+            .and_then(|l|l.keyframes.get_mut(&self.current_frame)){
+            frame.strokes=replacement;
+            frame.timeline_marker=FrameMarkerKind::Legacy;
+            self.has_unsaved_changes=true;
+        }
+        self.clear_cel_selection();
+        self.layer_preview_cache.clear();
+        self.wet_preview_cache.clear();
+        self.status_message=tr(lang,"Selected pixels cleared; raster frame baked. Undo restores original patches.",
+            "تم مسح البكسلات المحددة ودمج فريم الراستر. التراجع يعيد الضربات الأصلية.");
+    }
+
     fn raster_bucket_fill(&mut self,seed:egui::Pos2) {
         let (w,h)=(self.project.width,self.project.height);
         if seed.x<0. || seed.y<0. || seed.x>=w as f32 || seed.y>=h as f32 {return;}
@@ -8798,6 +8832,13 @@ impl eframe::App for StickApp {
                         if ui.button(tr(lang,"Deselect","إلغاء التحديد")).clicked() {
                             self.clear_cel_selection();
                         }
+                    }
+
+                    if self.pixel_selection.is_some() && ui.add_enabled(!self.is_active_layer_locked(),
+                        egui::Button::new(tr(lang,"Clear pixels (bake frame)","مسح البكسلات (دمج الفريم)")))
+                        .on_hover_text(tr(lang,"Raster-only keyframe: composites existing patches, clears selected pixels and replaces the frame. Undo restores editable patches.",
+                            "فريم راستر فقط: يدمج الضربات ويمسح البكسلات المحددة ويستبدل الفريم. التراجع يعيد الضربات الأصلية.")).clicked(){
+                        self.clear_selected_raster_pixels();
                     }
 
                     let can_u=!self.undo_stack.is_empty();

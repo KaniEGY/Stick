@@ -22,6 +22,7 @@ impl DirtyRect{
 struct Tile<T>{
     data:Arc<Vec<T>>,
     dirty:DirtyRect,
+    pending:Option<DirtyRect>,
 }
 
 #[derive(Clone)]
@@ -73,6 +74,7 @@ impl<T:Copy+PartialEq> TilePlane<T>{
             let data=Arc::get_mut(&mut tile.data).ok_or("Raster tile is unexpectedly shared")?;
             data[local]=value;
             tile.dirty.include(lx,ly);
+            if let Some(r)=tile.pending.as_mut(){r.include(lx,ly);}else{tile.pending=Some(DirtyRect::pixel(lx,ly));}
             return Ok(true);
         }
         // Do not allocate transparent/default tiles for no-op writes.
@@ -84,7 +86,7 @@ impl<T:Copy+PartialEq> TilePlane<T>{
         data.try_reserve_exact(count as usize).map_err(|_|"Could not allocate raster tile")?;
         data.resize(count as usize,self.default);
         data[local]=value;
-        self.tiles.insert((tx,ty),Tile{data:Arc::new(data),dirty:DirtyRect::pixel(lx,ly)});
+        self.tiles.insert((tx,ty),Tile{data:Arc::new(data),dirty:DirtyRect::pixel(lx,ly),pending:Some(DirtyRect::pixel(lx,ly))});
         self.allocated_cells=total;
         Ok(true)
     }
@@ -129,7 +131,7 @@ impl RgbaTiles{
                 }
             }
             out.plane.tiles.insert((tx,ty),Tile{data:Arc::new(data),
-                dirty:DirtyRect{left:0,top:0,right:tw,bottom:th}});
+                dirty:DirtyRect{left:0,top:0,right:tw,bottom:th},pending:Some(DirtyRect{left:0,top:0,right:tw,bottom:th})});
             out.plane.allocated_cells+=count as u64;
         }}
         Ok(out)
@@ -138,13 +140,16 @@ impl RgbaTiles{
     /// A zeroed destination reconstructs the full plane; a nonzero
     /// destination must be a matching baseline for incremental use.
     pub(crate) fn write_dirty(&self,dst:&mut tiny_skia::Pixmap)->Result<(),&'static str>{
+        self.write_regions(dst,false)
+    }
+    fn write_regions(&self,dst:&mut tiny_skia::Pixmap,pending_only:bool)->Result<(),&'static str>{
         if (dst.width(),dst.height())!=(self.width(),self.height()){
             return Err("RGBA tile export dimensions differ");
         }
         let stride=self.width() as usize*4;
         for (&(tx,ty),tile) in &self.plane.tiles{
             let (tw,_)=self.plane.tile_size(tx,ty);
-            let r=tile.dirty;
+            let r=if pending_only{let Some(r)=tile.pending else{continue;};r}else{tile.dirty};
             for row in r.top..r.bottom{
                 let start=(row*tw+r.left) as usize;
                 let end=(row*tw+r.right) as usize;
@@ -155,6 +160,18 @@ impl RgbaTiles{
                 }
             }
         }
+        Ok(())
+    }
+    /// Acknowledge changes only when the caller already owns an exact
+    /// matching dense baseline. Full reconstruction bounds remain intact.
+    pub(crate) fn acknowledge(&mut self){
+        for tile in self.plane.tiles.values_mut(){tile.pending=None;}
+    }
+    /// Synchronize an exact baseline, including clear pixels. A failed
+    /// dimension check leaves pending changes available for retry.
+    pub(crate) fn sync_pending(&mut self,dst:&mut tiny_skia::Pixmap)->Result<(),&'static str>{
+        self.write_regions(dst,true)?;
+        self.acknowledge();
         Ok(())
     }
     pub(crate) fn to_pixmap(&self)->Result<tiny_skia::Pixmap,&'static str>{
@@ -186,6 +203,24 @@ mod tests{
         tiled.write_dirty(&mut dense).unwrap();
         assert_eq!(dense.data(),expected.data());
         assert!(tiled.write_dirty(&mut tiny_skia::Pixmap::new(1,1).unwrap()).is_err());
+    }
+    #[test]
+    fn pending_acknowledgement_preserves_full_export_and_snapshot(){
+        let mut dense=tiny_skia::Pixmap::new(257,129).unwrap();
+        dense.data_mut()[..4].copy_from_slice(&[20,0,0,255]);
+        let mut tiled=RgbaTiles::from_pixmap(&dense).unwrap();
+        tiled.acknowledge();
+        let snapshot=tiled.clone();
+        tiled.replace(0,[0;4]).unwrap();
+        tiled.replace(128,[0,30,0,255]).unwrap();
+        assert!(tiled.sync_pending(&mut tiny_skia::Pixmap::new(1,1).unwrap()).is_err());
+        assert!(tiled.plane.tiles.values().any(|t|t.pending.is_some()));
+        tiled.sync_pending(&mut dense).unwrap();
+        assert!(tiled.plane.tiles.values().all(|t|t.pending.is_none()));
+        assert_eq!(&dense.data()[..4],&[0;4]);
+        assert_eq!(&dense.data()[512..516],&[0,30,0,255]);
+        assert_eq!(tiled.to_pixmap().unwrap().data(),dense.data());
+        assert_eq!(snapshot.pixel(0),Some([20,0,0,255]));
     }
     #[test]
     fn empty_rgba_plane_exports_without_allocated_tiles(){

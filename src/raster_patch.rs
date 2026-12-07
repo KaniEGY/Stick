@@ -168,11 +168,63 @@ fn from_pixmap_impl(p:&Pixmap,origin:(u32,u32),tiled:bool)->Option<Stroke>{
 
 pub fn render(p:&mut Pixmap,s:&Stroke,ts:Transform) {
     let Some(img)=decode(s) else {return;};
+    render_decoded(p,s,ts,&img);
+}
+fn render_decoded(p:&mut Pixmap,s:&Stroke,ts:Transform,img:&Pixmap){
     let [a,b,_,d,..]=s.points.as_slice() else {return;};
     let w=img.width() as f32; let h=img.height() as f32;
     let transform=Transform::from_row((b.x-a.x)/w,(b.y-a.y)/w,(d.x-a.x)/h,(d.y-a.y)/h,a.x,a.y).post_concat(ts);
     let paint=PixmapPaint{opacity:s.opacity.clamp(0.,1.),quality:FilterQuality::Bilinear,..Default::default()};
     p.draw_pixmap(0,0,img.as_ref(),&paint,transform,None);
+}
+
+/// Transactional replacement of the composite of raster-only strokes.
+/// Deliberately reject vector content and transformed/off-canvas patches
+/// rather than flattening editable or hidden artwork without permission.
+/// None means unchanged; Some(empty) means a successful transparent frame.
+pub(crate) fn clear_composited_selection(strokes:&[Stroke],w:u32,h:u32,
+    mask:&crate::pixel_selection::PixelSelection)->Result<Option<Vec<Stroke>>,String>{
+    if w==0||h==0||u64::from(w)*u64::from(h)>MAX_PIXELS{
+        return Err("Raster frame exceeds replacement pixel budget".into());
+    }
+    if strokes.is_empty()||mask.count()==0{return Ok(None);}
+    if strokes.len()>2048{return Err("Raster frame exceeds replacement history budget".into());}
+    let mut dense=Pixmap::new(w,h).ok_or("Could not allocate raster replacement")?;
+    let mut replay_pixels=0u64;
+    for s in strokes{
+        if !is_patch(s)||s.is_vector||!s.opacity.is_finite()||!(0.0..=1.0).contains(&s.opacity){
+            return Err("Replacement requires raster patches only".into());
+        }
+        let [a,b,c,d]=s.points.as_slice() else{return Err("Invalid raster corners".into());};
+        // Exact, axis-aligned integer geometry only. No clipping away
+        // off-canvas pixels or resampling a transformed object.
+        if s.points.iter().any(|p|!p.x.is_finite()||!p.y.is_finite()||
+            p.x.fract()!=0.||p.y.fract()!=0.||p.x<0.||p.y<0.||p.x>w as f32||p.y>h as f32)||
+            a.x>=b.x||a.y>=d.y||a.y!=b.y||a.x!=d.x||c.x!=b.x||c.y!=d.y{
+            return Err("Replacement requires untransformed, in-canvas raster patches".into());
+        }
+        let img=decode(s).ok_or("Invalid embedded raster patch")?;
+        if b.x-a.x!=img.width() as f32||d.y-a.y!=img.height() as f32{
+            return Err("Replacement requires original raster size".into());
+        }
+        replay_pixels=replay_pixels.saturating_add(u64::from(img.width())*u64::from(img.height()));
+        if replay_pixels>MAX_PIXELS*4{return Err("Raster frame exceeds replacement replay budget".into());}
+        render_decoded(&mut dense,s,Transform::identity(),&img);
+    }
+    let mut tiled=crate::raster_tiles::RgbaTiles::from_pixmap(&dense)?;
+    tiled.acknowledge();
+    let mut changed=false;
+    for (i,p) in dense.data().chunks_exact(4).enumerate(){
+        if p[3]>0&&mask.contains((i%w as usize) as u32,(i/w as usize) as u32){
+            changed|=tiled.replace(i,[0;4])?;
+        }
+    }
+    if !changed{return Ok(None);}
+    tiled.sync_pending(&mut dense)?;
+    if dense.data().chunks_exact(4).all(|p|p[3]==0){return Ok(Some(Vec::new()));}
+    let patch=from_pixmap_tiled(&dense,(0,0)).filter(is_tiled)
+        .ok_or("Could not encode exact replacement; original frame preserved")?;
+    Ok(Some(vec![patch]))
 }
 
 pub fn preview<F:Fn(egui::Pos2)->egui::Pos2>(painter:&egui::Painter,s:&Stroke,opacity:f32,ox:f32,oy:f32,to_screen:&F) {
@@ -347,6 +399,33 @@ pub fn clipped(s:&Stroke,w:u32,h:u32,mask:&crate::pixel_selection::PixelSelectio
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn composite_replacement_clears_overlapping_paint_and_keeps_other_pixels(){
+        let mut bottom=Pixmap::new(130,1).unwrap();
+        bottom.fill(tiny_skia::Color::from_rgba8(255,0,0,255));
+        let mut top=Pixmap::new(130,1).unwrap();
+        top.fill(tiny_skia::Color::from_rgba8(0,0,255,128));
+        let strokes=vec![from_pixmap(&bottom,(0,0)).unwrap(),from_pixmap_tiled(&top,(0,0)).unwrap()];
+        let original=strokes.clone();
+        let mut reference=Pixmap::new(130,1).unwrap();
+        for s in &strokes{render(&mut reference,s,Transform::identity());}
+        let mut mask=crate::pixel_selection::PixelSelection::empty(130,1).unwrap();
+        assert!(mask.select_connected_color(reference.data(),(0,0),0));
+        assert_eq!(clear_composited_selection(&strokes,130,1,&mask).unwrap(),Some(Vec::new()));
+        mask.clear();
+        let mut selector=Pixmap::new(130,1).unwrap();
+        selector.data_mut()[512..516].copy_from_slice(&[0,255,0,255]);
+        assert!(mask.select_connected_color(selector.data(),(128,0),0));
+        let replacement=clear_composited_selection(&strokes,130,1,&mask).unwrap().unwrap();
+        let mut result=Pixmap::new(130,1).unwrap();
+        for s in &replacement{render(&mut result,s,Transform::identity());}
+        reference.data_mut()[512..516].fill(0);
+        assert_eq!(reference.data(),result.data());
+        assert_eq!(strokes,original);
+        assert!(clear_composited_selection(&replacement,130,1,&mask).unwrap().is_none());
+        let mut shifted=strokes.clone();shifted[0].points[0].x=-1.;
+        assert!(clear_composited_selection(&shifted,130,1,&mask).is_err());
+    }
     #[test]
     fn tiled_patch_round_trip_sparse_alpha_and_legacy_compatibility(){
         let mut p=Pixmap::new(257,129).unwrap();
