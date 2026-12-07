@@ -1673,20 +1673,30 @@ fn emit_dual_stamps(stroke:&Stroke,brush:&RuntimeBrush,live_budget:Option<usize>
     let copies_per_center=(dual.scatter_count.clamp(1,16) as usize).min((budget/2).max(1));
     let center_budget=(budget/copies_per_center).max(2);
     let seed=hash_id(&stroke_cache_token(stroke)).wrapping_add(hash_id(&brush.meta.id));
-    let mut ordinal=0u32;
-    let mut emitted=0usize;
-    let max_side=tip.width.max(tip.height).max(1) as f32;
-    let mut paint_one=|dab:crate::brush_engine::BrushDab,[dx,dy]:[f32;2]|{
+    let mut state=DualStampState::default();
+    visit_pressure_dabs_spaced_dense_bounded(&stroke.points,stroke.base_width,ratio,center_budget,|dab,dir|{
+        state.paint(stroke,brush,dual,tip,budget,copies_per_center,seed,dab,dir,&mut emit);
+    });
+}
+
+#[derive(Clone,Copy,Default)]
+struct DualStampState{
+    ordinal:u32,emitted:usize,
+}
+impl DualStampState{
+    fn paint(&mut self,stroke:&Stroke,brush:&RuntimeBrush,dual:&DualMeta,tip:&TipMask,
+        budget:usize,copies_per_center:usize,seed:u32,dab:crate::brush_engine::BrushDab,[dx,dy]:[f32;2],mut emit:impl FnMut(Stamp)){
+        let max_side=tip.width.max(tip.height).max(1) as f32;
         let p=(2.0*dab.radius/stroke.base_width.max(0.001)).clamp(0.0,1.5);
         let (size_p,opacity_p)=brush.meta.pressure_curves.response(p);
         let size_factor=(1.0-brush.meta.size_pressure)+brush.meta.size_pressure*size_p;
         let r=(stroke.base_width*0.5*size_factor*brush.meta.tip_scale*dual.scale).max(0.25);
         let flow=brush.meta.flow*((1.0-brush.meta.opacity_pressure)+brush.meta.opacity_pressure*opacity_p)
             .clamp(0.02,1.5)*dual.strength.clamp(0.0,1.0);
-        let count=dual_stamp_count(dual,p,seed,ordinal).min(copies_per_center as u32);
+        let count=dual_stamp_count(dual,p,seed,self.ordinal).min(copies_per_center as u32);
         for copy in 0..count{
-            if emitted>=budget{return;}
-            let salt=ordinal.wrapping_mul(0x9e3779b9).wrapping_add(copy.wrapping_mul(0x85ebca6b));
+            if self.emitted>=budget{return;}
+            let salt=self.ordinal.wrapping_mul(0x9e3779b9).wrapping_add(copy.wrapping_mul(0x85ebca6b));
             let mut sx=dab.x;let mut sy=dab.y;
             let spread=0.5*dual.scatter.clamp(0.0,3.0)*stroke.base_width*
                 if dual.scatter_pressure{p.clamp(0.0,1.0)}else{1.0};
@@ -1712,11 +1722,10 @@ fn emit_dual_stamps(stroke:&Stroke,brush:&RuntimeBrush,live_budget:Option<usize>
             emit(Stamp{center:[sx,sy],along:[cos*hw*sign_x,sin*hw*sign_x],
                 across:[-sin*hh*sign_y,cos*hh*sign_y],flow,
                  pressure:curve_value(&brush.meta.pressure_curves.overall,p).clamp(0.0,1.0),tip_index:0,is_dual:true});
-            emitted+=1;
+            self.emitted+=1;
         }
-        ordinal=ordinal.wrapping_add(1);
-    };
-    visit_pressure_dabs_spaced_dense_bounded(&stroke.points,stroke.base_width,ratio,center_budget,&mut paint_one);
+        self.ordinal=self.ordinal.wrapping_add(1);
+    }
 }
 
 fn emit_all_stamps(stroke:&Stroke,brush:&RuntimeBrush,live_budget:Option<usize>,mut emit:impl FnMut(Stamp)){
@@ -4926,23 +4935,52 @@ impl WetPreviewCache{
         {self.reused_dabs=0;}
     }
 }
-// Primary brushes map stable geometry to stamps once. Independent dual
-// streams retain canonical ordering via full replay for now.
+// Primary and secondary geometry are streamed independently. Output
+// remains primary-first, exactly like the canonical generator.
 struct WetDabStream{
     generation:u64,id:String,width:f32,ratio:f32,seed:u32,centers:usize,
     geometry:crate::brush_engine::DenseDabStream,stable:Vec<Stamp>,
     processed:usize,dynamic:DynamicStampState,
+    secondary:Option<WetSecondaryStream>,
+}
+struct WetSecondaryStream{
+    ratio:f32,centers:usize,geometry:crate::brush_engine::DenseDabStream,
+    stable:Vec<Stamp>,processed:usize,state:DualStampState,
+}
+impl WetSecondaryStream{
+    fn new(width:f32,ratio:f32,centers:usize)->Option<Self>{
+        Some(Self{ratio,centers,geometry:crate::brush_engine::DenseDabStream::new(width,ratio,centers)?,
+            stable:Vec::new(),processed:0,state:Default::default()})
+    }
+    fn append(&mut self,stroke:&Stroke,brush:&RuntimeBrush,dual:&DualMeta,tip:&TipMask,
+        budget:usize,copies:usize,seed:u32,output:&mut Vec<Stamp>)->Option<()>{
+        if !self.geometry.append(&stroke.points){return None;}
+        for sample in self.geometry.stable().iter().copied().skip(self.processed){
+            self.state.paint(stroke,brush,dual,tip,budget,copies,seed,sample.0,sample.1,|s|self.stable.push(s));
+        }
+        self.processed=self.geometry.stable().len();
+        output.extend_from_slice(&self.stable);
+        if let Some(sample)=self.geometry.endpoint(){
+            let mut provisional=self.state;
+            provisional.paint(stroke,brush,dual,tip,budget,copies,seed,sample.0,sample.1,|s|output.push(s));
+        }
+        Some(())
+    }
 }
 impl WetDabStream{
     fn generate(slot:&mut Option<Self>,stroke:&Stroke,brush:&RuntimeBrush,generation:u64)->Option<Vec<Stamp>>{
-        if brush.tips.is_empty()||brush.meta.dual.as_ref().is_some_and(|d|d.independent){
-            *slot=None;return None;
-        }
+        if brush.tips.is_empty(){*slot=None;return None;}
+        let secondary=brush.meta.dual.as_ref().filter(|d|d.independent);
+        let secondary_tip=if secondary.is_some(){
+            match brush.dual_tip.as_deref().filter(|tip|grain_mask_valid(tip)){
+                Some(tip)=>Some(tip),None=>{*slot=None;return None;}
+            }
+        }else{None};
         let dynamics=brush.meta.primary_dynamics.clone().normalized();
         let dynamic=dynamics!=PrimaryDynamics::default();
         // Legacy dynamic seeds hash the full path and change on append.
         // Only stable per-contact tokens can use this streaming path.
-        if dynamic&&stroke.brush_texture_id.as_deref().and_then(|v|v.strip_prefix("custom:"))
+        if (dynamic||secondary.is_some())&&stroke.brush_texture_id.as_deref().and_then(|v|v.strip_prefix("custom:"))
             .and_then(|v|v.split_once(':')).is_none(){
             *slot=None;return None;
         }
@@ -4954,16 +4992,24 @@ impl WetDabStream{
         let budget=8000usize;
         let copies=if dynamic{(dynamics.scatter_count as usize).min((budget/2).max(1))}else{1};
         let centers=(budget/copies).max(2);
-        let seed=if dynamic{hash_id(&stroke_cache_token(stroke)).wrapping_add(hash_id(&brush.meta.id))}else{0};
+        let seed=if dynamic||secondary.is_some(){hash_id(&stroke_cache_token(stroke)).wrapping_add(hash_id(&brush.meta.id))}else{0};
+        let secondary_spec=secondary.map(|d|{
+            let copies=(d.scatter_count.clamp(1,16) as usize).min((budget/2).max(1));
+            (dual_spacing_ratio(brush,d),(budget/copies).max(2),copies)
+        });
         let compatible=slot.as_ref().is_some_and(|s|s.generation==generation&&s.id==brush.meta.id&&
-            s.width==stroke.base_width&&s.ratio==ratio&&s.centers==centers&&s.seed==seed);
+            s.width==stroke.base_width&&s.ratio==ratio&&s.centers==centers&&s.seed==seed&&
+            s.secondary.as_ref().map(|v|(v.ratio,v.centers))==secondary_spec.map(|(r,c,_)|(r,c)));
         if !compatible{*slot=None;}
         if slot.as_mut().is_some_and(|s|!s.geometry.append(&stroke.points)){*slot=None;}
         if slot.is_none(){
             let mut geometry=crate::brush_engine::DenseDabStream::new(stroke.base_width,ratio,centers)?;
             if !geometry.append(&stroke.points){return None;}
             *slot=Some(Self{generation,id:brush.meta.id.clone(),width:stroke.base_width,ratio,seed,centers,
-                geometry,stable:Vec::new(),processed:0,dynamic:Default::default()});
+                geometry,stable:Vec::new(),processed:0,dynamic:Default::default(),
+                secondary:match secondary_spec{
+                    Some((r,c,_))=>Some(WetSecondaryStream::new(stroke.base_width,r,c)?),None=>None
+                }});
         }
         let stream=slot.as_mut()?;
         for (i,sample) in stream.geometry.stable().iter().copied().enumerate().skip(stream.processed){
@@ -4981,6 +5027,14 @@ impl WetDabStream{
                 provisional.paint(stroke,brush,&dynamics,budget,copies,seed,sample,|stamp|stamps.push(stamp));
             }else{
                 stamps.push(basic_stamp(stroke,brush,sample.0,sample.1,stamps.len() as u32));
+            }
+        }
+        if let (Some(dual),Some(tip),Some((_,_,copies)))=(secondary,secondary_tip,secondary_spec){
+            let appended=stream.secondary.as_mut()?.append(stroke,brush,dual,tip,budget,copies,seed,&mut stamps);
+            if appended.is_none(){
+                // Either sampler can hit its own budget or reject edited
+                // input. Never combine partial streams with stale geometry.
+                *slot=None;return None;
             }
         }
         Some(stamps)
@@ -5245,7 +5299,18 @@ fn render_wet_stamps(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBud
         (back,overlay,WetReservoir::new(paint,amount),0,
             if cache.is_some(){previous.to_vec()}else{Vec::new()},baseline,Vec::new())
     };
-    let targets=checkpoint_targets(stamps.len());
+    let mut targets=checkpoint_targets(stamps.len());
+    // For primary-first dual rendering, new primary dabs invalidate the
+    // preceding frame's secondary tail. Prefer a checkpoint before the
+    // provisional primary endpoint when a verified stream is available.
+    if let Some((cache,_))=cache.as_ref(){
+        if let Some(stream)=cache.stream.as_ref().filter(|s|s.secondary.is_some()){
+            let count=stream.stable.len();
+            if count>0&&count<stamps.len()&&stamps.starts_with(&stream.stable){
+                targets[0]=count;
+            }
+        }
+    }
     for (ordinal,stamp) in stamps.iter().copied().enumerate().skip(start){
         // Snapshots are taken BEFORE the dab; count is precisely the
         // number already rendered, including the reservoir state.
@@ -5441,6 +5506,46 @@ mod wet_mix_tests{
             assert_eq!(ao,bo);assert_eq!(a.data(),b.data());
         }
         stroke.brush_texture_id=Some("custom:dual-test".into());
+        assert!(WetDabStream::generate(&mut stream,&stroke,&brush,1).is_none());
+    }
+    #[test]
+    fn streamed_dual_brush_preserves_primary_first_order_and_pixels(){
+        let (mut stroke,mut brush,history)=wet_fixture();
+        let mut dual=super::dual_tests::dual_test_meta(0.8).dual.unwrap();
+        dual.scatter_count=3;dual.count_pressure=true;dual.count_jitter=0.2;
+        dual.size_jitter=0.2;dual.scatter_pressure=true;dual.scatter_both_axes=true;
+        dual.flip_x=true;dual.flip_y=true;
+        brush.meta.dual=Some(dual);brush.dual_tip=Some(Arc::new(round_tip(12,0.8)));
+        brush.meta.primary_dynamics.size_jitter=0.1;
+        stroke.base_width=6.;stroke.points.clear();
+        let mut stream=None;let mut cache=WetPreviewCache::default();
+        for (x,y,p) in [(12.,12.,0.2),(12.,12.,0.8),(25.,15.,0.7),(32.,30.,1.0),(10.,20.,0.5)]{
+            stroke.points.push(crate::project::StrokePoint{pen:None,x,y,pressure:p});
+            let actual=WetDabStream::generate(&mut stream,&stroke,&brush,1).unwrap();
+            let mut expected=Vec::new();emit_all_stamps(&stroke,&brush,Some(8000),|s|expected.push(s));
+            assert!(actual==expected);
+            let split=actual.iter().position(|s|s.is_dual).unwrap();
+            assert!(split>0&&actual[split..].iter().all(|s|s.is_dual));
+            let (a,ao)=render_wet_dabs(&stroke,&history,64,64,WET_PREVIEW,&brush,Some((&mut cache,1))).unwrap();
+            let (b,bo)=render_wet_dabs(&stroke,&history,64,64,WET_COMMIT,&brush,None).unwrap();
+            assert_eq!(ao,bo);assert_eq!(a.data(),b.data());
+            assert!(cache.stream.as_ref().unwrap().secondary.is_some());
+        }
+    }
+    #[test]
+    fn secondary_stream_rejects_legacy_seed_and_independent_budget_stretch(){
+        let (mut stroke,mut brush,_)=wet_fixture();
+        let mut dual=super::dual_tests::dual_test_meta(0.8).dual.unwrap();
+        dual.scatter_count=16;
+        brush.meta.dual=Some(dual);brush.dual_tip=Some(Arc::new(round_tip(12,0.8)));
+        stroke.points.truncate(1);
+        let mut stream=None;
+        assert!(WetDabStream::generate(&mut stream,&stroke,&brush,1).is_some());
+        stroke.points.push(crate::project::StrokePoint{pen:None,x:210.,y:20.,pressure:1.});
+        // Primary budget permits 200px, secondary center budget permits ~100px.
+        assert!(WetDabStream::generate(&mut stream,&stroke,&brush,1).is_none());
+        assert!(stream.is_none());
+        stroke.points.truncate(1);stroke.brush_texture_id=Some("custom:dual-test".into());
         assert!(WetDabStream::generate(&mut stream,&stroke,&brush,1).is_none());
     }
     #[test]
