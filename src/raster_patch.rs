@@ -5,16 +5,28 @@ use eframe::egui;
 use tiny_skia::{Pixmap,IntSize,Transform,PixmapPaint,FilterQuality};
 
 const PREFIX:&str="stick-raster-png-v1:";
+const TILE_PREFIX:&str="stick-raster-tiles-v1:";
+const TILE_MAGIC:&[u8;8]=b"STTILE01";
+const TILE_SIDE:u32=128;
+const TILE_HEADER:usize=24;
+const TILE_MAX_SIDE:u32=32768;
 const MAX_PIXELS:u64=16*1024*1024;
 const MAX_ENCODED:usize=96*1024*1024;
 
 pub fn is_patch(s:&Stroke)->bool {
-    s.brush_texture_id.as_deref().is_some_and(|id|id.starts_with(PREFIX))
+    s.brush_texture_id.as_deref().is_some_and(|id|id.starts_with(PREFIX)||id.starts_with(TILE_PREFIX))
 }
 
 /// Inspect the embedded PNG header only, without decoding the full image.
 pub(crate) fn preview_patch_pixels(s:&Stroke)->Option<u64>{
-    let data=s.brush_texture_id.as_deref()?.strip_prefix(PREFIX)?;
+    let id=s.brush_texture_id.as_deref()?;
+    if let Some(data)=id.strip_prefix(TILE_PREFIX){
+        if data.len()>1024*1024{return None;}
+        let bytes=STANDARD.decode(data.get(..32)?).ok()?;
+        let (w,h,_)=tile_header(&bytes)?;
+        return Some(u64::from(w)*u64::from(h));
+    }
+    let data=id.strip_prefix(PREFIX)?;
     // 24 PNG bytes = 32 base64 characters, aligned on a quantum boundary.
     if data.len()>1024*1024{return None;}
     let prefix=data.get(..32)?;
@@ -26,7 +38,12 @@ pub(crate) fn preview_patch_pixels(s:&Stroke)->Option<u64>{
     (pixels>0&&pixels<=MAX_PIXELS).then_some(pixels)
 }
 fn decode(s:&Stroke)->Option<Pixmap> {
-    let data=s.brush_texture_id.as_deref()?.strip_prefix(PREFIX)?;
+    let id=s.brush_texture_id.as_deref()?;
+    if let Some(data)=id.strip_prefix(TILE_PREFIX){
+        if data.len()>MAX_ENCODED{return None;}
+        return decode_tiles(&STANDARD.decode(data).ok()?);
+    }
+    let data=id.strip_prefix(PREFIX)?;
     if data.len()>MAX_ENCODED {return None;}
     let bytes=STANDARD.decode(data).ok()?;
     if bytes.len()<24 || &bytes[..8]!=b"\x89PNG\r\n\x1a\n" || &bytes[12..16]!=b"IHDR" {return None;}
@@ -36,10 +53,89 @@ fn decode(s:&Stroke)->Option<Pixmap> {
     Pixmap::decode_png(&bytes).ok()
 }
 
+fn read_u32(bytes:&[u8],offset:usize)->Option<u32>{
+    Some(u32::from_le_bytes(bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?))
+}
+fn tile_header(bytes:&[u8])->Option<(u32,u32,u32)>{
+    if bytes.get(..8)?!=TILE_MAGIC{return None;}
+    let w=read_u32(bytes,8)?;let h=read_u32(bytes,12)?;let n=read_u32(bytes,16)?;
+    if w==0||h==0||w>TILE_MAX_SIDE||h>TILE_MAX_SIDE||u64::from(w)*u64::from(h)>MAX_PIXELS||
+        n==0||n>w.div_ceil(TILE_SIDE)*h.div_ceil(TILE_SIDE)||read_u32(bytes,20)?!=0{return None;}
+    Some((w,h,n))
+}
+// Records: strictly increasing row-major tile index, compressed length,
+// independent zlib stream of premultiplied RGBA. Missing tiles are clear.
+fn encode_tiles(p:&Pixmap)->Option<String>{
+    use std::io::Write;
+    let (w,h)=(p.width(),p.height());
+    if w==0||h==0||w>TILE_MAX_SIDE||h>TILE_MAX_SIDE||u64::from(w)*u64::from(h)>MAX_PIXELS{return None;}
+    let nx=w.div_ceil(TILE_SIDE);let ny=h.div_ceil(TILE_SIDE);
+    let mut out=Vec::new();
+    out.extend_from_slice(TILE_MAGIC);out.extend_from_slice(&w.to_le_bytes());out.extend_from_slice(&h.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());out.extend_from_slice(&0u32.to_le_bytes());
+    let mut count=0u32;
+    for ty in 0..ny{for tx in 0..nx{
+        let (x,y)=(tx*TILE_SIDE,ty*TILE_SIDE);
+        let (tw,th)=((w-x).min(TILE_SIDE),(h-y).min(TILE_SIDE));
+        let row=|r:u32|{let i=((y+r) as usize*w as usize+x as usize)*4;&p.data()[i..i+tw as usize*4]};
+        if !(0..th).any(|r|row(r).iter().any(|&v|v!=0)){continue;}
+        let mut enc=flate2::write::ZlibEncoder::new(Vec::new(),flate2::Compression::fast());
+        for r in 0..th{enc.write_all(row(r)).ok()?;}
+        let compressed=enc.finish().ok()?;
+        let length=u32::try_from(compressed.len()).ok()?;
+        if out.len().checked_add(8)?.checked_add(compressed.len())?>MAX_ENCODED/4*3{return None;}
+        out.extend_from_slice(&(ty*nx+tx).to_le_bytes());out.extend_from_slice(&length.to_le_bytes());
+        out.extend_from_slice(&compressed);count+=1;
+    }}
+    if count==0{return None;}
+    out[16..20].copy_from_slice(&count.to_le_bytes());
+    let encoded=STANDARD.encode(out);
+    (encoded.len()<=MAX_ENCODED).then(||format!("{TILE_PREFIX}{encoded}"))
+}
+fn decode_tiles(bytes:&[u8])->Option<Pixmap>{
+    use std::io::Read;
+    let (w,h,n)=tile_header(bytes)?;
+    let nx=w.div_ceil(TILE_SIDE);let ny=h.div_ceil(TILE_SIDE);
+    let mut out=Pixmap::new(w,h)?;
+    let mut pos=TILE_HEADER;let mut previous=None;
+    for _ in 0..n{
+        let index=read_u32(bytes,pos)?;
+        let len=read_u32(bytes,pos.checked_add(4)?)? as usize;
+        pos=pos.checked_add(8)?;
+        if index>=nx*ny||previous.is_some_and(|v|index<=v)||len==0||len>128*1024{return None;}
+        let end=pos.checked_add(len)?;
+        let compressed=bytes.get(pos..end)?;pos=end;previous=Some(index);
+        let (x,y)=((index%nx)*TILE_SIDE,(index/nx)*TILE_SIDE);
+        let (tw,th)=((w-x).min(TILE_SIDE),(h-y).min(TILE_SIDE));
+        let expected=(tw*th*4) as usize;
+        let mut decoder=flate2::bufread::ZlibDecoder::new(compressed);
+        let mut raw=Vec::new();
+        raw.try_reserve_exact(expected+1).ok()?;
+        (&mut decoder).take((expected+1) as u64).read_to_end(&mut raw).ok()?;
+        if raw.len()!=expected||decoder.total_in()!=len as u64||
+            raw.chunks_exact(4).any(|p|p[..3].iter().any(|&v|v>p[3])){return None;}
+        for r in 0..th as usize{
+            let dst=((y as usize+r)*w as usize+x as usize)*4;
+            let src=r*tw as usize*4;
+            out.data_mut()[dst..dst+tw as usize*4].copy_from_slice(&raw[src..src+tw as usize*4]);
+        }
+    }
+    (pos==bytes.len()).then_some(out)
+}
+
+fn is_tiled(s:&Stroke)->bool{
+    s.brush_texture_id.as_deref().is_some_and(|id|id.starts_with(TILE_PREFIX))
+}
 /// Store only nontransparent pixels' bounding rectangle. Four editable corners
 /// give the patch normal translation/scale/rotation behavior without changing
 /// old strokes or requiring external files.
 pub fn from_pixmap(p:&Pixmap,origin:(u32,u32))->Option<Stroke> {
+    from_pixmap_impl(p,origin,false)
+}
+pub(crate) fn from_pixmap_tiled(p:&Pixmap,origin:(u32,u32))->Option<Stroke>{
+    from_pixmap_impl(p,origin,true)
+}
+fn from_pixmap_impl(p:&Pixmap,origin:(u32,u32),tiled:bool)->Option<Stroke>{
     let (w,h)=(p.width(),p.height());
     let (mut x0,mut y0,mut x1,mut y1)=(w,h,0,0);
     for (i,px) in p.data().chunks_exact(4).enumerate() {
@@ -50,20 +146,24 @@ pub fn from_pixmap(p:&Pixmap,origin:(u32,u32))->Option<Stroke> {
     }
     if x0>=x1 || y0>=y1 {return None;}
     let (cw,ch)=(x1-x0,y1-y0);
-    let mut data=Vec::with_capacity(cw as usize*ch as usize*4);
+    if u64::from(cw)*u64::from(ch)>MAX_PIXELS{return None;}
+    let mut data=Vec::new();data.try_reserve_exact(cw as usize*ch as usize*4).ok()?;
     for y in y0..y1 {
         let start=(y as usize*w as usize+x0 as usize)*4;
         data.extend_from_slice(&p.data()[start..start+cw as usize*4]);
     }
     let crop=Pixmap::from_vec(data,IntSize::from_wh(cw,ch)?)?;
-    let png=STANDARD.encode(crop.encode_png().ok()?);
-    if png.len()>MAX_ENCODED {return None;}
-    let (x,y)=((origin.0+x0) as f32,(origin.1+y0) as f32);
+    let id=if let Some(id)=tiled.then(||encode_tiles(&crop)).flatten(){id}else{
+        let png=STANDARD.encode(crop.encode_png().ok()?);
+        if png.len()>MAX_ENCODED{return None;}
+        format!("{PREFIX}{png}")
+    };
+    let (x,y)=(origin.0.checked_add(x0)? as f32,origin.1.checked_add(y0)? as f32);
     let (r,b)=(x+cw as f32,y+ch as f32);
     let points=[(x,y),(r,y),(r,b),(x,b)].into_iter().map(|(x,y)|StrokePoint{pen:None,x,y,pressure:1.}).collect();
     Some(Stroke{points,color:[0,0,0,0],fill_color:None,base_width:1.,
         is_vector:false,brush_preset:KritaBrushPreset::GPenInk,opacity:1.,
-        brush_texture_id:Some(format!("{PREFIX}{png}")),tip_shape:BrushTipShape::Round})
+        brush_texture_id:Some(id),tip_shape:BrushTipShape::Round})
 }
 
 pub fn render(p:&mut Pixmap,s:&Stroke,ts:Transform) {
@@ -204,10 +304,15 @@ pub fn erase_circle(mut s:Stroke,c:(f32,f32),r:f32)->(Option<Stroke>,bool) {
     }
     if !changed {return (Some(s),false);}
     if !pix.data().chunks_exact(4).any(|p|p[3]>0) {return (None,true);}
-    let Ok(bytes)=pix.encode_png() else {return (Some(s),false);};
-    let png=STANDARD.encode(bytes);
-    if png.len()>MAX_ENCODED {return (Some(s),false);}
-    s.brush_texture_id=Some(format!("{PREFIX}{png}"));
+    let id=if is_tiled(&s){
+        let Some(id)=encode_tiles(&pix) else{return (Some(s),false);};id
+    }else{
+        let Ok(bytes)=pix.encode_png() else{return (Some(s),false);};
+        let png=STANDARD.encode(bytes);
+        if png.len()>MAX_ENCODED{return (Some(s),false);}
+        format!("{PREFIX}{png}")
+    };
+    s.brush_texture_id=Some(id);
     (Some(s),true)
 }
 
@@ -236,12 +341,70 @@ pub fn clipped(s:&Stroke,w:u32,h:u32,mask:&crate::pixel_selection::PixelSelectio
     let (mut pix,origin)=rasterize(s,w,h)?;
     let size=(pix.width(),pix.height());
     if !mask.clip_brush_crop(pix.data_mut(),origin,size) {return None;}
-    from_pixmap(&pix,origin)
+    from_pixmap_impl(&pix,origin,is_tiled(s))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tiled_patch_round_trip_sparse_alpha_and_legacy_compatibility(){
+        let mut p=Pixmap::new(257,129).unwrap();
+        p.data_mut()[..4].copy_from_slice(&[17,29,45,67]);
+        let i=(128*257+256)*4;
+        p.data_mut()[i..i+4].copy_from_slice(&[100,20,0,200]);
+        let s=from_pixmap_tiled(&p,(5,7)).unwrap();
+        assert!(is_patch(&s)&&is_tiled(&s));
+        assert_eq!(preview_patch_pixels(&s),Some(257*129));
+        assert_eq!(decode(&s).unwrap().data(),p.data());
+        let serialized=serde_json::to_string(&s).unwrap();
+        let reopened:Stroke=serde_json::from_str(&serialized).unwrap();
+        assert_eq!(decode(&reopened).unwrap().data(),p.data());
+        let old=from_pixmap(&p,(5,7)).unwrap();
+        assert!(is_patch(&old)&&!is_tiled(&old)&&decode(&old).is_some());
+        let mut rendered=Pixmap::new(270,140).unwrap();
+        render(&mut rendered,&reopened,Transform::identity());
+        assert_eq!(&rendered.data()[(7*270+5)*4..(7*270+6)*4],&[17,29,45,67]);
+    }
+    #[test]
+    fn tiled_patch_rejects_invalid_records_and_trailing_data(){
+        let mut p=Pixmap::new(129,1).unwrap();
+        p.data_mut()[..4].copy_from_slice(&[255,0,0,255]);
+        p.data_mut()[512..516].copy_from_slice(&[0,255,0,255]);
+        let id=encode_tiles(&p).unwrap();
+        let raw=STANDARD.decode(id.strip_prefix(TILE_PREFIX).unwrap()).unwrap();
+        assert!(decode_tiles(&raw).is_some());
+        assert!(decode_tiles(&raw[..raw.len()-1]).is_none());
+        let mut extra=raw.clone();extra.push(0);
+        assert!(decode_tiles(&extra).is_none());
+        let mut duplicate=raw.clone();
+        let next=32+read_u32(&raw,28).unwrap() as usize;
+        duplicate[next..next+4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(decode_tiles(&duplicate).is_none());
+        let mut huge=raw;huge[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_tiles(&huge).is_none());
+    }
+    #[test]
+    fn tiled_patch_erase_and_selection_preserve_legacy_geometry(){
+        let mut p=Pixmap::new(130,1).unwrap();
+        p.data_mut()[..4].copy_from_slice(&[200,0,0,255]);
+        p.data_mut()[516..520].copy_from_slice(&[0,200,0,255]);
+        let s=from_pixmap_tiled(&p,(0,0)).unwrap();
+        let original=s.clone();
+        let (changed,edited)=erase_circle(s,(0.5,0.5),0.6);
+        assert!(edited);
+        let changed=changed.unwrap();
+        assert!(is_tiled(&changed));assert_eq!(changed.points,original.points);
+        assert_eq!(&decode(&changed).unwrap().data()[..4],&[0;4]);
+        assert_eq!(color_at(&changed,129.5,0.5),Some([0,200,0,255]));
+        assert_eq!(&decode(&original).unwrap().data()[..4],&[200,0,0,255]);
+        let mut mask=crate::pixel_selection::PixelSelection::empty(130,1).unwrap();
+        mask.select_smart_color(p.data(),(129,0),0,true);
+        let piece=clipped(&original,130,1,&mask).unwrap();
+        assert!(is_tiled(&piece));
+        assert_eq!(color_at(&piece,129.5,0.5),Some([0,200,0,255]));
+        assert!(color_at(&piece,0.5,0.5).is_none());
+    }
     #[test]
     fn raster_partial_eraser_preserves_other_pixels_and_corners() {
         let mut src=Pixmap::new(4,1).unwrap();

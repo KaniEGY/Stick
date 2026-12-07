@@ -5241,7 +5241,7 @@ pub fn wet_mix_patch(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32)->Result<Opti
 }
 fn wet_overlay_patch(overlay:&Pixmap,origin:(u32,u32))->Result<Option<Stroke>,String>{
     if overlay.data().chunks_exact(4).all(|p|p[3]==0){return Ok(None);}
-    crate::raster_patch::from_pixmap(overlay,origin).map(Some).ok_or_else(||"Could not encode wet stroke".into())
+    crate::raster_patch::from_pixmap_tiled(overlay,origin).map(Some).ok_or_else(||"Could not encode wet stroke".into())
 }
 /// Cache one transient wet contact, never serialized with the document.
 /// Exact history equality is intentional: edits, undo, collaboration and

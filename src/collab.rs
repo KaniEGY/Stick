@@ -23,7 +23,9 @@ pub const TCP_PORT: u16 = 47554;
 const DISCOVERY_PORT: u16 = 47553;
 const DISCOVER_REQUEST: &[u8] = b"STICK_STUDIO_LAN_DISCOVER_V1";
 // v6 hardens room-password challenge authentication.
-const PROTOCOL: u16 = 6;
+// v7 supports embedded tiled raster strokes. A v6 peer cannot render
+// their texture IDs; reject mixed sessions instead of silently losing paint.
+const PROTOCOL: u16 = 7;
 const MAX_PACKET: usize = 8 * 1024 * 1024;
 const MAX_MEMBERS: usize = 12;
 const MAX_CONNECTION_SLOTS: usize = 32;
