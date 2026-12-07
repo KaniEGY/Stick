@@ -303,8 +303,8 @@ impl BrushStudio{
                             ui.checkbox(&mut s.pressure_pickup,tr(lang,"Pressure controls pickup","ضغط القلم يتحكم في التقاط اللون"));
                             ui.checkbox(&mut s.displacement,tr(lang,"Pixel displacement (bake raster frame)","إزاحة البكسلات (دمج فريم الراستر)"));
                             if s.displacement{
-                                ui.small(tr(lang,"Moves premultiplied color and alpha using a round tip. Pickup and mix control strength; optional pressure. Other wet controls are inactive. Live preview on bounded single strokes up to 2 Mi-pixels; larger or mirrored strokes apply on release (commit limit 4 Mi-pixels). Raster-only keyframes. Undo restores original patches.",
-                                    "ينقل اللون والشفافية برأس دائري. الالتقاط والمزج يحددان القوة والضغط اختياري. باقي إعدادات الرطوبة غير نشطة. معاينة لحظية محدودة للضربة المفردة حتى 2 ميبي بكسل؛ الضربات الأكبر أو المتناظرة تظهر عند رفع القلم (حد الحفظ 4 ميبي بكسل). فريم راستر فقط. التراجع يعيد الضربات الأصلية."));
+                                ui.small(tr(lang,"Moves premultiplied color and alpha using a round tip. Pickup and mix control strength; optional pressure. Other wet controls are inactive. Live preview on bounded single strokes up to 2 Mi-pixels; larger or mirrored strokes apply on release (sparse canvases up to 8192 per side, 4 Mi-pixels of allocated tile payload). Raster-only keyframes. Undo restores original patches.",
+                                    "ينقل اللون والشفافية برأس دائري. الالتقاط والمزج يحددان القوة والضغط اختياري. باقي إعدادات الرطوبة غير نشطة. معاينة لحظية محدودة للضربة المفردة حتى 2 ميبي بكسل؛ الضربات الأكبر أو المتناظرة تظهر عند رفع القلم (لوحات متفرقة حتى 8192 لكل ضلع، و4 ميبي بكسل للبلاطات المخصصة). فريم راستر فقط. التراجع يعيد الضربات الأصلية."));
                             }else{
                                 ui.small(tr(lang,"100% mix carries sampled color only; no foreground paint on a blank layer.","عند 100% يتم نقل اللون الملتقط فقط دون إضافة لون الفرشة إلى طبقة فارغة."));
                             }

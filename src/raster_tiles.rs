@@ -131,6 +131,64 @@ impl RgbaTiles{
     pub(crate) fn new(w:u32,h:u32)->Result<Self,&'static str>{
         Ok(Self{plane:TilePlane::new(w,h,[0;4],u64::from(w)*u64::from(h))?})
     }
+    pub(crate) fn with_cell_budget(w:u32,h:u32,max_cells:u64)->Result<Self,&'static str>{
+        Ok(Self{plane:TilePlane::new(w,h,[0;4],max_cells)?})
+    }
+    /// Composite an integer-aligned, in-bounds patch using the same
+    /// tiny-skia source-over arithmetic as the dense renderer.
+    /// This operates on private transaction state; an error discards it.
+    pub(crate) fn composite_aligned_patch(&mut self,source:&tiny_skia::Pixmap,origin:(u32,u32),
+        opacity:f32,work:&mut u64,limit:u64)->Result<(),&'static str>{
+        let (x,y)=origin;
+        let right=x.checked_add(source.width()).ok_or("Raster origin overflow")?;
+        let bottom=y.checked_add(source.height()).ok_or("Raster origin overflow")?;
+        if right>self.width()||bottom>self.height()||!opacity.is_finite()||!(0.0..=1.0).contains(&opacity){
+            return Err("Invalid aligned raster patch");
+        }
+        if opacity==0.{return Ok(());}
+        for ty in y/TILE..=(bottom-1)/TILE{for tx in x/TILE..=(right-1)/TILE{
+            let (tw,th)=self.plane.tile_size(tx,ty);
+            let cells=u64::from(tw)*u64::from(th);
+            *work=work.saturating_add(cells);
+            if *work>limit{return Err("Sparse raster replay exceeds tile work budget");}
+            let key=(tx,ty);
+            let old=self.plane.tiles.get(&key);
+            let mut scratch=tiny_skia::Pixmap::new(tw,th).ok_or("Could not allocate raster tile scratch")?;
+            if let Some(tile)=old{
+                for (p,v) in scratch.data_mut().chunks_exact_mut(4).zip(tile.data.iter()){
+                    p.copy_from_slice(v);
+                }
+            }
+            let paint=tiny_skia::PixmapPaint{opacity,quality:tiny_skia::FilterQuality::Bilinear,..Default::default()};
+            scratch.draw_pixmap(0,0,source.as_ref(),&paint,
+                tiny_skia::Transform::from_translate(x as f32-(tx*TILE) as f32,y as f32-(ty*TILE) as f32),None);
+            let nondefault=scratch.data().chunks_exact(4).filter(|p|p.iter().any(|&v|v!=0)).count();
+            if nondefault==0&&old.is_none(){continue;}
+            let total=if old.is_some(){self.plane.allocated_cells}else{
+                self.plane.allocated_cells.checked_add(cells).ok_or("Sparse raster allocation overflow")?
+            };
+            if total>self.plane.max_cells{return Err("Sparse raster payload budget exceeded");}
+            let mut data=Vec::new();
+            data.try_reserve_exact(cells as usize).map_err(|_|"Could not allocate raster tile payload")?;
+            for p in scratch.data().chunks_exact(4){data.push([p[0],p[1],p[2],p[3]]);}
+            let bounds=DirtyRect{left:0,top:0,right:tw,bottom:th};
+            self.plane.tiles.insert(key,Tile{data:Arc::new(data),dirty:bounds,pending:Some(bounds),nondefault});
+            self.plane.allocated_cells=total;
+        }}
+        Ok(())
+    }
+    /// Visit only nonempty tiles, with one tile-sized dense scratch at a time.
+    pub(crate) fn visit_nonempty_tiles(&self,mut visit:impl FnMut((u32,u32),&tiny_skia::Pixmap)->Result<(),String>)
+        ->Result<(),String>{
+        for (&(tx,ty),tile) in &self.plane.tiles{
+            if tile.nondefault==0{continue;}
+            let (tw,th)=self.plane.tile_size(tx,ty);
+            let mut scratch=tiny_skia::Pixmap::new(tw,th).ok_or("Could not allocate tile export")?;
+            for (p,v) in scratch.data_mut().chunks_exact_mut(4).zip(tile.data.iter()){p.copy_from_slice(v);}
+            visit((tx*TILE,ty*TILE),&scratch)?;
+        }
+        Ok(())
+    }
     pub(crate) fn width(&self)->u32{self.plane.width}
     pub(crate) fn height(&self)->u32{self.plane.height}
     pub(crate) fn pixel(&self,i:usize)->Option<[u8;4]>{self.plane.get_linear(i)}

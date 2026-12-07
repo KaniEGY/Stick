@@ -185,6 +185,20 @@ fn render_decoded(p:&mut Pixmap,s:&Stroke,ts:Transform,img:&Pixmap){
 pub(crate) fn clear_composited_selection(strokes:&[Stroke],w:u32,h:u32,
     mask:&crate::pixel_selection::PixelSelection)->Result<Option<Vec<Stroke>>,String>{
     if strokes.is_empty()||mask.count()==0{return Ok(None);}
+    if u64::from(w)*u64::from(h)>MAX_PIXELS{
+        let mut image=sparse_replacement_baseline(strokes,w,h)?;
+        let snapshot=image.clone();
+        let mut changed=false;
+        snapshot.visit_nonempty_tiles(|(ox,oy),tile|{
+            for (i,px) in tile.data().chunks_exact(4).enumerate(){
+                let x=ox+(i%tile.width() as usize) as u32;
+                let y=oy+(i/tile.width() as usize) as u32;
+                if px[3]>0&&mask.contains(x,y){changed|=image.replace(y as usize*w as usize+x as usize,[0;4])?;}
+            }
+            Ok(())
+        })?;
+        return if changed{Ok(Some(encode_sparse_replacement(&image)?))}else{Ok(None)};
+    }
     let mut dense=replacement_baseline(strokes,w,h)?;
     let mut tiled=crate::raster_tiles::RgbaTiles::from_pixmap(&dense)?;
     tiled.acknowledge();
@@ -199,14 +213,7 @@ pub(crate) fn clear_composited_selection(strokes:&[Stroke],w:u32,h:u32,
     Ok(Some(encode_replacement(&dense)?))
 }
 
-fn replacement_baseline(strokes:&[Stroke],w:u32,h:u32)->Result<Pixmap,String>{
-    if w==0||h==0||u64::from(w)*u64::from(h)>MAX_PIXELS{
-        return Err("Raster frame exceeds replacement pixel budget".into());
-    }
-    if strokes.len()>2048{return Err("Raster frame exceeds replacement history budget".into());}
-    let mut dense=Pixmap::new(w,h).ok_or("Could not allocate raster replacement")?;
-    let mut replay_pixels=0u64;
-    for s in strokes{
+fn replacement_geometry(s:&Stroke,w:u32,h:u32)->Result<(u32,u32,u32,u32),String>{
         if !is_patch(s)||s.is_vector||!s.opacity.is_finite()||!(0.0..=1.0).contains(&s.opacity){
             return Err("Replacement requires raster patches only".into());
         }
@@ -218,10 +225,72 @@ fn replacement_baseline(strokes:&[Stroke],w:u32,h:u32)->Result<Pixmap,String>{
             a.x>=b.x||a.y>=d.y||a.y!=b.y||a.x!=d.x||c.x!=b.x||c.y!=d.y{
             return Err("Replacement requires untransformed, in-canvas raster patches".into());
         }
-        let img=decode(s).ok_or("Invalid embedded raster patch")?;
-        if b.x-a.x!=img.width() as f32||d.y-a.y!=img.height() as f32{
-            return Err("Replacement requires original raster size".into());
+    Ok((a.x as u32,a.y as u32,(b.x-a.x) as u32,(d.y-a.y) as u32))
+}
+
+// Large logical canvas, sparse payload. This never creates a full-canvas
+// Pixmap; each decoded patch and each tile replay are separately bounded.
+const SPARSE_SIDE:u32=8192;
+const SPARSE_REPLAY_WORK:u64=16*1024*1024;
+fn sparse_replacement_baseline(strokes:&[Stroke],w:u32,h:u32)->Result<TileImage,String>{
+    if w==0||h==0||w>SPARSE_SIDE||h>SPARSE_SIDE{return Err("Sparse replacement canvas exceeds 8192 side limit".into());}
+    if strokes.len()>2048{return Err("Raster frame exceeds replacement history budget".into());}
+    let mut image=TileImage::with_cell_budget(w,h,DISPLACE_PIXELS)?;
+    let (mut replay,mut decoded)=(0u64,0u64);
+    for s in strokes{
+        let (x,y,sw,sh)=replacement_geometry(s,w,h)?;
+        let pixels=u64::from(sw)*u64::from(sh);
+        decoded=decoded.saturating_add(pixels);
+        if pixels>DISPLACE_PIXELS||decoded>SPARSE_REPLAY_WORK{
+            return Err("Sparse replacement exceeds patch decode budget".into());
         }
+        // Validate the encoded header before allocating a decoded pixmap.
+        if replacement_patch_dimensions(s)!=Some((sw,sh)){return Err("Invalid sparse patch dimensions".into());}
+        let img=decode(s).ok_or("Invalid embedded raster patch")?;
+        if (img.width(),img.height())!=(sw,sh){return Err("Replacement requires original raster size".into());}
+        image.composite_aligned_patch(&img,(x,y),s.opacity,&mut replay,SPARSE_REPLAY_WORK)?;
+    }
+    image.acknowledge();
+    Ok(image)
+}
+fn replacement_patch_dimensions(s:&Stroke)->Option<(u32,u32)>{
+    let id=s.brush_texture_id.as_deref()?;
+    if let Some(data)=id.strip_prefix(TILE_PREFIX){
+        if data.len()>MAX_ENCODED{return None;}
+        let bytes=STANDARD.decode(data.get(..32)?).ok()?;
+        let (w,h,_)=tile_header(&bytes)?;
+        return Some((w,h));
+    }
+    let data=id.strip_prefix(PREFIX)?;
+    if data.len()>MAX_ENCODED{return None;}
+    let bytes=STANDARD.decode(data.get(..32)?).ok()?;
+    if bytes.len()!=24||&bytes[..8]!=b"\\x89PNG\\r\\n\\x1a\\n"||&bytes[12..16]!=b"IHDR"{return None;}
+    Some((u32::from_be_bytes(bytes[16..20].try_into().ok()?),u32::from_be_bytes(bytes[20..24].try_into().ok()?)))
+}
+fn encode_sparse_replacement(image:&TileImage)->Result<Vec<Stroke>,String>{
+    let mut result=Vec::new();
+    image.visit_nonempty_tiles(|origin,tile|{
+        if result.len()>=512{return Err("Sparse replacement exceeds output patch count".into());}
+        let patch=from_pixmap_tiled(tile,origin).filter(is_tiled)
+            .ok_or("Could not encode sparse replacement; original frame preserved")?;
+        result.push(patch);
+        Ok(())
+    })?;
+    Ok(result)
+}
+
+fn replacement_baseline(strokes:&[Stroke],w:u32,h:u32)->Result<Pixmap,String>{
+    if w==0||h==0||u64::from(w)*u64::from(h)>MAX_PIXELS{
+        return Err("Raster frame exceeds replacement pixel budget".into());
+    }
+    if strokes.len()>2048{return Err("Raster frame exceeds replacement history budget".into());}
+    let mut dense=Pixmap::new(w,h).ok_or("Could not allocate raster replacement")?;
+    let mut replay_pixels=0u64;
+    for s in strokes{
+        let (x,y,sw,sh)=replacement_geometry(s,w,h)?;
+        let img=decode(s).ok_or("Invalid embedded raster patch")?;
+        if (sw,sh)!=(img.width(),img.height()){return Err("Replacement requires original raster size".into());}
+        let _=(x,y);
         replay_pixels=replay_pixels.saturating_add(u64::from(img.width())*u64::from(img.height()));
         if replay_pixels>MAX_PIXELS*4{return Err("Raster frame exceeds replacement replay budget".into());}
         render_decoded(&mut dense,s,Transform::identity(),&img);
@@ -302,11 +371,11 @@ fn displace_dab_reuse(image:&mut TileImage,center:(f32,f32),delta:(f32,f32),radi
 /// gesture is prepared off-document, then committed as a single bake.
 pub(crate) fn displace_composited_strokes(strokes:&[Stroke],gestures:&[Stroke],w:u32,h:u32,
     mask:Option<&SelectionMask>,settings:crate::custom_brush::SmudgeSettings)->Result<Option<Vec<Stroke>>,String>{
-    if u64::from(w)*u64::from(h)>DISPLACE_PIXELS{return Err("Displacement canvas exceeds 4 Mi-pixel budget".into());}
     if gestures.len()>16{return Err("Too many symmetry gestures for displacement".into());}
     if strokes.is_empty(){return Ok(None);}
-    let mut dense=replacement_baseline(strokes,w,h)?;
-    let mut image=TileImage::from_pixmap(&dense)?;
+    let sparse=u64::from(w)*u64::from(h)>DISPLACE_PIXELS;
+    let mut dense=if sparse{None}else{Some(replacement_baseline(strokes,w,h)?)};
+    let mut image=if let Some(p)=dense.as_ref(){TileImage::from_pixmap(p)?}else{sparse_replacement_baseline(strokes,w,h)?};
     image.acknowledge();
     let mut work=0u64;
     let mut changed=false;
@@ -315,8 +384,12 @@ pub(crate) fn displace_composited_strokes(strokes:&[Stroke],gestures:&[Stroke],w
         changed|=apply_displacement_gesture(&mut image,stroke,mask,settings,0,&mut work,DISPLACE_WORK,&mut scratch)?;
     }
     if !changed{return Ok(None);}
-    image.sync_pending(&mut dense)?;
-    Ok(Some(encode_replacement(&dense)?))
+    if let Some(p)=dense.as_mut(){
+        image.sync_pending(p)?;
+        Ok(Some(encode_replacement(p)?))
+    }else{
+        Ok(Some(encode_sparse_replacement(&image)?))
+    }
 }
 
 // Shared by authoritative commit and live preview. A segment has no
@@ -726,6 +799,56 @@ mod tests {
         let (_,dirty)=cache.render((1,1),&history,&gesture,260,6,None,settings).unwrap();
         assert!(dirty.is_empty());
         cache.clear();assert!(cache.entry.is_none());
+    }
+    #[test]
+    fn sparse_replacement_matches_dense_composite_and_displacement(){
+        let mut bottom=Pixmap::new(12,7).unwrap();
+        bottom.fill(tiny_skia::Color::from_rgba8(100,150,30,180));
+        let mut top=Pixmap::new(8,4).unwrap();
+        top.fill(tiny_skia::Color::from_rgba8(200,20,150,128));
+        let mut second=from_pixmap_tiled(&top,(126,127)).unwrap();
+        second.opacity=0.61;
+        let history=vec![from_pixmap_tiled(&bottom,(123,124)).unwrap(),second];
+        let dense=replacement_baseline(&history,260,260).unwrap();
+        let mut sparse=sparse_replacement_baseline(&history,260,260).unwrap();
+        assert_eq!(sparse.to_pixmap().unwrap().data(),dense.data());
+        let mut gesture=history[0].clone();
+        gesture.base_width=10.;
+        gesture.points=vec![StrokePoint{pen:None,x:127.5,y:128.5,pressure:1.},
+            StrokePoint{pen:None,x:132.5,y:130.5,pressure:1.}];
+        let settings=crate::custom_brush::SmudgeSettings{pickup:1.,mix:1.,..Default::default()};
+        assert!(apply_displacement_gesture(&mut sparse,&gesture,None,settings,0,&mut 0,DISPLACE_WORK,&mut Vec::new()).unwrap());
+        let expected=displace_composited_strokes(&history,&[gesture],260,260,None,settings).unwrap().unwrap();
+        let mut dense_result=Pixmap::new(260,260).unwrap();
+        for p in &expected{render(&mut dense_result,p,Transform::identity());}
+        let encoded=encode_sparse_replacement(&sparse).unwrap();
+        let mut sparse_result=Pixmap::new(260,260).unwrap();
+        for p in &encoded{render(&mut sparse_result,p,Transform::identity());}
+        assert_eq!(sparse_result.data(),dense_result.data());
+    }
+    #[test]
+    fn sparse_8k_displacement_keeps_distant_content_and_payload_bounded(){
+        let mut dot=Pixmap::new(1,1).unwrap();
+        dot.data_mut().copy_from_slice(&[100,30,0,128]);
+        let a=from_pixmap_tiled(&dot,(127,130)).unwrap();
+        let b=from_pixmap_tiled(&dot,(7679,4319)).unwrap();
+        let history=vec![a.clone(),b.clone()];
+        let image=sparse_replacement_baseline(&history,7680,4320).unwrap();
+        assert!(image.logical_payload_bytes()<=2*128*128*4);
+        let mut gesture=a;
+        gesture.base_width=4.;
+        gesture.points=vec![StrokePoint{pen:None,x:127.5,y:130.5,pressure:1.},
+            StrokePoint{pen:None,x:128.5,y:130.5,pressure:1.}];
+        let settings=crate::custom_brush::SmudgeSettings{pickup:1.,mix:1.,..Default::default()};
+        let result=displace_composited_strokes(&history,&[gesture],7680,4320,None,settings).unwrap().unwrap();
+        let reopened=sparse_replacement_baseline(&result,7680,4320).unwrap();
+        assert_eq!(reopened.pixel_xy(128,130),Some([100,30,0,128]));
+        assert!(reopened.pixel_xy(127,130).unwrap()[3]<128);
+        assert_eq!(reopened.pixel_xy(7679,4319),Some([100,30,0,128]));
+        assert!(reopened.logical_payload_bytes()<=4*128*128*4);
+        assert!(sparse_replacement_baseline(&history,8193,4320).is_err());
+        let mut bad=history.clone();bad[0].points[0].x=-1.;
+        assert!(sparse_replacement_baseline(&bad,7680,4320).is_err());
     }
     #[test]
     fn displacement_transaction_preserves_original_and_replays_exactly(){
