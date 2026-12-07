@@ -22,6 +22,7 @@ mod eraser_tools;
 mod selection_tools;
 mod pixel_selection;
 mod raster_patch;
+mod raster_tiles;
 mod layer_ops;
 mod canvas_sizes;
 mod canvas_appearance;

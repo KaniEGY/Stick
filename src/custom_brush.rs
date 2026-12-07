@@ -5091,28 +5091,30 @@ fn pickup_sample(back:&Pixmap,x:f32,y:f32)->Option<([f32;3],f32)>{
 // updates each dab and makes replay independent of frame rate.
 #[derive(Clone)]
 struct WetnessField{
-    cells:Vec<u32>,
+    cells:crate::raster_tiles::TilePlane<u32>,
     settings:WetnessSettings,
 }
 impl WetnessField{
     fn new(w:u32,h:u32,settings:WetnessSettings)->Result<Self,String>{
         let count=u64::from(w)*u64::from(h);
         if count>MAX_WET_PIXELS{return Err("Moisture field exceeds crop budget".into());}
-        let mut cells=Vec::new();
-        cells.try_reserve_exact(count as usize).map_err(|_|"Could not allocate moisture field")?;
-        cells.resize(count as usize,0);
+        let cells=crate::raster_tiles::TilePlane::new(w,h,0,count)?;
         Ok(Self{cells,settings:settings.normalized()})
     }
     fn moisture(&self,i:usize,ordinal:u32)->f32{
-        let cell=self.cells[i];
+        let cell=self.cells.get_linear(i).unwrap_or(0);
         let age=ordinal.saturating_sub(cell>>8) as f32;
         ((cell&255) as f32/255.-age*self.settings.drying*0.04).clamp(0.,1.)
     }
-    fn deposit(&mut self,i:usize,ordinal:u32,alpha:f32){
+    fn deposit(&mut self,i:usize,ordinal:u32,alpha:f32)->Result<(),String>{
         let old=self.moisture(i,ordinal);
         let added=(alpha*self.settings.moisture).clamp(0.,1.);
         let wet=old+(1.-old)*added;
-        self.cells[i]=(ordinal.min(0x00ff_ffff)<<8)|(wet*255.).round() as u32;
+        let quantized=(wet*255.).round() as u32;
+        // Zero moisture has no useful age and does not require a tile.
+        let cell=if quantized==0{0}else{(ordinal.min(0x00ff_ffff)<<8)|quantized};
+        self.cells.replace_linear(i,cell)?;
+        Ok(())
     }
     fn pickup(&self,back:&Pixmap,x:f32,y:f32,ordinal:u32)->Option<([f32;3],f32)>{
         let mut rgb=[0.0f32;3];let mut weight=0.0;
@@ -5660,7 +5662,7 @@ fn render_wet_stamps(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBud
             let i=(y as usize*cw as usize+x as usize)*4;
             over_pixel(&mut back.data_mut()[i..i+4],rgb,a);
             over_pixel(&mut overlay.data_mut()[i..i+4],rgb,a);
-            if let Some(field)=moisture.as_mut(){field.deposit(i/4,ordinal as u32,a);}
+            if let Some(field)=moisture.as_mut(){field.deposit(i/4,ordinal as u32,a)?;}
         }}
     }
     if let Some((cache,generation))=cache{
@@ -6111,12 +6113,12 @@ mod wet_mix_tests{
         let mut back=Pixmap::new(3,3).unwrap();
         back.fill(tiny_skia::Color::from_rgba8(255,0,0,255));
         assert!(field.pickup(&back,1.,1.,0).is_none());
-        field.deposit(4,2,1.);
+        field.deposit(4,2,1.).unwrap();
         assert_eq!(field.moisture(4,2),1.);
         assert_eq!(field.moisture(3,2),0.);
         assert!(field.pickup(&back,1.,1.,3).unwrap().1>0.);
         assert!(field.pickup(&back,1.,1.,30).is_none());
-        field.deposit(4,30,0.5);
+        field.deposit(4,30,0.5).unwrap();
         assert!((field.moisture(4,30)-0.5).abs()<0.005);
         let rewet=WetnessField::new(3,3,WetnessSettings{rewet:1.,..settings}).unwrap();
         assert_eq!(rewet.pickup(&back,1.,1.,0),pickup_sample(&back,1.,1.));
