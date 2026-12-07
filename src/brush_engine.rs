@@ -592,6 +592,72 @@ fn visit_pressure_dabs_spaced_impl(
     }
 }
 
+/// Append-only subset of the canonical dense sampler. The provisional
+/// endpoint is not stored in the stable sequence. Fall back if the global
+/// budget would stretch spacing or if any prior input point changes.
+pub(crate) struct DenseDabStream{
+    width:f32,ratio:f64,budget:usize,points:Vec<StrokePoint>,
+    stable:Vec<(BrushDab,[f32;2])>,last:Option<BrushDab>,
+    direction:[f32;2],remaining:f64,traveled:f64,
+}
+impl DenseDabStream{
+    pub(crate) fn new(width:f32,ratio:f32,budget:usize)->Option<Self>{
+        if !width.is_finite()||width<=0.0||!ratio.is_finite(){return None;}
+        Some(Self{width:width.clamp(0.5,1024.0),ratio:ratio.clamp(0.02,1.5) as f64,
+            budget:budget.clamp(2,MAX_DABS_PER_STROKE),points:Vec::new(),stable:Vec::new(),
+            last:None,direction:[1.,0.],remaining:0.,traveled:0.})
+    }
+    fn spacing(&self,d:BrushDab)->f64{(f64::from(d.radius)*self.ratio).max(0.2)}
+    pub(crate) fn append(&mut self,points:&[StrokePoint])->bool{
+        if points.is_empty()||points.len()>256||!points.starts_with(&self.points)||
+            points.iter().any(|p|!p.x.is_finite()||!p.y.is_finite()||!p.pressure.is_finite()){
+            return false;
+        }
+        let length=|a:&StrokePoint,b:&StrokePoint|
+            (f64::from(b.x)-f64::from(a.x)).hypot(f64::from(b.y)-f64::from(a.y));
+        let start=self.points.len().max(1);
+        let total=points[start-1..].windows(2).fold(self.traveled,|sum,p|sum+length(&p[0],&p[1]));
+        // Every natural interval is >= 0.2, so below this threshold
+        // the canonical total-dependent spacing cannot affect any dab.
+        if !total.is_finite()||total/(self.budget-1) as f64>0.2{return false;}
+        if self.last.is_none(){
+            let dab=dab_for(&points[0],self.width);
+            self.last=Some(dab);self.remaining=self.spacing(dab);
+        }
+        for i in start..points.len(){
+            let (previous,next)=(&points[i-1],&points[i]);
+            let len=length(previous,next);
+            if len>0.0{
+                let dx=f64::from(next.x)-f64::from(previous.x);
+                let dy=f64::from(next.y)-f64::from(previous.y);
+                self.direction=[(dx/len) as f32,(dy/len) as f32];
+                if self.stable.is_empty(){
+                    self.stable.push((self.last.unwrap(),self.direction));
+                }
+                while self.remaining<=len&&self.stable.len()<self.budget-1{
+                    let t=self.remaining/len;
+                    let sample=StrokePoint{pen:None,x:(f64::from(previous.x)+dx*t) as f32,
+                        y:(f64::from(previous.y)+dy*t) as f32,
+                        pressure:previous.pressure+(next.pressure-previous.pressure)*t as f32};
+                    let dab=dab_for(&sample,self.width);
+                    self.last=Some(dab);
+                    self.stable.push((dab,self.direction));
+                    self.remaining+=self.spacing(dab);
+                }
+                self.remaining-=len;self.traveled+=len;
+            }
+        }
+        self.points.extend_from_slice(&points[self.points.len()..]);
+        true
+    }
+    pub(crate) fn stable(&self)->&[(BrushDab,[f32;2])]{&self.stable}
+    pub(crate) fn endpoint(&self)->Option<(BrushDab,[f32;2])>{
+        let last=self.last?;let p=self.points.last()?;
+        (self.stable.is_empty()||(last.x-p.x).hypot(last.y-p.y)>0.01)
+            .then(||(dab_for(p,self.width),self.direction))
+    }
+}
+
 #[cfg(test)]
 fn sample_pressure_dabs(points: &[StrokePoint], width: f32) -> Vec<BrushDab> {
     let mut dabs = Vec::new();
@@ -607,6 +673,35 @@ mod tests {
         StrokePoint { pen:None,x, y, pressure }
     }
 
+    #[test]
+    fn dense_stream_matches_canonical_at_every_append_and_provisional_endpoint(){
+        let mut points=Vec::new();
+        let mut stream=DenseDabStream::new(12.,0.25,8000).unwrap();
+        for p in [point(10.,10.,0.3),point(10.,10.,0.8),point(14.2,19.1,0.4),
+            point(30.,15.,0.9),point(30.,15.,0.2),point(22.,4.,1.0)]{
+            points.push(p);
+            assert!(stream.append(&points));
+            let mut actual=stream.stable().to_vec();
+            actual.extend(stream.endpoint());
+            let mut expected=Vec::new();
+            visit_pressure_dabs_spaced_dense_bounded(&points,12.,0.25,8000,|d,dir|expected.push((d,dir)));
+            assert_eq!(actual,expected);
+        }
+        points[0].pressure=0.9;
+        assert!(!stream.append(&points));
+    }
+    #[test]
+    fn dense_stream_rejects_budget_stretch_without_mutating_previous_state(){
+        let mut stream=DenseDabStream::new(8.,0.1,10).unwrap();
+        let mut points=vec![point(0.,0.,1.),point(1.,0.,1.)];
+        assert!(stream.append(&points));
+        let stable=stream.stable().to_vec();
+        points.push(point(100.,0.,1.));
+        assert!(!stream.append(&points));
+        assert_eq!(stream.stable(),stable.as_slice());
+        points.pop();
+        assert!(stream.append(&points));
+    }
     #[test]
     fn six_tip_shapes_have_correct_vertex_counts() {
         let d = BrushDab {

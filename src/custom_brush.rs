@@ -1503,7 +1503,20 @@ fn emit_stamps(stroke:&Stroke,brush:&RuntimeBrush,live_budget:Option<usize>,mut 
     };
     let ratio=(spacing*2.0*brush.meta.tip_scale).clamp(0.01,2.0);
     let mut ordinal=0u32;
-    let mut paint_one=|dab:crate::brush_engine::BrushDab,[dx,dy]:[f32;2]|{
+    let mut paint_one=|dab:crate::brush_engine::BrushDab,dir:[f32;2]|{
+        emit(basic_stamp(stroke,brush,dab,dir,ordinal));
+        ordinal=ordinal.wrapping_add(1);
+    };
+    if let Some(max_dabs)=live_budget {
+        visit_pressure_dabs_spaced_dense_bounded(
+            &stroke.points,stroke.base_width,ratio,max_dabs,&mut paint_one);
+    } else {
+        visit_pressure_dabs_spaced_dense(
+            &stroke.points,stroke.base_width,ratio,&mut paint_one);
+    }
+}
+
+fn basic_stamp(stroke:&Stroke,brush:&RuntimeBrush,dab:crate::brush_engine::BrushDab,[dx,dy]:[f32;2],ordinal:u32)->Stamp{
         let p=(2.0*dab.radius/stroke.base_width.max(0.001)).clamp(0.0,1.5);
         let (size_p,opacity_p)=brush.meta.pressure_curves.response(p);
         let size_factor=(1.0-brush.meta.size_pressure)+brush.meta.size_pressure*size_p;
@@ -1531,7 +1544,7 @@ fn emit_stamps(stroke:&Stroke,brush:&RuntimeBrush,live_budget:Option<usize>,mut 
         let max_side=tip.width.max(tip.height).max(1) as f32;
         let hw=r*tip.width as f32/max_side;
         let hh=r*tip.height as f32/max_side;
-        emit(Stamp{
+        Stamp{
             center:[cx,cy],
             along:[cos*hw,sin*hw],
             across:[-sin*hh,cos*hh],
@@ -1539,16 +1552,7 @@ fn emit_stamps(stroke:&Stroke,brush:&RuntimeBrush,live_budget:Option<usize>,mut 
             pressure:curve_value(&brush.meta.pressure_curves.overall,p).clamp(0.0,1.0),
             tip_index:idx,
             is_dual:false,
-        });
-        ordinal=ordinal.wrapping_add(1);
-    };
-    if let Some(max_dabs)=live_budget {
-        visit_pressure_dabs_spaced_dense_bounded(
-            &stroke.points,stroke.base_width,ratio,max_dabs,&mut paint_one);
-    } else {
-        visit_pressure_dabs_spaced_dense(
-            &stroke.points,stroke.base_width,ratio,&mut paint_one);
-    }
+        }
 }
 
 fn smooth_direction(previous:f32,target:f32,travel:f64,length:f32)->f32{
@@ -4903,14 +4907,52 @@ pub fn wet_mix_patch(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32)->Result<Stro
 #[derive(Default)]
 pub struct WetPreviewCache{
     entry:Option<WetPreviewEntry>,
+    stream:Option<WetDabStream>,
     #[cfg(test)]
     reused_dabs:usize,
 }
 impl WetPreviewCache{
     pub fn clear(&mut self){
-        self.entry=None;
+        self.entry=None;self.stream=None;
         #[cfg(test)]
         {self.reused_dabs=0;}
+    }
+}
+// Simple brushes map stable geometry to stamps once. Advanced dynamics
+// and independent dual streams retain canonical ordering via full replay.
+struct WetDabStream{
+    generation:u64,id:String,width:f32,ratio:f32,
+    geometry:crate::brush_engine::DenseDabStream,stable:Vec<Stamp>,
+}
+impl WetDabStream{
+    fn generate(slot:&mut Option<Self>,stroke:&Stroke,brush:&RuntimeBrush,generation:u64)->Option<Vec<Stamp>>{
+        if brush.meta.primary_dynamics.clone().normalized()!=PrimaryDynamics::default()||
+            brush.meta.dual.as_ref().is_some_and(|d|d.independent){
+            *slot=None;return None;
+        }
+        let spacing=match brush.meta.render_mode{
+            CustomBrushRenderMode::Continuous=>brush.meta.spacing.clamp(0.04,0.35),
+            CustomBrushRenderMode::Stamp=>brush.meta.spacing,
+        };
+        let ratio=(spacing*2.0*brush.meta.tip_scale).clamp(0.01,2.0);
+        let compatible=slot.as_ref().is_some_and(|s|s.generation==generation&&s.id==brush.meta.id&&
+            s.width==stroke.base_width&&s.ratio==ratio);
+        if !compatible{*slot=None;}
+        if slot.as_mut().is_some_and(|s|!s.geometry.append(&stroke.points)){*slot=None;}
+        if slot.is_none(){
+            let mut geometry=crate::brush_engine::DenseDabStream::new(stroke.base_width,ratio,8000)?;
+            if !geometry.append(&stroke.points){return None;}
+            *slot=Some(Self{generation,id:brush.meta.id.clone(),width:stroke.base_width,ratio,geometry,stable:Vec::new()});
+        }
+        let stream=slot.as_mut()?;
+        for (i,(dab,dir)) in stream.geometry.stable().iter().copied().enumerate().skip(stream.stable.len()){
+            stream.stable.push(basic_stamp(stroke,brush,dab,dir,i as u32));
+        }
+        let mut stamps=stream.stable.clone();
+        if let Some((dab,dir))=stream.geometry.endpoint(){
+            stamps.push(basic_stamp(stroke,brush,dab,dir,stamps.len() as u32));
+        }
+        Some(stamps)
     }
 }
 struct WetPreviewEntry{
@@ -5064,7 +5106,7 @@ fn wet_mix_render(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBudget
     render_wet_dabs(stroke,previous,w,h,budget,&brush,None)
 }
 fn render_wet_dabs(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBudget,brush:&RuntimeBrush,
-    cache:Option<(&mut WetPreviewCache,u64)>)->Result<(Pixmap,(u32,u32)),String>{
+    mut cache:Option<(&mut WetPreviewCache,u64)>)->Result<(Pixmap,(u32,u32)),String>{
     let amount=brush.meta.wet_mix.clamp(0.0,1.0);
     if !amount.is_finite()||amount<=0.01||brush.tips.is_empty(){return Err("No wet brush coverage".into());}
     if stroke.points.is_empty()||stroke.points.len()>budget.points||!stroke.base_width.is_finite()||
@@ -5077,12 +5119,16 @@ fn render_wet_dabs(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBudge
     }
     // An unchanged input stroke and matching brush generation cannot
     // change its generated stamps. Avoid regenerating on idle UI frames.
-    // Changed input still uses the full canonical sampler.
-    let stamps=cache.as_ref().and_then(|(cache,generation)|{
+    // Basic append-only input uses the streaming subset below.
+    let identical=cache.as_ref().and_then(|(cache,generation)|{
         let entry=cache.entry.as_ref()?;
         (entry.generation==*generation&&entry.input==*stroke&&entry.key.brush_id==brush.meta.id)
             .then(||entry.stamps.clone())
-    }).unwrap_or_else(||{
+    });
+    let streamed=if identical.is_none(){
+        cache.as_mut().and_then(|(cache,generation)|WetDabStream::generate(&mut cache.stream,stroke,brush,*generation))
+    }else{None};
+    let stamps=identical.or(streamed).unwrap_or_else(||{
         let mut stamps=Vec::new();
         // Keep the same stamp count/spacing as commit.
         emit_all_stamps(stroke,brush,Some(8000),|stamp|stamps.push(stamp));
@@ -5315,6 +5361,30 @@ mod wet_mix_tests{
         assert_wet_pixel_parity(&mut cache,&stroke,&brush,&history,&[a,b],1,0);
         assert_wet_pixel_parity(&mut cache,&stroke,&brush,&history,&[a,b,left],1,2);
         assert_wet_pixel_parity(&mut cache,&stroke,&brush,&history,&[a,b,left,up],1,3);
+    }
+    #[test]
+    fn streamed_basic_stamps_preserve_scatter_pressure_tip_and_direction(){
+        let (mut stroke,mut brush,_)=wet_fixture();
+        brush.meta.scatter=0.5;brush.meta.follow_stroke=true;brush.meta.random_tip=true;
+        brush.meta.size_pressure=0.8;brush.meta.opacity_pressure=0.6;
+        brush.tips.push(Arc::new(round_tip(8,0.5)));
+        stroke.base_width=8.0;stroke.points.clear();
+        let mut stream=None;
+        for (x,y,p) in [(12.,12.,0.2),(12.,12.,0.8),(25.,15.,0.7),(32.,30.,1.0),(10.,20.,0.5)]{
+            stroke.points.push(crate::project::StrokePoint{pen:None,x,y,pressure:p});
+            let actual=WetDabStream::generate(&mut stream,&stroke,&brush,1).unwrap();
+            let mut expected=Vec::new();
+            emit_all_stamps(&stroke,&brush,Some(8000),|s|expected.push(s));
+            assert!(actual==expected);
+        }
+        stroke.points[0].pressure=0.9;
+        let actual=WetDabStream::generate(&mut stream,&stroke,&brush,1).unwrap();
+        let mut expected=Vec::new();
+        emit_all_stamps(&stroke,&brush,Some(8000),|s|expected.push(s));
+        assert!(actual==expected);
+        brush.meta.primary_dynamics.size_jitter=0.1;
+        assert!(WetDabStream::generate(&mut stream,&stroke,&brush,2).is_none());
+        assert!(stream.is_none());
     }
     #[test]
     fn generated_wet_strokes_match_uncached_pixels_across_edits(){
