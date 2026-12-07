@@ -187,6 +187,8 @@ pub struct WinTabTest{
     pub latest:Option<wintab_probe::Packet>,
     pub normalized:Option<wintab_probe::NormalizedPacket>,
     pub position:Option<wintab_probe::WindowPosition>,
+    pub tip_down:Option<bool>,
+    pub arbitration:WinTabArbitration,
     pub matched_batches:u64,
     pub unmatched_batches:u64,
     pub packets:u64,
@@ -196,7 +198,8 @@ impl WinTabTest{
     pub fn start(&mut self,frame:&eframe::Frame){
         use raw_window_handle::{HasWindowHandle,RawWindowHandle};
         if self.session.is_some(){return;}
-        self.latest=None;self.normalized=None;self.position=None;
+        self.latest=None;self.normalized=None;self.position=None;self.tip_down=None;
+        self.arbitration=Default::default();
         self.matched_batches=0;self.unmatched_batches=0;self.packets=0;
         let hwnd=frame.window_handle().ok().and_then(|h|match h.as_raw(){
             RawWindowHandle::Win32(win)=>Some(win.hwnd.get() as usize),_=>None,
@@ -206,7 +209,7 @@ impl WinTabTest{
     }
     pub fn stop(&mut self){
         if self.session.take().is_some(){self.state=WinTabTestState::Finished;}
-        self.position=None;
+        self.position=None;self.tip_down=None;
     }
     pub fn update(&mut self,ctx:&egui::Context){
         let Some(session)=self.session.as_mut() else{return;};
@@ -216,11 +219,12 @@ impl WinTabTest{
         match session.poll(){
             Ok((count,packet,normalized))=>{
                 self.packets=self.packets.saturating_add(count as u64);
-                self.position=None;
+                self.position=None;self.tip_down=None;
                 if let Some(packet)=packet{
                     self.latest=Some(packet);
                     self.normalized=normalized;
                     self.position=session.window_position(packet,ctx.pixels_per_point());
+                    self.tip_down=session.tip_down(packet);
                     if self.position.is_some_and(|p|p.matches_cursor){
                         self.matched_batches=self.matched_batches.saturating_add(1);
                     }else{
@@ -231,10 +235,62 @@ impl WinTabTest{
             }
             Err(())=>{
                 self.session=None;
-                self.position=None;
+                self.position=None;self.tip_down=None;
                 self.state=WinTabTestState::Failed;
             }
         }
+    }
+}
+#[cfg(windows)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub enum TrialSource{
+    #[default]
+    Idle,
+    Existing,
+    WinTab(u32),
+}
+#[cfg(windows)]
+#[derive(Default)]
+pub struct WinTabArbitration{
+    pub source:TrialSource,
+    pub pressure:Option<f32>,
+    interrupted:bool,
+}
+#[cfg(windows)]
+impl WinTabArbitration{
+    // Shadow decision only: no pointer events or actual pressure replacement.
+    fn update(&mut self,pressed:bool,down:bool,existing:bool,candidate:Option<(u32,f32)>){
+        if !down{*self=Self::default();return;}
+        if self.source==TrialSource::Idle{
+            self.source=if pressed&&!existing{
+                candidate.map_or(TrialSource::Existing,|(id,_)|TrialSource::WinTab(id))
+            }else{TrialSource::Existing};
+        }
+        self.pressure=match self.source{
+            TrialSource::WinTab(id) if !self.interrupted&&!existing=>{
+                match candidate{
+                    Some((cursor,p)) if cursor==id=>Some(p),
+                    _=>{self.interrupted=true;None}
+                }
+            }
+            TrialSource::WinTab(_)=>{self.interrupted=true;None}
+            _=>None,
+        };
+    }
+}
+#[cfg(windows)]
+impl WinTabTest{
+    pub fn compare_sources(&mut self,pressed:bool,down:bool,existing:bool,pointer:Option<egui::Pos2>){
+        let candidate=if self.state==WinTabTestState::Running&&self.tip_down==Some(true){
+            self.latest.zip(self.normalized).zip(self.position).zip(pointer)
+                .and_then(|(((packet,normalized),position),pointer)|{
+                    let p=normalized.pressure?;
+                    let pos=egui::pos2(position.client_points[0],position.client_points[1]);
+                    (p>0.001&&position.matches_cursor&&pos.distance(pointer)<=16.0)
+                        .then_some((packet.cursor,p))
+                })
+        }else{None};
+        self.arbitration.update(pressed,down,existing,candidate);
     }
 }
 #[cfg(windows)]
@@ -277,6 +333,8 @@ mod wintab_probe {
     const WTI_DEVICES:u32=100;
     const IFC_SPECVERSION:u32=2;
     const IFC_NDEVICES:u32=4;
+    const DVC_NCSRTYPES:u32=3;
+    const DVC_FIRSTCSR:u32=4;
     const DVC_PKTRATE:u32=5;
     const DVC_PKTDATA:u32=6;
     const DVC_X:u32=12;
@@ -382,7 +440,7 @@ mod wintab_probe {
     const _:()=assert!(std::mem::size_of::<LogContext>()==172);
     // Absolute packet fields in ascending PK bit order. No pointers or
     // variable-size extension fields are requested.
-    const PACKET_MASK:u32=0x0004|0x0020|0x0040|0x0080|0x0100|0x0400;
+    const PACKET_MASK:u32=0x0002|0x0004|0x0020|0x0040|0x0080|0x0100|0x0400;
     const CXO_SYSTEM:u32=0x0001;
     const CXO_MESSAGES:u32=0x0004;
     const WTI_DEFSYSCTX:u32=4;
@@ -390,17 +448,44 @@ mod wintab_probe {
     #[repr(C)]
     #[derive(Clone,Copy,Debug,Default)]
     pub struct Packet{
-        pub time:u32,pub cursor:u32,pub buttons:u32,
+        pub status:u32,pub time:u32,pub cursor:u32,pub buttons:u32,
         pub x:i32,pub y:i32,pub pressure:u32,
     }
-    const _:()=assert!(std::mem::size_of::<Packet>()==24);
+    const _:()=assert!(std::mem::size_of::<Packet>()==28);
+    const WTI_CURSORS:u32=200;
+    const CSR_PKTDATA:u32=3;
+    const CSR_BUTTONMAP:u32=7;
+    const CSR_NPBUTTON:u32=9;
+    const MAX_CURSOR_TYPES:u32=32;
+    const INVALID_PACKET_STATUS:u32=0x0001|0x0002|0x0004|0x0008;
+    fn tip_mask(physical:u8,map:&[u8])->Option<u32>{
+        if map.len()!=32{return None;}
+        let logical=*map.get(usize::from(physical))?;
+        1u32.checked_shl(u32::from(logical))
+    }
+    fn cursor_tip_masks(query:Query,category:u32)->Vec<(u32,u32)>{
+        let Some(first)=u32_value(read_info(query,category,DVC_FIRSTCSR,4))else{return Vec::new();};
+        let Some(count)=u32_value(read_info(query,category,DVC_NCSRTYPES,4))else{return Vec::new();};
+        let mut masks=Vec::new();
+        for offset in 0..count.min(MAX_CURSOR_TYPES){
+            let Some(cursor)=first.checked_add(offset).filter(|&v|v<100)else{break;};
+            let cat=WTI_CURSORS+cursor;
+            let supported=u32_value(read_info(query,cat,CSR_PKTDATA,4)).unwrap_or(0);
+            if supported&(0x0040|0x0400)!=(0x0040|0x0400){continue;}
+            let Some(button)=read_info(query,cat,CSR_NPBUTTON,1)else{continue;};
+            let Some(map)=read_info(query,cat,CSR_BUTTONMAP,32)else{continue;};
+            if let Some(mask)=tip_mask(button[0],&map){masks.push((cursor,mask));}
+        }
+        masks
+    }
 
     /// Coordinates are in the effective context's output space, not window
-    /// pixels. Negative extents preserve the driver's reversed-axis mapping.
+    /// pixels. Extent sign specifies orientation, not a negative interval.
     #[derive(Clone,Copy,Debug,PartialEq,Eq)]
     struct Mapping{
         device:u32, origin:[i32;2], extent:[i32;2], pressure:Option<WinTabAxis>,
         system_mode:i32,system_origin:[i32;2],system_extent:[i32;2],
+        input_origin:[i32;2],input_extent:[i32;2],
     }
     /// A diagnostic correspondence, not proof of pen contact or identity.
     #[derive(Clone,Copy,Debug)]
@@ -433,14 +518,25 @@ mod wintab_probe {
         if !(0.0..=1.0).contains(&value){return None;}
         Some(value as f32)
     }
+    fn screen_axis(value:i32,origin:i32,extent:i32,sys_origin:i32,sys_extent:i32)->Option<i32>{
+        let span=i64::from(extent).abs();
+        if span==0||sys_extent==0{return None;}
+        let mut fraction=(f64::from(value)-f64::from(origin))/span as f64;
+        if !(0.0..=1.0).contains(&fraction){return None;}
+        if extent.signum()!=sys_extent.signum(){fraction=1.0-fraction;}
+        let result=(f64::from(sys_origin)+fraction*i64::from(sys_extent).abs() as f64).round();
+        if result<f64::from(i32::MIN)||result>f64::from(i32::MAX){return None;}
+        Some(result as i32)
+    }
     impl Mapping{
         fn from_context(lc:&LogContext,pressure:Option<WinTabAxis>)->Self{
             Self{device:lc.device,origin:[lc.out_origin[0],lc.out_origin[1]],
                 extent:[lc.out_extent[0],lc.out_extent[1]],pressure,
-                system_mode:lc.system_mode,system_origin:lc.system_origin,system_extent:lc.system_extent}
+                system_mode:lc.system_mode,system_origin:lc.system_origin,system_extent:lc.system_extent,
+                input_origin:[lc.in_origin[0],lc.in_origin[1]],input_extent:[lc.in_extent[0],lc.in_extent[1]]}
         }
         fn normalize(&self,p:Packet)->NormalizedPacket{
-            let coordinate=|v:i32,i:usize|unit_axis(i64::from(v),i64::from(self.origin[i]),i64::from(self.extent[i]));
+            let coordinate=|v:i32,i:usize|unit_axis(i64::from(v),i64::from(self.origin[i]),i64::from(self.extent[i]).abs());
             NormalizedPacket{x:coordinate(p.x,0),y:coordinate(p.y,1),
                 pressure:self.pressure.and_then(|a|{
                     let extent=i64::from(a.max)-i64::from(a.min);
@@ -478,6 +574,7 @@ mod wintab_probe {
         get:Get,
         packets:Packets,
         mapping:Mapping,
+        tip_masks:Vec<(u32,u32)>,
         started:std::time::Instant,
         _module:Module,
     }
@@ -515,12 +612,13 @@ mod wintab_probe {
             let pressure=read_info(query,category,DVC_NPRESSURE,16).as_deref().and_then(axis)
                 .filter(|a|a.min>=0);
             let requested_device=lc.device;
+            let tip_masks=cursor_tip_masks(query,category);
             lc=configure_context(lc);
             let handle=unsafe{open(hwnd as HWND,&mut lc,0)};
             if handle.is_null(){return None;}
             // Install RAII before further calls so all failure paths close it.
             let mut session=Self{handle,hwnd,close,get,packets,mapping:Mapping::from_context(&lc,pressure),
-                started:std::time::Instant::now(),_module:module};
+                tip_masks,started:std::time::Instant::now(),_module:module};
             let effective=session.effective_context()?;
             if effective.device!=requested_device{return None;}
             session.mapping=Mapping::from_context(&effective,pressure);
@@ -536,13 +634,19 @@ mod wintab_probe {
             self.started.elapsed()<std::time::Duration::from_secs(15)&&
                 unsafe{GetForegroundWindow()} as usize==self.hwnd
         }
+        pub(super) fn tip_down(&self,packet:Packet)->Option<bool>{
+            if packet.status&INVALID_PACKET_STATUS!=0{return None;}
+            let mask=self.tip_masks.iter().find(|(id,_)|*id==packet.cursor)?.1;
+            Some(packet.buttons&mask!=0)
+        }
         pub(super) fn window_position(&self,packet:Packet,scale:f32)->Option<WindowPosition>{
-            // Wacom's default system context provides screen-pixel packet
-            // coordinates. Do not project normalized digitizer coordinates
-            // into the client rectangle or assume relative tracking is absolute.
-            if self.mapping.system_mode!=0||self.mapping.system_extent.contains(&0){return None;}
+            // Packet output scaling and system cursor scaling are independent.
+            if self.mapping.system_mode!=0||self.mapping.input_extent.contains(&0)||
+                packet.status&INVALID_PACKET_STATUS!=0{return None;}
             let hwnd=self.hwnd as HWND;
-            let mut point=POINT{x:packet.x,y:packet.y};
+            let map=|v,i:usize|screen_axis(v,self.mapping.origin[i],self.mapping.extent[i],
+                self.mapping.system_origin[i],self.mapping.system_extent[i]);
+            let mut point=POINT{x:map(packet.x,0)?,y:map(packet.y,1)?};
             let mut cursor=POINT{x:0,y:0};
             let mut rect=RECT{left:0,top:0,right:0,bottom:0};
             if unsafe{GetCursorPos(&mut cursor)==0||ScreenToClient(hwnd,&mut point)==0||
@@ -567,6 +671,40 @@ mod wintab_probe {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn output_and_system_scaling_respects_reversed_axes(){
+            assert_eq!(screen_axis(250,0,1000,-1920,1920),Some(-1440));
+            assert_eq!(screen_axis(250,0,-1000,0,1080),Some(810));
+            assert_eq!(screen_axis(250,0,-1000,0,-1080),Some(270));
+            assert_eq!(screen_axis(-1,0,1000,0,1920),None);
+            assert_eq!(screen_axis(1,0,0,0,1920),None);
+        }
+        #[test]
+        fn tip_mapping_does_not_assume_button_zero(){
+            let mut map=[255u8;32];map[2]=5;
+            assert_eq!(tip_mask(2,&map),Some(32));
+            assert_eq!(tip_mask(0,&map),None);
+            assert_eq!(tip_mask(32,&map),None);
+        }
+        #[test]
+        fn trial_arbitration_locks_source_and_never_recovers_mid_press(){
+            use super::super::{TrialSource,WinTabArbitration};
+            let mut a=WinTabArbitration::default();
+            a.update(true,true,true,Some((3,0.5)));
+            assert_eq!(a.source,TrialSource::Existing);
+            a.update(false,true,false,Some((3,0.5)));
+            assert_eq!(a.source,TrialSource::Existing);
+            a.update(false,false,false,None);
+            a.update(true,true,false,Some((3,0.5)));
+            assert_eq!(a.source,TrialSource::WinTab(3));
+            assert_eq!(a.pressure,Some(0.5));
+            a.update(false,true,false,Some((4,0.9)));
+            assert_eq!(a.pressure,None);
+            a.update(false,true,false,Some((3,0.8)));
+            assert_eq!(a.pressure,None);
+            a.update(false,false,false,None);
+            assert_eq!(a.source,TrialSource::Idle);
+        }
         #[test]
         fn client_comparison_checks_dpi_bounds_and_cursor_distance(){
             let matched=compare_client([200,100],[220,100],[800,600],2.0).unwrap();
@@ -593,10 +731,10 @@ mod wintab_probe {
         fn normalize_context_coordinates_and_pressure_without_guessing(){
             let mapping=Mapping{device:0,origin:[100,500],extent:[1000,-400],
                 pressure:Some(WinTabAxis{min:100,max:8100}),system_mode:0,
-                system_origin:[0,0],system_extent:[1920,1080]};
-            let p=Packet{x:600,y:400,pressure:4100,..Default::default()};
+                system_origin:[0,0],system_extent:[1920,1080],input_origin:[0,0],input_extent:[1000,400]};
+            let p=Packet{x:600,y:600,pressure:4100,..Default::default()};
             assert_eq!(mapping.normalize(p),NormalizedPacket{x:Some(0.5),y:Some(0.25),pressure:Some(0.5)});
-            let invalid=Packet{x:99,y:501,pressure:8101,..p};
+            let invalid=Packet{x:99,y:499,pressure:8101,..p};
             assert_eq!(mapping.normalize(invalid),NormalizedPacket{x:None,y:None,pressure:None});
             let unknown=Mapping{extent:[0,0],pressure:None,..mapping};
             assert_eq!(unknown.normalize(p),NormalizedPacket{x:None,y:None,pressure:None});
@@ -623,9 +761,9 @@ mod wintab_probe {
         }
         #[test]
         fn packet_layout_is_fixed_width_in_native_field_order(){
-            assert_eq!(std::mem::size_of::<Packet>(),24);
-            assert_eq!(std::mem::offset_of!(Packet,pressure),20);
-            assert_eq!(std::mem::offset_of!(Packet,x),12);
+            assert_eq!(std::mem::size_of::<Packet>(),28);
+            assert_eq!(std::mem::offset_of!(Packet,pressure),24);
+            assert_eq!(std::mem::offset_of!(Packet,x),16);
             assert_eq!(std::mem::offset_of!(LogContext,packet_data),64);
         }
         #[test]

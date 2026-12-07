@@ -7255,6 +7255,8 @@ impl eframe::App for StickApp {
             ctx.input(|i| self.stylus_tracker.update_with_native(&i.events,pointer_pos,pointer_down,
                 native_sample,pixels_per_point));
         let pressure_available = self.stylus_tracker.pressure_is_available();
+        #[cfg(windows)]
+        self.native_pen.wintab_test.compare_sources(pointer_pressed,pointer_down,pressure_available,pointer_pos);
         let drawing_pressure = if self.config.tablet_pressure_enabled && pressure_available {
             if raw_drawing_pressure <= 0.001 {
                 0.0
@@ -9351,8 +9353,21 @@ impl eframe::App for StickApp {
                     }
                     ui.small(format!("{}: {} / {}",tr(lang,"Matched / unmatched batches","الدفعات المتطابقة / غير المتطابقة"),
                         self.native_pen.wintab_test.matched_batches,self.native_pen.wintab_test.unmatched_batches));
-                    ui.small(tr(lang,"Cursor proximity does not prove a pen contact. Drawing continues through the existing input path only.",
-                        "قرب المؤشر لا يثبت ملامسة القلم. الرسم يستمر عبر مسار الإدخال الحالي فقط."));
+                    let tip=match self.native_pen.wintab_test.tip_down{
+                        Some(true)=>tr(lang,"Down","ملامس"),Some(false)=>tr(lang,"Up","مرفوع"),
+                        None=>tr(lang,"Unknown","غير معروف"),
+                    };
+                    ui.small(format!("{}: {}",tr(lang,"Mapped pen tip","ملامسة سن القلم"),tip));
+                    let trial=&self.native_pen.wintab_test.arbitration;
+                    let source=match trial.source{
+                        stylus::TrialSource::Idle=>tr(lang,"Idle","بدون إدخال"),
+                        stylus::TrialSource::Existing=>tr(lang,"Existing input","الإدخال الحالي"),
+                        stylus::TrialSource::WinTab(_)=>tr(lang,"WinTab candidate","مرشح WinTab"),
+                    };
+                    ui.small(format!("{}: {} · {}",tr(lang,"Trial source (not applied)","مصدر الاختبار (غير مطبق)"),source,
+                        trial.pressure.map(|p|format!("{:.1}%",p*100.0)).unwrap_or_else(||"—".into())));
+                    ui.small(tr(lang,"A trial selects once per primary press. No drawing data is replaced.",
+                        "يُختار المصدر التجريبي مرة واحدة لكل ضغطة أساسية. لا يتم استبدال بيانات الرسم."));
                     ui.small(tr(lang,"Experimental diagnostic only; packets are not used for drawing. The test closes on focus loss or after 15 seconds.",
                         "اختبار تجريبي فقط؛ الحزم لا تستخدم للرسم. ينتهي عند فقدان التركيز أو بعد 15 ثانية."));
                 }
