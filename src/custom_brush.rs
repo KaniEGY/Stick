@@ -1575,18 +1575,26 @@ fn emit_primary_dynamic_stamps(stroke:&Stroke,brush:&RuntimeBrush,d:&PrimaryDyna
     let copies=(d.scatter_count as usize).min((budget/2).max(1));
     let centers=(budget/copies).max(2);
     let seed=hash_id(&stroke_cache_token(stroke)).wrapping_add(hash_id(&brush.meta.id));
-    let mut ordinal=0u32;let mut emitted=0usize;
-    let mut initial=None;
-    let mut filtered=None;
-    let mut previous_distance=0.0_f64;
-    visit_pressure_dabs_with_pose(&stroke.points,stroke.base_width,ratio,centers,|dab,[dx,dy],distance,pose|{
+    let mut state=DynamicStampState::default();
+    visit_pressure_dabs_with_pose(&stroke.points,stroke.base_width,ratio,centers,|dab,dir,distance,pose|{
+        state.paint(stroke,brush,d,budget,copies,seed,(dab,dir,distance,pose),&mut emit);
+    });
+}
+
+#[derive(Clone,Copy,Default)]
+struct DynamicStampState{
+    ordinal:u32,emitted:usize,initial:Option<f32>,filtered:Option<f32>,previous_distance:f64,
+}
+impl DynamicStampState{
+    fn paint(&mut self,stroke:&Stroke,brush:&RuntimeBrush,d:&PrimaryDynamics,budget:usize,copies:usize,
+        seed:u32,(dab,[dx,dy],distance,pose):crate::brush_engine::DenseSample,mut emit:impl FnMut(Stamp)){
         let pose=pose.and_then(crate::project::PenPose::normalized);
         let tilt=pose.and_then(crate::project::PenPose::tilt_fraction).unwrap_or(0.0);
         let barrel=if d.barrel_rotation{pose.and_then(|p|p.rotation).unwrap_or(0.0).to_radians()}else{0.0};
         let direction=dy.atan2(dx);
-        let first=*initial.get_or_insert(direction);
-        let filtered_direction=filtered.map_or(direction,|angle|smooth_direction(angle,direction,distance-previous_distance,d.direction_smoothing));
-        filtered=Some(filtered_direction);previous_distance=distance;
+        let first=*self.initial.get_or_insert(direction);
+        let filtered_direction=self.filtered.map_or(direction,|angle|smooth_direction(angle,direction,distance-self.previous_distance,d.direction_smoothing));
+        self.filtered=Some(filtered_direction);self.previous_distance=distance;
         let path_orientation=if d.initial_direction{first}else if brush.meta.follow_stroke{filtered_direction}else{0.0};
         let orientation=if d.tilt_direction{
             pose.and_then(crate::project::PenPose::tilt_azimuth).unwrap_or(path_orientation)
@@ -1598,9 +1606,9 @@ fn emit_primary_dynamic_stamps(stroke:&Stroke,brush:&RuntimeBrush,d:&PrimaryDyna
         let r=(stroke.base_width*0.5*((1.0-brush.meta.size_pressure)+brush.meta.size_pressure*size_p)*brush.meta.tip_scale).max(0.25);
         let opacity_response=((1.0-brush.meta.opacity_pressure)+brush.meta.opacity_pressure*opacity_p).clamp(0.02,1.5);
         let overall_pressure=curve_value(&brush.meta.pressure_curves.overall,p).clamp(0.0,1.0);
-        for copy in 0..d.count(p,seed,ordinal).min(copies as u32){
-            if emitted>=budget{return;}
-            let salt=seed.wrapping_add(ordinal.wrapping_mul(0x9e3779b9)).wrapping_add(copy.wrapping_mul(0x85ebca6b));
+        for copy in 0..d.count(p,seed,self.ordinal).min(copies as u32){
+            if self.emitted>=budget{return;}
+            let salt=seed.wrapping_add(self.ordinal.wrapping_mul(0x9e3779b9)).wrapping_add(copy.wrapping_mul(0x85ebca6b));
             let noise=|offset:u32|unit_noise(salt.wrapping_add(offset));
             let mut x=dab.x;let mut y=dab.y;
             let spread=brush.meta.scatter.clamp(0.0,3.0)*stroke.base_width*if d.scatter_pressure{p.clamp(0.0,1.0)}else{1.0};
@@ -1619,17 +1627,17 @@ fn emit_primary_dynamic_stamps(stroke:&Stroke,brush:&RuntimeBrush,d:&PrimaryDyna
             let size=(r*fade_size*velocity_size*(1.0+d.tilt_size*tilt)*(1.0+(noise(67)*2.0-1.0)*d.size_jitter)).max(0.25);
             let idx=if brush.meta.random_tip{
                 (noise(97)*brush.tips.len() as f32).floor() as usize%brush.tips.len()
-            }else{emitted%brush.tips.len()};
+            }else{self.emitted%brush.tips.len()};
             let tip=&brush.tips[idx];let max_side=tip.width.max(tip.height).max(1) as f32;
             let hw=size*tip.width as f32/max_side*if d.flip_x&&noise(79)<0.5{-1.0}else{1.0};
             let hh=size*tip.height as f32/max_side*d.roundness_factor(overall_pressure,noise(101))*(1.0-0.9*d.tilt_roundness*tilt)*
                 if d.flip_y&&noise(83)<0.5{-1.0}else{1.0};
             let flow=brush.meta.flow*fade_flow*velocity_flow*d.transfer_factor(opacity_response,overall_pressure,noise(103),noise(107));
             emit(Stamp{center:[x,y],along:[cos*hw,sin*hw],across:[-sin*hh,cos*hh],flow,pressure:overall_pressure,tip_index:idx,is_dual:false});
-            emitted+=1;
+            self.emitted+=1;
         }
-        ordinal=ordinal.wrapping_add(1);
-    });
+        self.ordinal=self.ordinal.wrapping_add(1);
+    }
 }
 
 fn dual_stamp_count(dual:&DualMeta,pressure:f32,seed:u32,ordinal:u32)->u32{
@@ -4918,16 +4926,24 @@ impl WetPreviewCache{
         {self.reused_dabs=0;}
     }
 }
-// Simple brushes map stable geometry to stamps once. Advanced dynamics
-// and independent dual streams retain canonical ordering via full replay.
+// Primary brushes map stable geometry to stamps once. Independent dual
+// streams retain canonical ordering via full replay for now.
 struct WetDabStream{
-    generation:u64,id:String,width:f32,ratio:f32,
+    generation:u64,id:String,width:f32,ratio:f32,seed:u32,centers:usize,
     geometry:crate::brush_engine::DenseDabStream,stable:Vec<Stamp>,
+    processed:usize,dynamic:DynamicStampState,
 }
 impl WetDabStream{
     fn generate(slot:&mut Option<Self>,stroke:&Stroke,brush:&RuntimeBrush,generation:u64)->Option<Vec<Stamp>>{
-        if brush.meta.primary_dynamics.clone().normalized()!=PrimaryDynamics::default()||
-            brush.meta.dual.as_ref().is_some_and(|d|d.independent){
+        if brush.tips.is_empty()||brush.meta.dual.as_ref().is_some_and(|d|d.independent){
+            *slot=None;return None;
+        }
+        let dynamics=brush.meta.primary_dynamics.clone().normalized();
+        let dynamic=dynamics!=PrimaryDynamics::default();
+        // Legacy dynamic seeds hash the full path and change on append.
+        // Only stable per-contact tokens can use this streaming path.
+        if dynamic&&stroke.brush_texture_id.as_deref().and_then(|v|v.strip_prefix("custom:"))
+            .and_then(|v|v.split_once(':')).is_none(){
             *slot=None;return None;
         }
         let spacing=match brush.meta.render_mode{
@@ -4935,22 +4951,37 @@ impl WetDabStream{
             CustomBrushRenderMode::Stamp=>brush.meta.spacing,
         };
         let ratio=(spacing*2.0*brush.meta.tip_scale).clamp(0.01,2.0);
+        let budget=8000usize;
+        let copies=if dynamic{(dynamics.scatter_count as usize).min((budget/2).max(1))}else{1};
+        let centers=(budget/copies).max(2);
+        let seed=if dynamic{hash_id(&stroke_cache_token(stroke)).wrapping_add(hash_id(&brush.meta.id))}else{0};
         let compatible=slot.as_ref().is_some_and(|s|s.generation==generation&&s.id==brush.meta.id&&
-            s.width==stroke.base_width&&s.ratio==ratio);
+            s.width==stroke.base_width&&s.ratio==ratio&&s.centers==centers&&s.seed==seed);
         if !compatible{*slot=None;}
         if slot.as_mut().is_some_and(|s|!s.geometry.append(&stroke.points)){*slot=None;}
         if slot.is_none(){
-            let mut geometry=crate::brush_engine::DenseDabStream::new(stroke.base_width,ratio,8000)?;
+            let mut geometry=crate::brush_engine::DenseDabStream::new(stroke.base_width,ratio,centers)?;
             if !geometry.append(&stroke.points){return None;}
-            *slot=Some(Self{generation,id:brush.meta.id.clone(),width:stroke.base_width,ratio,geometry,stable:Vec::new()});
+            *slot=Some(Self{generation,id:brush.meta.id.clone(),width:stroke.base_width,ratio,seed,centers,
+                geometry,stable:Vec::new(),processed:0,dynamic:Default::default()});
         }
         let stream=slot.as_mut()?;
-        for (i,(dab,dir)) in stream.geometry.stable().iter().copied().enumerate().skip(stream.stable.len()){
-            stream.stable.push(basic_stamp(stroke,brush,dab,dir,i as u32));
+        for (i,sample) in stream.geometry.stable().iter().copied().enumerate().skip(stream.processed){
+            if dynamic{
+                stream.dynamic.paint(stroke,brush,&dynamics,budget,copies,seed,sample,|stamp|stream.stable.push(stamp));
+            }else{
+                stream.stable.push(basic_stamp(stroke,brush,sample.0,sample.1,i as u32));
+            }
         }
+        stream.processed=stream.geometry.stable().len();
         let mut stamps=stream.stable.clone();
-        if let Some((dab,dir))=stream.geometry.endpoint(){
-            stamps.push(basic_stamp(stroke,brush,dab,dir,stamps.len() as u32));
+        if let Some(sample)=stream.geometry.endpoint(){
+            if dynamic{
+                let mut provisional=stream.dynamic;
+                provisional.paint(stroke,brush,&dynamics,budget,copies,seed,sample,|stamp|stamps.push(stamp));
+            }else{
+                stamps.push(basic_stamp(stroke,brush,sample.0,sample.1,stamps.len() as u32));
+            }
         }
         Some(stamps)
     }
@@ -5382,9 +5413,35 @@ mod wet_mix_tests{
         let mut expected=Vec::new();
         emit_all_stamps(&stroke,&brush,Some(8000),|s|expected.push(s));
         assert!(actual==expected);
-        brush.meta.primary_dynamics.size_jitter=0.1;
+        brush.meta.dual=super::dual_tests::dual_test_meta(0.4).dual;
         assert!(WetDabStream::generate(&mut stream,&stroke,&brush,2).is_none());
         assert!(stream.is_none());
+    }
+    #[test]
+    fn streamed_dynamic_stamps_and_pixels_match_canonical_with_pose(){
+        let (mut stroke,mut brush,history)=wet_fixture();
+        let d=&mut brush.meta.primary_dynamics;
+        d.size_jitter=0.15;d.angle_jitter=12.;d.direction_smoothing=8.;
+        d.tilt_size=0.4;d.tilt_roundness=0.25;d.tilt_direction=true;d.barrel_rotation=true;
+        d.velocity_size=0.2;d.velocity_flow=0.3;d.scatter_count=3;d.count_pressure=true;
+        d.count_jitter=0.2;d.fade_distance=100.;d.fade_flow=0.3;d.flip_x=true;
+        brush.meta.scatter=0.2;brush.meta.follow_stroke=true;
+        brush.tips.push(Arc::new(round_tip(8,0.5)));
+        stroke.base_width=6.;stroke.points.clear();
+        let mut stream=None;let mut cache=WetPreviewCache::default();
+        for (x,y,p,rotation) in [(12.,12.,0.2,350.),(12.,12.,0.7,355.),(25.,15.,0.9,10.),
+            (32.,30.,1.,90.),(10.,20.,0.5,180.)]{
+            stroke.points.push(crate::project::StrokePoint{pen:Some(crate::project::PenPose{
+                tilt_x:Some(x),tilt_y:Some(y),rotation:Some(rotation),speed_px_s:Some(x*20.)}),x,y,pressure:p});
+            let actual=WetDabStream::generate(&mut stream,&stroke,&brush,1).unwrap();
+            let mut expected=Vec::new();emit_all_stamps(&stroke,&brush,Some(8000),|s|expected.push(s));
+            assert!(actual==expected);
+            let (a,ao)=render_wet_dabs(&stroke,&history,64,64,WET_PREVIEW,&brush,Some((&mut cache,1))).unwrap();
+            let (b,bo)=render_wet_dabs(&stroke,&history,64,64,WET_COMMIT,&brush,None).unwrap();
+            assert_eq!(ao,bo);assert_eq!(a.data(),b.data());
+        }
+        stroke.brush_texture_id=Some("custom:dual-test".into());
+        assert!(WetDabStream::generate(&mut stream,&stroke,&brush,1).is_none());
     }
     #[test]
     fn generated_wet_strokes_match_uncached_pixels_across_edits(){

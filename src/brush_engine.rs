@@ -595,9 +595,10 @@ fn visit_pressure_dabs_spaced_impl(
 /// Append-only subset of the canonical dense sampler. The provisional
 /// endpoint is not stored in the stable sequence. Fall back if the global
 /// budget would stretch spacing or if any prior input point changes.
+pub(crate) type DenseSample=(BrushDab,[f32;2],f64,Option<crate::project::PenPose>);
 pub(crate) struct DenseDabStream{
     width:f32,ratio:f64,budget:usize,points:Vec<StrokePoint>,
-    stable:Vec<(BrushDab,[f32;2])>,last:Option<BrushDab>,
+    stable:Vec<DenseSample>,last:Option<BrushDab>,
     direction:[f32;2],remaining:f64,traveled:f64,
 }
 impl DenseDabStream{
@@ -632,16 +633,17 @@ impl DenseDabStream{
                 let dy=f64::from(next.y)-f64::from(previous.y);
                 self.direction=[(dx/len) as f32,(dy/len) as f32];
                 if self.stable.is_empty(){
-                    self.stable.push((self.last.unwrap(),self.direction));
+                    self.stable.push((self.last.unwrap(),self.direction,0.0,points[0].pen));
                 }
                 while self.remaining<=len&&self.stable.len()<self.budget-1{
                     let t=self.remaining/len;
-                    let sample=StrokePoint{pen:None,x:(f64::from(previous.x)+dx*t) as f32,
+                    let sample=StrokePoint{pen:crate::project::PenPose::interpolate(previous.pen,next.pen,t as f32),
+                        x:(f64::from(previous.x)+dx*t) as f32,
                         y:(f64::from(previous.y)+dy*t) as f32,
                         pressure:previous.pressure+(next.pressure-previous.pressure)*t as f32};
                     let dab=dab_for(&sample,self.width);
                     self.last=Some(dab);
-                    self.stable.push((dab,self.direction));
+                    self.stable.push((dab,self.direction,self.traveled+self.remaining,sample.pen));
                     self.remaining+=self.spacing(dab);
                 }
                 self.remaining-=len;self.traveled+=len;
@@ -650,11 +652,11 @@ impl DenseDabStream{
         self.points.extend_from_slice(&points[self.points.len()..]);
         true
     }
-    pub(crate) fn stable(&self)->&[(BrushDab,[f32;2])]{&self.stable}
-    pub(crate) fn endpoint(&self)->Option<(BrushDab,[f32;2])>{
+    pub(crate) fn stable(&self)->&[DenseSample]{&self.stable}
+    pub(crate) fn endpoint(&self)->Option<DenseSample>{
         let last=self.last?;let p=self.points.last()?;
         (self.stable.is_empty()||(last.x-p.x).hypot(last.y-p.y)>0.01)
-            .then(||(dab_for(p,self.width),self.direction))
+            .then(||(dab_for(p,self.width),self.direction,self.traveled,p.pen))
     }
 }
 
@@ -684,11 +686,26 @@ mod tests {
             let mut actual=stream.stable().to_vec();
             actual.extend(stream.endpoint());
             let mut expected=Vec::new();
-            visit_pressure_dabs_spaced_dense_bounded(&points,12.,0.25,8000,|d,dir|expected.push((d,dir)));
+            visit_pressure_dabs_with_pose(&points,12.,0.25,8000,|d,dir,travel,pose|expected.push((d,dir,travel,pose)));
             assert_eq!(actual,expected);
         }
         points[0].pressure=0.9;
         assert!(!stream.append(&points));
+    }
+    #[test]
+    fn dense_stream_preserves_pose_interpolation_and_travel(){
+        let mut stream=DenseDabStream::new(8.,0.3,8000).unwrap();
+        let mut points=Vec::new();
+        for (x,y,rotation) in [(4.,5.,350.),(4.,5.,355.),(19.,8.,10.),(21.,30.,90.),(7.,12.,180.)]{
+            let mut p=point(x,y,0.8);
+            p.pen=Some(crate::project::PenPose{tilt_x:Some(x),tilt_y:Some(y),rotation:Some(rotation),speed_px_s:Some(x*30.)});
+            points.push(p);
+            assert!(stream.append(&points));
+            let mut actual=stream.stable().to_vec();actual.extend(stream.endpoint());
+            let mut expected=Vec::new();
+            visit_pressure_dabs_with_pose(&points,8.,0.3,8000,|dab,dir,travel,pose|expected.push((dab,dir,travel,pose)));
+            assert_eq!(actual,expected);
+        }
     }
     #[test]
     fn dense_stream_rejects_budget_stretch_without_mutating_previous_state(){
