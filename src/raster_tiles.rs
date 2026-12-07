@@ -113,6 +113,19 @@ impl<T:Copy+PartialEq> TilePlane<T>{
         });
         self.allocated_cells-=freed;
     }
+    /// Visit nondefault cells without scanning absent tiles.
+    pub(crate) fn visit_nondefault<E>(&self,mut visit:impl FnMut(u32,u32,T)->Result<(),E>)->Result<(),E>{
+        for (&(tx,ty),tile) in &self.tiles{
+            if tile.nondefault==0{continue;}
+            let (tw,_)=self.tile_size(tx,ty);
+            for (i,&value) in tile.data.iter().enumerate(){
+                if value!=self.default{
+                    visit(tx*TILE+i as u32%tw,ty*TILE+i as u32/tw,value)?;
+                }
+            }
+        }
+        Ok(())
+    }
     /// Conservative payload bound: shared Arc payloads are counted in
     /// each logical plane. Excludes map/allocator overhead.
     pub(crate) fn logical_payload_bytes(&self)->u64{

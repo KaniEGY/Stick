@@ -287,7 +287,9 @@ impl BrushStudio{
                                 slider(ui,&mut w.moisture,0.0..=1.0,tr(lang,"Moisture","الرطوبة"));
                                 slider(ui,&mut w.drying,0.0..=1.0,tr(lang,"Drying per dab","الجفاف لكل ختم"));
                                 slider(ui,&mut w.rewet,0.0..=1.0,tr(lang,"Rewet dry paint","إعادة ترطيب اللون الجاف"));
-                                ui.small(tr(lang,"Moisture resets after each stroke; drying follows dab order, not real time.","تبدأ الرطوبة من جديد مع كل ضربة؛ الجفاف حسب ترتيب الأختام وليس الزمن الحقيقي."));
+                                ui.checkbox(&mut w.persistent,tr(lang,"Keep moisture between strokes (session)","الاحتفاظ بالرطوبة بين الضربات (الجلسة)"));
+                                ui.small(tr(lang,"Optional carryover on one authored layer/frame with no selection or symmetry. Edits, undo, frame/layer changes and reopening reset moisture. Drying follows dab order, not real time.",
+                                    "احتفاظ اختياري بالرطوبة في فريم أصلي واحد دون تحديد أو تناظر. التعديلات والتراجع وتغيير الفريم أو الطبقة وإعادة الفتح تعيد الرطوبة للصفر. الجفاف حسب ترتيب الأختام وليس الوقت الحقيقي."));
                             }
                             ui.small(tr(lang,"Artistic per-dab approximation; no fluid spread or impasto geometry. Legacy smudge settings are preserved but inactive.","تقريب فني لكل ختم دون انتشار السوائل أو تضاريس الألوان. إعدادات السحب القديمة محفوظة لكنها غير نشطة."));
                         }else{

@@ -2259,6 +2259,7 @@ struct StickApp {
     allow_close: bool,
     current_stroke: Option<Stroke>,
     wet_preview_cache:custom_brush::WetPreviewCache,
+    wet_session:custom_brush::WetSession,
     displacement_preview_cache:raster_patch::DisplacementPreviewCache,
     stylus_tracker: TouchPressureTracker,
     native_pen:stylus::NativePenMonitor,
@@ -2503,6 +2504,7 @@ impl StickApp {
             allow_close: false,
             current_stroke: None,
             wet_preview_cache:Default::default(),
+            wet_session:Default::default(),
             displacement_preview_cache:Default::default(),
             stylus_tracker: TouchPressureTracker::default(),
             native_pen:Default::default(),
@@ -2603,6 +2605,7 @@ impl StickApp {
                             continue;
                         }
                     }
+                    self.wet_session.clear();
                     self.project = project;
                     self.layer_settings_window = None;
                     self.layer_effect_window = None;
@@ -2649,6 +2652,7 @@ impl StickApp {
                                     let _ = persistence::atomic_save::write_recovery_snapshot(
                                         &self.project, "online_before_host_transfer");
                                 }
+                                self.wet_session.clear();
                                 self.project = snapshot;
                                 self.refresh_online_timeline();
                                 self.undo_stack.clear();
@@ -3407,6 +3411,7 @@ impl StickApp {
     }
 
     fn restore_snapshot(&mut self, snap: HistorySnapshot) {
+        self.wet_session.clear();
         self.project = snap.project;
         self.canvas_width_edit = self.project.width;
         self.canvas_height_edit = self.project.height;
@@ -3464,6 +3469,18 @@ impl StickApp {
             2 => tr(lang,"Manual selection","تحديد يدوي"),
             _ => tr(lang,"Free selection","تحديد حر"),
         }
+    }
+
+    fn wet_session_context(&self)->Option<(usize,usize,u32,u32)>{
+        if self.editing_symbol_name.is_some()||self.pixel_selection.is_some()||
+            !matches!(self.symmetry_mode,SymmetryMode::Off)||self.is_active_layer_locked(){return None;}
+        let layer=self.project.layers.get(self.active_layer_idx)?;
+        let frame=layer.keyframes.get(&self.current_frame)?;
+        if !layer.visible||layer.is_guide||layer.is_pose_rig||layer.background.is_some()||
+            layer.effect!=LayerEffectPreset::None||!frame.media_items.is_empty()||
+            !frame.text_items.is_empty()||!frame.symbol_instances.is_empty()||frame.motion_tween||
+            frame.tween_mode!=TweenMode::None{return None;}
+        Some(self.selection_context())
     }
 
     fn selection_context(&self) -> (usize,usize,u32,u32) {
@@ -4612,6 +4629,7 @@ impl StickApp {
         let wet=custom_brush::wet_mix_for_stroke(&stroke);
         let mut strokes_to_add=self.symmetry_strokes(stroke);
         if let Some(settings)=displacement{
+            self.wet_session.clear();
             let result=(||->Result<Option<Vec<Stroke>>,String>{
                 if self.is_active_layer_locked(){return Err("Layer is locked".into());}
                 let layer=self.project.layers.get(self.active_layer_idx).ok_or("No active layer")?;
@@ -4649,6 +4667,8 @@ impl StickApp {
             }
             return;
         }
+        let session_context=self.wet_session_context();
+        let mut next_moisture=None;
         if wet {
             let result=(||->Result<Vec<Stroke>,String>{
                 let layer=self.project.layers.get(self.active_layer_idx).ok_or("No active layer")?;
@@ -4660,7 +4680,11 @@ impl StickApp {
                 let mut previous=frame.strokes;
                 let mut baked=Vec::new();
                 for s in &strokes_to_add{
-                    let Some(patch)=custom_brush::wet_mix_patch(s,&previous,self.project.width,self.project.height)? else{continue;};
+                    let patch=if let Some(context)=session_context.filter(|_|strokes_to_add.len()==1){
+                        let (patch,state)=custom_brush::wet_mix_session_patch(&self.wet_session,context,s,&previous,self.project.width,self.project.height)?;
+                        next_moisture=state;patch
+                    }else{custom_brush::wet_mix_patch(s,&previous,self.project.width,self.project.height)?};
+                    let Some(patch)=patch else{continue;};
                     let patch=if let Some(mask)=self.pixel_selection.as_ref(){
                         let Some(clipped)=raster_patch::clipped(&patch,self.project.width,self.project.height,mask) else{continue;};
                         clipped
@@ -4682,7 +4706,11 @@ impl StickApp {
         }
         self.ensure_editable_keyframe();
         if let Some(layer) = self.project.layers.get_mut(self.active_layer_idx) {
-            layer.keyframes.entry(self.current_frame).or_default().strokes.extend(strokes_to_add);
+            let frame=layer.keyframes.entry(self.current_frame).or_default();
+            frame.strokes.extend(strokes_to_add);
+            if let Some(context)=session_context{
+                self.wet_session.remember(context,&frame.strokes,next_moisture);
+            }else{self.wet_session.clear();}
             self.has_unsaved_changes = true;
             self.record_frame_drawn_activity(now_time);
             // Document-level sync at the end of update also covers new strokes.
@@ -4989,6 +5017,7 @@ impl StickApp {
                 }
             }
             self.save_undo_state();
+            self.wet_session.clear();
             self.project = next;
             self.advanced_selected_cels.clear();
             self.clear_cel_selection();
@@ -5375,6 +5404,7 @@ impl StickApp {
         self.texture_cache.clear();
         self.layer_preview_cache.clear();
         self.current_project_path = None;
+        self.wet_session.clear();
         self.project = project;
         self.canvas_width_edit = self.project.width;
         self.canvas_height_edit = self.project.height;
@@ -11438,6 +11468,7 @@ impl eframe::App for StickApp {
             match result {
                 Ok(destination) => {
                     self.save_undo_state();
+                    self.wet_session.clear();
                     self.project=next;
                     self.timeline_length=self.timeline_length.max(self.project.total_frames);
                     self.advanced_selected_cels=destination;
@@ -11539,6 +11570,10 @@ impl eframe::App for StickApp {
             self.canvas_primary_capture = update_canvas_primary_capture(
                 self.canvas_primary_capture, pointer_pressed, pointer_down, press_started_on_canvas);
 
+            let wet_context=self.wet_session_context();
+            let wet_history=wet_context.and_then(|_|self.project.layers.get(self.active_layer_idx)
+                .and_then(|l|l.keyframes.get(&self.current_frame)).map(|f|f.strokes.as_slice()));
+            self.wet_session.retain(wet_context,wet_history);
             if self.pixel_selection_context.is_some_and(|c| c != self.selection_context()) {
                 self.pixel_selection=None;
                 self.pixel_selection_preview=None;
@@ -13202,13 +13237,14 @@ impl eframe::App for StickApp {
                 // The initial wet preview is deliberately bounded to a
                 // single ordinary layer stroke. Symmetry continues to use
                 // the dry preview until sequential wet replay is supported.
+                let wet_context=self.wet_session_context();
                 let wet_preview=if previews.len()==1&&stroke.points.len()<=256&&
                     self.editing_symbol_name.is_none()&&custom_brush::wet_mix_for_stroke(stroke)&&custom_brush::displacement_for_stroke(stroke).is_none(){
                     self.project.layers.get(self.active_layer_idx).and_then(|layer|{
                         if layer.background.is_some()||layer.effect!=crate::project::LayerEffectPreset::None{return None;}
                         let frame=self.project.evaluate_layer_at_frame(layer,self.current_frame);
                         if !frame.media_items.is_empty()||!frame.text_items.is_empty()||!frame.symbol_instances.is_empty(){return None;}
-                        custom_brush::wet_mix_preview(&mut self.wet_preview_cache,&previews[0],&frame.strokes,self.project.width,self.project.height)
+                        custom_brush::wet_mix_session_preview(&mut self.wet_preview_cache,&self.wet_session,wet_context,&previews[0],&frame.strokes,self.project.width,self.project.height)
                     })
                 }else{None};
                 if let Some((mut pix,origin))=wet_preview{

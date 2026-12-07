@@ -635,7 +635,7 @@ pub enum MediaKind{
     Watercolor,
     Ink,
 }
-/// Optional within-stroke moisture. Drying is indexed by canonical dab
+/// Optional moisture, with opt-in session carryover. Drying is indexed by canonical dab
 /// ordinal, never wall clock time, for reproducible preview/commit.
 #[derive(Serialize,Deserialize,Clone,Copy,Debug,PartialEq)]
 #[serde(default)]
@@ -643,14 +643,15 @@ pub struct WetnessSettings{
     pub moisture:f32,
     pub drying:f32,
     pub rewet:f32,
+    pub persistent:bool,
 }
 impl Default for WetnessSettings{
-    fn default()->Self{Self{moisture:0.8,drying:0.25,rewet:0.25}}
+    fn default()->Self{Self{moisture:0.8,drying:0.25,rewet:0.25,persistent:false}}
 }
 impl WetnessSettings{
     fn normalized(self)->Self{
         let clean=|v:f32|if v.is_finite(){v.clamp(0.,1.)}else{0.};
-        Self{moisture:clean(self.moisture),drying:clean(self.drying),rewet:clean(self.rewet)}
+        Self{moisture:clean(self.moisture),drying:clean(self.drying),rewet:clean(self.rewet),persistent:self.persistent}
     }
 }
 #[derive(Serialize,Deserialize,Clone,Copy,Debug,PartialEq)]
@@ -5133,8 +5134,7 @@ impl WetnessField{
     }
     fn moisture(&self,i:usize,ordinal:u32)->f32{
         let cell=self.cells.get_linear(i).unwrap_or(0);
-        let age=ordinal.saturating_sub(cell>>8) as f32;
-        ((cell&255) as f32/255.-age*self.settings.drying*0.04).clamp(0.,1.)
+        moisture_value(cell,ordinal,self.settings.drying)
     }
     fn deposit(&mut self,i:usize,ordinal:u32,alpha:f32)->Result<(),String>{
         let old=self.moisture(i,ordinal);
@@ -5160,6 +5160,90 @@ impl WetnessField{
         }}
         if weight<1.0{return None;}
         Some((rgb.map(|v|(v/weight).clamp(0.,1.)),(weight/(9.*255.)).clamp(0.,1.)))
+    }
+}
+fn moisture_value(cell:u32,ordinal:u32,drying:f32)->f32{
+    let age=ordinal.saturating_sub(cell>>8) as f32;
+    ((cell&255) as f32/255.-age*drying*0.04).clamp(0.,1.)
+}
+
+// One transient session, keyed by exact committed history and authored
+// layer/frame. No project schema or network payload change.
+const SESSION_MOISTURE_CELLS:u64=512*1024;
+const SESSION_HISTORY_BYTES:usize=2*1024*1024;
+type WetContext=(usize,usize,u32,u32);
+pub(crate) struct SessionMoisture{
+    canvas:(u32,u32),settings:WetnessSettings,next_ordinal:u32,generation:u64,
+    cells:crate::raster_tiles::TilePlane<u32>,
+}
+impl SessionMoisture{
+    fn compatible(&self,canvas:(u32,u32),settings:WetnessSettings,generation:u64)->bool{
+        self.canvas==canvas&&self.settings==settings&&settings.persistent&&self.generation==generation&&
+            self.next_ordinal<=0x00ff_ffff-8000
+    }
+    fn seed_crop(&self,field:&mut WetnessField,crop:(u32,u32,u32,u32))->Result<(),String>{
+        let (ox,oy,w,h)=crop;
+        // The local crop is independently bounded by the wet render budget.
+        // Only copy live cells from allocated session tiles.
+        self.cells.visit_nondefault(|x,y,value|->Result<(),String>{
+            if x>=ox&&y>=oy&&x-ox<w&&y-oy<h&&moisture_value(value,self.next_ordinal,self.settings.drying)>0.{
+                field.cells.replace_linear((y-oy) as usize*w as usize+(x-ox) as usize,value)?;
+            }
+            Ok(())
+        })
+    }
+    fn merge(previous:Option<&Self>,field:&WetnessField,canvas:(u32,u32),
+        crop:(u32,u32,u32,u32),next_ordinal:u32,generation:u64)->Result<Self,String>{
+        if next_ordinal>0x00ff_ffff-8000{return Err("Moisture clock limit".into());}
+        let mut cells=crate::raster_tiles::TilePlane::new(canvas.0,canvas.1,0,SESSION_MOISTURE_CELLS)?;
+        let (ox,oy,w,h)=crop;
+        let drying=field.settings.drying;
+        // Retain live cells outside the current crop and replace the
+        // complete crop with the authoritative final local moisture.
+        if let Some(old)=previous{
+            old.cells.visit_nondefault(|x,y,value|->Result<(),String>{
+                if !(x>=ox&&y>=oy&&x-ox<w&&y-oy<h)&&moisture_value(value,next_ordinal,drying)>0.{
+                    cells.replace_linear(y as usize*canvas.0 as usize+x as usize,value)?;
+                }
+                Ok(())
+            })?;
+        }
+        field.cells.visit_nondefault(|x,y,value|->Result<(),String>{
+            if moisture_value(value,next_ordinal,drying)>0.{
+                cells.replace_linear((y+oy) as usize*canvas.0 as usize+(x+ox) as usize,value)?;
+            }
+            Ok(())
+        })?;
+        Ok(Self{canvas,settings:field.settings,next_ordinal,generation,cells})
+    }
+}
+#[derive(Default)]
+pub(crate) struct WetSession{
+    entry:Option<(WetContext,Vec<Stroke>,Arc<SessionMoisture>)>,
+}
+impl WetSession{
+    pub(crate) fn clear(&mut self){self.entry=None;}
+    pub(crate) fn retain(&mut self,context:Option<WetContext>,history:Option<&[Stroke]>){
+        if self.entry.as_ref().is_some_and(|(c,h,state)|
+            Some(*c)!=context||Some(h.as_slice())!=history||state.generation!=runtime_generation()){
+            self.clear();
+        }
+    }
+    fn seed(&self,context:WetContext,history:&[Stroke],settings:WetnessSettings,generation:u64)->Option<Arc<SessionMoisture>>{
+        let (c,h,seed)=self.entry.as_ref()?;
+        (*c==context&&h==history&&seed.compatible((context.2,context.3),settings,generation)).then(||seed.clone())
+    }
+    pub(crate) fn remember(&mut self,context:WetContext,history:&[Stroke],state:Option<Arc<SessionMoisture>>){
+        self.clear();
+        let Some(state)=state else{return;};
+        // Bound the exact-history copy, including points and embedded
+        // patch strings. It is a logical payload estimate, not process RSS.
+        let bytes=history.iter().fold(0usize,|n,s|n.saturating_add(std::mem::size_of::<Stroke>())
+            .saturating_add(s.points.len().saturating_mul(std::mem::size_of::<crate::project::StrokePoint>()))
+            .saturating_add(s.brush_texture_id.as_ref().map_or(0,|id|id.len())));
+        if history.len()<=2048&&bytes<=SESSION_HISTORY_BYTES&&state.generation==runtime_generation(){
+            self.entry=Some((context,history.to_vec(),state));
+        }
     }
 }
 const FOOTPRINT_SAMPLES:u64=25;
@@ -5259,14 +5343,29 @@ fn wet_overlay_patch(overlay:&Pixmap,origin:(u32,u32))->Result<Option<Stroke>,St
 pub struct WetPreviewCache{
     entry:Option<WetPreviewEntry>,
     stream:Option<WetDabStream>,
+    seed:Option<Arc<SessionMoisture>>,
     #[cfg(test)]
     reused_dabs:usize,
 }
 impl WetPreviewCache{
     pub fn clear(&mut self){
-        self.entry=None;self.stream=None;
+        self.entry=None;self.stream=None;self.seed=None;
         #[cfg(test)]
         {self.reused_dabs=0;}
+    }
+    fn set_seed(&mut self,seed:Option<Arc<SessionMoisture>>){
+        let same=match (&self.seed,&seed){
+            (Some(a),Some(b))=>Arc::ptr_eq(a,b),(None,None)=>true,_=>false,
+        };
+        if !same{self.clear();self.seed=seed;}
+    }
+    fn capture_session(&self)->Option<Arc<SessionMoisture>>{
+        let e=self.entry.as_ref()?;
+        let field=e.moisture.as_ref()?;
+        if !field.settings.persistent{return None;}
+        let seed=self.seed.as_deref().filter(|s|s.compatible(e.key.canvas,field.settings,e.generation));
+        let next=seed.map_or(0,|s|s.next_ordinal).checked_add(e.stamps.len() as u32)?;
+        SessionMoisture::merge(seed,field,e.key.canvas,e.key.crop,next,e.generation).ok().map(Arc::new)
     }
 }
 // Primary and secondary geometry are streamed independently. Output
@@ -5498,6 +5597,35 @@ pub fn wet_mix_preview(cache:&mut WetPreviewCache,stroke:&Stroke,previous:&[Stro
     if result.is_none(){cache.clear();}
     result
 }
+pub(crate) fn wet_mix_session_preview(cache:&mut WetPreviewCache,session:&WetSession,context:Option<WetContext>,
+    stroke:&Stroke,previous:&[Stroke],w:u32,h:u32)->Option<(Pixmap,(u32,u32))>{
+    let seed=context.and_then(|context|{
+        let id=stroke_custom_id(stroke)?;
+        let map=runtime().read().ok()?;
+        let settings=map.get(id)?.meta.media?.wetness?.normalized();
+        session.seed(context,previous,settings,runtime_generation())
+    });
+    cache.set_seed(seed);
+    wet_mix_preview(cache,stroke,previous,w,h)
+}
+pub(crate) fn wet_mix_session_patch(session:&WetSession,context:WetContext,stroke:&Stroke,previous:&[Stroke],w:u32,h:u32)
+    ->Result<(Option<Stroke>,Option<Arc<SessionMoisture>>),String>{
+    let id=stroke_custom_id(stroke).ok_or("Missing wet brush")?;
+    let (brush,generation)={
+        let map=runtime().read().map_err(|_|"Wet brush unavailable")?;
+        (map.get(id).cloned().ok_or("Wet brush unavailable")?,runtime_generation())
+    };
+    let Some(settings)=brush.meta.media.and_then(|m|m.wetness).map(WetnessSettings::normalized).filter(|s|s.persistent) else{
+        return wet_mix_patch(stroke,previous,w,h).map(|p|(p,None));
+    };
+    let mut cache=WetPreviewCache::default();
+    cache.set_seed(session.seed(context,previous,settings,generation));
+    let (pix,origin)=render_wet_dabs(stroke,previous,w,h,WET_COMMIT,&brush,Some((&mut cache,generation)))?;
+    if runtime_generation()!=generation{return Err("Wet brush changed during stroke".into());}
+    let patch=wet_overlay_patch(&pix,origin)?;
+    let state=if patch.is_some(){cache.capture_session()}else{None};
+    Ok((patch,state))
+}
 fn wet_mix_preview_inner(cache:&mut WetPreviewCache,stroke:&Stroke,previous:&[Stroke],w:u32,h:u32)->Option<(Pixmap,(u32,u32))>{
     if !WET_PREVIEW.accepts_history(previous){return None;}
     // Replaying compressed patches and complex imported strokes can cost
@@ -5573,6 +5701,9 @@ fn render_wet_stamps(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBud
     mut cache:Option<(&mut WetPreviewCache,u64)>,stamps:Vec<Stamp>)->Result<(Pixmap,(u32,u32)),String>{
     let media=brush.meta.media.map(MediaSettings::normalized);
     let wetness=media.and_then(|m|m.wetness);
+    let session_seed=cache.as_ref().and_then(|(cache,generation)|cache.seed.as_ref()
+        .filter(|s|wetness.is_some_and(|settings|s.compatible((w,h),settings,*generation))).cloned());
+    let moisture_base=session_seed.as_ref().map_or(0,|s|s.next_ordinal);
     let smudge=if media.is_some(){None}else{brush.meta.smudge.map(SmudgeSettings::normalized)};
     let amount=if smudge.is_some()||media.is_some(){0.0}else{brush.meta.wet_mix.clamp(0.0,1.0)};
     if stamps.is_empty(){return Err("Empty wet stroke".into());}
@@ -5668,7 +5799,10 @@ fn render_wet_stamps(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBud
         let back=RgbaTiles::from_pixmap(&dense)?;
         let overlay=RgbaTiles::new(cw,ch)?;
         let baseline=cache.is_some().then_some(dense);
-        let moisture=wetness.map(|settings|WetnessField::new(cw,ch,settings)).transpose()?;
+        let mut moisture=wetness.map(|settings|WetnessField::new(cw,ch,settings)).transpose()?;
+        if let (Some(field),Some(seed))=(moisture.as_mut(),session_seed.as_ref()){
+            seed.seed_crop(field,key.crop)?;
+        }
         (back,overlay,WetReservoir{wet_color_model,..WetReservoir::with_smudge(paint,amount,smudge).with_media(media)},moisture,0,
             if cache.is_some(){previous.to_vec()}else{Vec::new()},baseline,Vec::new())
     };
@@ -5694,7 +5828,7 @@ fn render_wet_stamps(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBud
         let cx=stamp.center[0]-x0 as f32;let cy=stamp.center[1]-y0 as f32;
         let tip=if stamp.is_dual{brush.dual_tip.as_ref().ok_or("Missing secondary brush tip")?}
             else{brush.tips.get(stamp.tip_index).ok_or("Missing primary brush tip")?};
-        let sample=if let Some(field)=moisture.as_ref(){field.pickup(&back,cx,cy,ordinal as u32)}
+        let sample=if let Some(field)=moisture.as_ref(){field.pickup(&back,cx,cy,moisture_base.saturating_add(ordinal as u32))}
             else if smudge.is_some_and(|s|s.footprint){pickup_footprint(&back,cx,cy,&stamp,tip)}
             else{pickup_sample(&back,cx,cy)};
         let (rgb,deposit)=reservoir.deposit(sample,stamp.pressure);
@@ -5717,7 +5851,7 @@ fn render_wet_stamps(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBud
             let i=y as usize*cw as usize+x as usize;
             over_tile_pixel(&mut back,i,rgb,a)?;
             over_tile_pixel(&mut overlay,i,rgb,a)?;
-            if let Some(field)=moisture.as_mut(){field.deposit(i,ordinal as u32,a)?;}
+            if let Some(field)=moisture.as_mut(){field.deposit(i,moisture_base.saturating_add(ordinal as u32),a)?;}
         }}
     }
     let output=overlay.to_pixmap()?;
@@ -5758,6 +5892,51 @@ mod wet_mix_tests{
         assert_eq!(incremental.height(),full.height());
         assert_eq!(incremental.data(),full.data());
         assert!(incremental.data().chunks_exact(4).any(|p|p[3]>0));
+    }
+    #[test]
+    fn persistent_moisture_keeps_distant_live_cells_and_dries_by_dab_order(){
+        let settings=WetnessSettings{moisture:1.,drying:0.25,rewet:0.,persistent:true};
+        let mut local=WetnessField::new(8,8,settings).unwrap();
+        local.deposit(2*8+2,0,1.).unwrap();
+        let first=SessionMoisture::merge(None,&local,(512,512),(126,126,8,8),1,0).unwrap();
+        let mut second=WetnessField::new(8,8,settings).unwrap();
+        first.seed_crop(&mut second,(128,128,8,8)).unwrap();
+        assert!((second.moisture(0,1)-0.99).abs()<0.01);
+        let mut distant=WetnessField::new(8,8,settings).unwrap();
+        distant.deposit(0,1,1.).unwrap();
+        let merged=SessionMoisture::merge(Some(&first),&distant,(512,512),(400,400,8,8),2,0).unwrap();
+        assert!(merged.cells.get_linear(128*512+128).unwrap()>0);
+        assert!(merged.cells.get_linear(400*512+400).unwrap()>0);
+        let dried=SessionMoisture::merge(Some(&merged),&distant,(512,512),(400,400,8,8),200,0).unwrap();
+        assert_eq!(dried.cells.logical_payload_bytes(),0);
+        assert!(!first.compatible((512,512),WetnessSettings{persistent:false,..settings},0));
+        assert!(!first.compatible((512,512),settings,1));
+    }
+    #[test]
+    fn persistent_wet_seed_changes_pickup_and_preview_matches_commit(){
+        let (mut stroke,mut brush,_)=wet_fixture();
+        let mut media=MediaSettings::preset(MediaKind::Watercolor);
+        media.wetness=Some(WetnessSettings{moisture:1.,drying:0.,rewet:0.,persistent:true});
+        media.dilution=0.;media.accumulation=1.;media.fluidity=1.;
+        brush.meta.media=Some(media);
+        stroke.color=[255,0,0,255];
+        let a=wet_test_stamp(12.,12.);
+        let mut first=WetPreviewCache::default();
+        let (pix,origin)=render_wet_stamps(&stroke,&[],64,64,WET_COMMIT,&brush,Some((&mut first,0)),vec![a]).unwrap();
+        let patch=wet_overlay_patch(&pix,origin).unwrap().unwrap();
+        let seed=first.capture_session().unwrap();
+        let history=vec![patch];
+        stroke.color=[0,0,255,255];
+        let mut preview=WetPreviewCache::default();
+        preview.set_seed(Some(seed.clone()));
+        let mut commit=WetPreviewCache::default();
+        commit.set_seed(Some(seed));
+        let (p,po)=render_wet_stamps(&stroke,&history,64,64,WET_PREVIEW,&brush,Some((&mut preview,0)),vec![a]).unwrap();
+        let (q,qo)=render_wet_stamps(&stroke,&history,64,64,WET_COMMIT,&brush,Some((&mut commit,0)),vec![a]).unwrap();
+        assert_eq!(po,qo);assert_eq!(p.data(),q.data());
+        let (dry,_)=render_wet_stamps(&stroke,&history,64,64,WET_COMMIT,&brush,None,vec![a]).unwrap();
+        assert_ne!(p.data(),dry.data());
+        preview.set_seed(None);assert!(preview.entry.is_none());
     }
     #[test]
     fn incremental_wet_pixels_match_full_replay_for_growing_crop(){
@@ -6188,7 +6367,7 @@ mod wet_mix_tests{
     }
     #[test]
     fn moisture_is_local_bounded_and_rewets_dry_history(){
-        let settings=WetnessSettings{moisture:1.,drying:1.,rewet:0.};
+        let settings=WetnessSettings{moisture:1.,drying:1.,rewet:0.,persistent:false};
         let mut field=WetnessField::new(3,3,settings).unwrap();
         let mut back=Pixmap::new(3,3).unwrap();
         back.fill(tiny_skia::Color::from_rgba8(255,0,0,255));
@@ -6210,15 +6389,15 @@ mod wet_mix_tests{
         let serialized=serde_json::to_string(&m).unwrap();
         assert!(!serialized.contains("wetness"));
         assert_eq!(serde_json::from_str::<MediaSettings>(&serialized).unwrap(),m);
-        let m=MediaSettings{wetness:Some(WetnessSettings{moisture:f32::NAN,drying:5.,rewet:-1.}),..m}.normalized();
-        assert_eq!(m.wetness,Some(WetnessSettings{moisture:0.,drying:1.,rewet:0.}));
+        let m=MediaSettings{wetness:Some(WetnessSettings{moisture:f32::NAN,drying:5.,rewet:-1.,persistent:false}),..m}.normalized();
+        assert_eq!(m.wetness,Some(WetnessSettings{moisture:0.,drying:1.,rewet:0.,persistent:false}));
         assert_eq!(serde_json::from_str::<MediaSettings>(&serde_json::to_string(&m).unwrap()).unwrap(),m);
     }
     #[test]
     fn moisture_checkpoint_rollback_and_crop_growth_match_full_render(){
         let (stroke,mut brush,history)=wet_fixture();
         let mut media=MediaSettings::preset(MediaKind::Watercolor);
-        media.wetness=Some(WetnessSettings{moisture:1.,drying:0.4,rewet:0.1});
+        media.wetness=Some(WetnessSettings{moisture:1.,drying:0.4,rewet:0.1,persistent:false});
         brush.meta.media=Some(media);
         let mut cache=WetPreviewCache::default();
         let mut stamps=vec![wet_test_stamp(20.,20.),wet_test_stamp(24.,20.),wet_test_stamp(22.,20.)];
@@ -6775,6 +6954,7 @@ pub fn studio_freehand(meta:&CustomBrushMeta,resources:&StudioResources,paths:&[
         history.push(crate::raster_patch::from_pixmap(&swatches,(0,0)).ok_or("Could not encode test swatches")?);
         canvas.draw_pixmap(0,0,swatches.as_ref(),&PixmapPaint::default(),Transform::identity(),None);
     }
+    let mut session_seed=None;
     for (i,points) in paths.iter().enumerate(){
         if points.is_empty(){continue;}
         if points.iter().any(|p|!p.x.is_finite()||!p.y.is_finite()||!p.pressure.is_finite()||
@@ -6793,8 +6973,11 @@ pub fn studio_freehand(meta:&CustomBrushMeta,resources:&StudioResources,paths:&[
         }else if wet{
             // Four short strokes; cap work more tightly than final canvas commit.
             let budget=WetBudget{pixels:128*1024,work:2*1024*1024,points:96,previous:5,previous_points:64};
-            let (pix,origin)=render_wet_dabs(&stroke,&history,360,168,budget,&brush,None)?;
+            let mut cache=WetPreviewCache::default();
+            cache.set_seed(session_seed.take());
+            let (pix,origin)=render_wet_dabs(&stroke,&history,360,168,budget,&brush,Some((&mut cache,0)))?;
             if let Some(patch)=wet_overlay_patch(&pix,origin)?{
+                session_seed=cache.capture_session();
                 history.push(patch);
                 canvas.draw_pixmap(origin.0 as i32,origin.1 as i32,pix.as_ref(),&PixmapPaint::default(),Transform::identity(),None);
             }
