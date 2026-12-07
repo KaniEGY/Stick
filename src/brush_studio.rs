@@ -250,8 +250,21 @@ impl BrushStudio{
                             slider(ui,&mut self.edited.color_dynamics.dab[i],0.0..=1.0,format!("{}: {}",tr(lang,"Dab","ختم"),tr(lang,en,ar)));
                         }
                     });
-                    slider(ui,&mut self.edited.wet_mix,0.0..=1.0,tr(lang,"Wet pickup (on release)","التقاط اللون بعد انتهاء الضربة"));
-                    ui.small(tr(lang,"Dry test only. Pressure is simulated by the slider; wet pickup is not previewed.","تجربة جافة فقط. ضغط القلم تجريبي من المؤشر، والخلط الرطب مش ظاهر هنا."));
+                    ui.collapsing(tr(lang,"Wet paint / smudge","الخلط الرطب وسحب الألوان"),|ui|{
+                        let mut explicit=self.edited.smudge.is_some();
+                        if ui.checkbox(&mut explicit,tr(lang,"Independent smudge controls","إعدادات مستقلة لسحب الألوان")).changed(){
+                            self.edited.smudge=explicit.then(custom_brush::SmudgeSettings::default);
+                        }
+                        if let Some(s)=self.edited.smudge.as_mut(){
+                            slider(ui,&mut s.pickup,0.0..=1.0,tr(lang,"Color pickup","التقاط اللون"));
+                            slider(ui,&mut s.retention,0.0..=1.0,tr(lang,"Retention per dab","الاحتفاظ باللون لكل ختم"));
+                            slider(ui,&mut s.mix,0.0..=1.0,tr(lang,"Smudge mix","نسبة اللون المسحوب"));
+                            ui.small(tr(lang,"100% mix carries sampled color only; no foreground paint on a blank layer.","عند 100% يتم نقل اللون الملتقط فقط دون إضافة لون الفرشة إلى طبقة فارغة."));
+                        }else{
+                            slider(ui,&mut self.edited.wet_mix,0.0..=1.0,tr(lang,"Legacy wet pickup","التقاط اللون بالنظام القديم"));
+                        }
+                    });
+                    ui.small(tr(lang,"Studio test is dry only. Save a copy and test wet paint on a stroke-only canvas layer.","تجربة الاستوديو جافة فقط. احفظ نسخة وجرب الخلط الرطب على طبقة رسم عادية."));
                     ui.horizontal_wrapped(|ui|{
                         if ui.selectable_value(&mut self.freehand,false,tr(lang,"Pressure ramp","تدرج الضغط")).changed(){self.preview_dirty=true;}
                         if ui.selectable_value(&mut self.freehand,true,tr(lang,"Freehand test","رسم تجريبي")).changed(){self.preview_dirty=true;}
