@@ -253,15 +253,21 @@ fn displaced_sample(image:&TileImage,x:f32,y:f32,mask:Option<&SelectionMask>)->O
         let inside=sx>=0&&sy>=0&&sx<image.width() as i32&&sy<image.height() as i32;
         if mask.is_some_and(|m|!inside||!m.contains(sx as u32,sy as u32)){return None;}
         if !inside{continue;}
-        let pixel=image.pixel(sy as usize*image.width() as usize+sx as usize)?;
+        let pixel=image.pixel_xy(sx as u32,sy as u32)?;
         for k in 0..4{rgba[k]+=pixel[k] as f32*weight;}
     }
     Some(rgba)
 }
 // Backward advection with a radial falloff. Stage every write before
 // applying any, so a dab never reads its own already-modified pixels.
+type DabUpdates=Vec<(usize,[u8;4])>;
+#[cfg(test)]
 fn displace_dab(image:&mut TileImage,center:(f32,f32),delta:(f32,f32),radius:f32,strength:f32,
     mask:Option<&SelectionMask>,work:&mut u64)->Result<bool,String>{
+    displace_dab_reuse(image,center,delta,radius,strength,mask,work,DISPLACE_WORK,&mut Vec::new())
+}
+fn displace_dab_reuse(image:&mut TileImage,center:(f32,f32),delta:(f32,f32),radius:f32,strength:f32,
+    mask:Option<&SelectionMask>,work:&mut u64,limit:u64,updates:&mut DabUpdates)->Result<bool,String>{
     let (w,h)=(image.width(),image.height());
     let (cx,cy)=center;
     let l=(cx-radius).floor().clamp(0.,w as f32) as u32;
@@ -270,9 +276,9 @@ fn displace_dab(image:&mut TileImage,center:(f32,f32),delta:(f32,f32),radius:f32
     let b=(cy+radius).ceil().clamp(0.,h as f32) as u32;
     let count=u64::from(r-l)*u64::from(b-t);
     *work=work.saturating_add(count);
-    if *work>DISPLACE_WORK{return Err("Displacement exceeds pixel work budget".into());}
-    let mut updates=Vec::new();
-    updates.try_reserve_exact(count as usize).map_err(|_|"Could not allocate displacement dab")?;
+    if *work>limit{return Err("Displacement exceeds pixel work budget".into());}
+    updates.clear();
+    updates.try_reserve(count as usize).map_err(|_|"Could not allocate displacement dab")?;
     for y in t..b{for x in l..r{
         if mask.is_some_and(|m|!m.contains(x,y)){continue;}
         let (px,py)=(x as f32+0.5,y as f32+0.5);
@@ -280,7 +286,7 @@ fn displace_dab(image:&mut TileImage,center:(f32,f32),delta:(f32,f32),radius:f32
         if distance>=1.{continue;}
         let blend=(1.-distance)*strength;
         let i=y as usize*w as usize+x as usize;
-        let old=image.pixel(i).ok_or("Invalid displacement pixel")?;
+        let old=image.pixel_xy(x,y).ok_or("Invalid displacement pixel")?;
         let Some(sample)=displaced_sample(image,px-delta.0,py-delta.1,mask) else{continue;};
         let mut value:[u8;4]=std::array::from_fn(|k|
             (old[k] as f32*(1.-blend)+sample[k]*blend).round().clamp(0.,255.) as u8);
@@ -288,7 +294,7 @@ fn displace_dab(image:&mut TileImage,center:(f32,f32),delta:(f32,f32),radius:f32
         if value!=old{updates.push((i,value));}
     }}
     let changed=!updates.is_empty();
-    for (i,p) in updates{image.replace(i,p)?;}
+    for &(i,p) in updates.iter(){image.replace(i,p)?;}
     Ok(changed)
 }
 
@@ -304,8 +310,9 @@ pub(crate) fn displace_composited_strokes(strokes:&[Stroke],gestures:&[Stroke],w
     image.acknowledge();
     let mut work=0u64;
     let mut changed=false;
+    let mut scratch=Vec::new();
     for stroke in gestures{
-        changed|=apply_displacement_gesture(&mut image,stroke,mask,settings,0,&mut work,DISPLACE_WORK)?;
+        changed|=apply_displacement_gesture(&mut image,stroke,mask,settings,0,&mut work,DISPLACE_WORK,&mut scratch)?;
     }
     if !changed{return Ok(None);}
     image.sync_pending(&mut dense)?;
@@ -315,7 +322,7 @@ pub(crate) fn displace_composited_strokes(strokes:&[Stroke],gestures:&[Stroke],w
 // Shared by authoritative commit and live preview. A segment has no
 // dependence on later points, so exact prefix extension can resume.
 fn apply_displacement_gesture(image:&mut TileImage,stroke:&Stroke,mask:Option<&SelectionMask>,
-    settings:crate::custom_brush::SmudgeSettings,start_segment:usize,work:&mut u64,limit:u64)->Result<bool,String>{
+    settings:crate::custom_brush::SmudgeSettings,start_segment:usize,work:&mut u64,limit:u64,scratch:&mut DabUpdates)->Result<bool,String>{
     let (w,h)=(image.width(),image.height());
     let mut changed=false;
         if stroke.is_vector||!stroke.base_width.is_finite()||!stroke.opacity.is_finite()||
@@ -338,8 +345,7 @@ fn apply_displacement_gesture(image:&mut TileImage,stroke:&Stroke,mask:Option<&S
             for j in 1..=steps{
                 let f=j as f32/steps as f32;
                 let pressure=if settings.pressure_pickup{(a.pressure+(b.pressure-a.pressure)*f).clamp(0.,1.)}else{1.};
-                changed|=displace_dab(image,(a.x+dx*f,a.y+dy*f),delta,radius,strength*pressure,mask,work)?;
-                if *work>limit{return Err("Displacement exceeds live work budget".into());}
+                changed|=displace_dab_reuse(image,(a.x+dx*f,a.y+dy*f),delta,radius,strength*pressure,mask,work,limit,scratch)?;
             }
         }
     Ok(changed)
@@ -357,7 +363,7 @@ pub(crate) struct DisplacementPreviewCache{
 struct DisplacementPreviewEntry{
     context:(usize,usize),history:Vec<Stroke>,gesture:Stroke,
     mask:Option<SelectionMask>,settings:crate::custom_brush::SmudgeSettings,
-    image:TileImage,dense:Pixmap,work:u64,
+    image:TileImage,dense:Pixmap,work:u64,scratch:DabUpdates,
     texture:Option<egui::TextureHandle>,
     #[cfg(test)]
     reused_segments:usize,
@@ -366,7 +372,7 @@ impl DisplacementPreviewCache{
     pub(crate) fn clear(&mut self){self.entry=None;self.blocked=false;}
     fn render(&mut self,context:(usize,usize),history:&[Stroke],gesture:&Stroke,w:u32,h:u32,
         mask:Option<&SelectionMask>,settings:crate::custom_brush::SmudgeSettings)
-        ->Result<(&mut DisplacementPreviewEntry,Option<DirtyBounds>),String>{
+        ->Result<(&mut DisplacementPreviewEntry,Vec<DirtyBounds>),String>{
         if w==0||h==0||w>4096||h>4096||u64::from(w)*u64::from(h)>LIVE_DISPLACE_PIXELS||
             gesture.points.len()>256||history.len()>32{
             return Err("Displacement preview exceeds canvas or input budget".into());
@@ -397,11 +403,11 @@ impl DisplacementPreviewCache{
             let mut image=TileImage::from_pixmap(&dense)?;
             image.acknowledge();
             DisplacementPreviewEntry{context,history:history.to_vec(),gesture:gesture.clone(),
-                mask:mask.cloned(),settings,image,dense,work:0,texture:None,
+                mask:mask.cloned(),settings,image,dense,work:0,scratch:Vec::new(),texture:None,
                 #[cfg(test)] reused_segments:0}
         };
-        apply_displacement_gesture(&mut entry.image,gesture,mask,settings,start,&mut entry.work,LIVE_DISPLACE_WORK)?;
-        let dirty=entry.image.pending_bounds();
+        apply_displacement_gesture(&mut entry.image,gesture,mask,settings,start,&mut entry.work,LIVE_DISPLACE_WORK,&mut entry.scratch)?;
+        let dirty=entry.image.pending_upload_regions();
         entry.image.sync_pending(&mut entry.dense)?;
         entry.gesture=gesture.clone();
         #[cfg(test)]{entry.reused_segments=start;}
@@ -417,7 +423,7 @@ impl DisplacementPreviewCache{
         match self.render(context,history,gesture,w,h,mask,settings){
             Ok((entry,dirty))=>{
                 if let Some(tex)=entry.texture.as_mut(){
-                    if let Some((l,t,r,b))=dirty{
+                    for (l,t,r,b) in dirty{
                         tex.set_partial([l as usize,t as usize],pixmap_region_image(&entry.dense,(l,t,r,b)),egui::TextureOptions::LINEAR);
                     }
                 }else{
@@ -634,6 +640,61 @@ mod tests {
         assert!(displace_dab(&mut img,(128.5,1.5),(1.,0.),1.,1.,None,&mut work).is_err());
     }
     #[test]
+    fn displacement_scratch_reuse_and_work_limit_preserve_pixels(){
+        let mut image=TileImage::new(260,8).unwrap();
+        image.replace(260*3+127,[100,20,0,128]).unwrap();
+        let mut scratch=Vec::new();
+        let mut reference=image.clone();
+        let (mut work,mut other)=(0,0);
+        for x in [127.5,128.5,129.5]{
+            assert_eq!(displace_dab_reuse(&mut image,(x,3.5),(1.,0.),3.,0.7,None,&mut work,DISPLACE_WORK,&mut scratch).unwrap(),
+                displace_dab(&mut reference,(x,3.5),(1.,0.),3.,0.7,None,&mut other).unwrap());
+        }
+        assert_eq!(image.to_pixmap().unwrap().data(),reference.to_pixmap().unwrap().data());
+        let before=image.to_pixmap().unwrap();
+        let cap=scratch.capacity();
+        let limit=work;
+        assert!(displace_dab_reuse(&mut image,(130.5,3.5),(1.,0.),3.,0.7,None,&mut work,limit,&mut scratch).is_err());
+        assert_eq!(scratch.capacity(),cap);
+        assert_eq!(image.to_pixmap().unwrap().data(),before.data());
+    }
+    #[test]
+    #[ignore = "run explicitly with --release --ignored --nocapture"]
+    fn raster_perf_displacement_1080p(){
+        use std::{hint::black_box,time::Instant};
+        let (w,h)=(1920,1080);
+        let mut src=Pixmap::new(384,128).unwrap();
+        src.fill(tiny_skia::Color::from_rgba8(200,80,40,180));
+        let history=vec![from_pixmap_tiled(&src,(100,100)).unwrap()];
+        let mut gesture=history[0].clone();
+        gesture.base_width=20.;
+        gesture.points=(0..=96).map(|i|StrokePoint{pen:None,x:110.+i as f32*4.,y:164.,pressure:1.}).collect();
+        let settings=crate::custom_brush::SmudgeSettings{pickup:1.,mix:1.,..Default::default()};
+        for _ in 0..5{
+            let mut cache=DisplacementPreviewCache::default();
+            let start=Instant::now();
+            let mut prefix=gesture.clone();
+            prefix.points.truncate(48);
+            let (entry,_)=cache.render((0,1),&history,&prefix,w,h,None,settings).unwrap();
+            black_box(entry.dense.data());
+            let first=start.elapsed();
+            let start=Instant::now();
+            let (entry,dirty)=cache.render((0,1),&history,&gesture,w,h,None,settings).unwrap();
+            let append=start.elapsed();
+            let upload:u64=dirty.iter().map(|&(l,t,r,b)|u64::from(r-l)*u64::from(b-t)*4).sum();
+            let payload=entry.image.allocated_payload_bytes();
+            let start=Instant::now();
+            let result=displace_composited_strokes(&history,&[gesture.clone()],w,h,None,settings).unwrap().unwrap();
+            let commit=start.elapsed();
+            let mut expected=Pixmap::new(w,h).unwrap();
+            for patch in &result{render(&mut expected,patch,Transform::identity());}
+            assert_eq!(entry.dense.data(),expected.data());
+            eprintln!("raster_perf displacement 1080p: first {:.3}ms append {:.3}ms commit {:.3}ms payload {} bytes upload {} bytes scratch {} bytes",
+                first.as_secs_f64()*1000.,append.as_secs_f64()*1000.,commit.as_secs_f64()*1000.,payload,upload,
+                entry.scratch.capacity()*std::mem::size_of::<(usize,[u8;4])>());
+        }
+    }
+    #[test]
     fn displacement_preview_prefix_tail_and_context_match_commit(){
         let mut src=Pixmap::new(260,6).unwrap();
         src.data_mut()[(260+127)*4..(260+128)*4].copy_from_slice(&[100,30,0,128]);
@@ -649,7 +710,7 @@ mod tests {
             gesture.points.push(pt(tail));
             let (entry,dirty)=cache.render(context,&history,&gesture,260,6,None,settings).unwrap();
             assert_eq!(entry.reused_segments,reused);
-            if reused==0{assert!(dirty.is_some());}
+            if reused==0{assert!(!dirty.is_empty());}
             let result=displace_composited_strokes(&history,&[gesture.clone()],260,6,None,settings).unwrap().unwrap();
             let mut expected=Pixmap::new(260,6).unwrap();
             for s in &result{render(&mut expected,s,Transform::identity());}
@@ -663,7 +724,7 @@ mod tests {
         for s in &result{render(&mut expected,s,Transform::identity());}
         assert_eq!(entry.dense.data(),expected.data());
         let (_,dirty)=cache.render((1,1),&history,&gesture,260,6,None,settings).unwrap();
-        assert!(dirty.is_none());
+        assert!(dirty.is_empty());
         cache.clear();assert!(cache.entry.is_none());
     }
     #[test]

@@ -48,6 +48,11 @@ impl<T:Copy+PartialEq> TilePlane<T>{
     }
     pub(crate) fn get_linear(&self,i:usize)->Option<T>{
         let (x,y)=self.coordinates(i)?;
+        self.get_xy(x,y)
+    }
+    #[inline]
+    fn get_xy(&self,x:u32,y:u32)->Option<T>{
+        if x>=self.width||y>=self.height{return None;}
         let (tx,ty)=(x/TILE,y/TILE);
         let (tw,_)=self.tile_size(tx,ty);
         let local=((y%TILE)*tw+x%TILE) as usize;
@@ -106,6 +111,10 @@ impl RgbaTiles{
     pub(crate) fn width(&self)->u32{self.plane.width}
     pub(crate) fn height(&self)->u32{self.plane.height}
     pub(crate) fn pixel(&self,i:usize)->Option<[u8;4]>{self.plane.get_linear(i)}
+    #[inline]
+    pub(crate) fn pixel_xy(&self,x:u32,y:u32)->Option<[u8;4]>{self.plane.get_xy(x,y)}
+    #[cfg(test)]
+    pub(crate) fn allocated_payload_bytes(&self)->u64{self.plane.allocated_cells*4}
     pub(crate) fn replace(&mut self,i:usize,value:[u8;4])->Result<bool,&'static str>{
         self.plane.replace_linear(i,value)
     }
@@ -176,6 +185,22 @@ impl RgbaTiles{
         }
         bounds
     }
+    /// Prefer disjoint dirty rectangles for distant edits. Bound the
+    /// number of GPU updates and fall back to their union for dense edits.
+    pub(crate) fn pending_upload_regions(&self)->Vec<(u32,u32,u32,u32)>{
+        let Some(union)=self.pending_bounds() else{return Vec::new();};
+        let mut regions=Vec::new();
+        let mut area=0u64;
+        for (&(tx,ty),tile) in &self.plane.tiles{
+            let Some(r)=tile.pending else{continue;};
+            if regions.len()==32{return vec![union];}
+            area+=u64::from(r.right-r.left)*u64::from(r.bottom-r.top);
+            let (x,y)=(tx*TILE,ty*TILE);
+            regions.push((x+r.left,y+r.top,x+r.right,y+r.bottom));
+        }
+        let union_area=u64::from(union.2-union.0)*u64::from(union.3-union.1);
+        if union_area<=area.saturating_mul(2){vec![union]}else{regions}
+    }
     /// Acknowledge changes only when the caller already owns an exact
     /// matching dense baseline. Full reconstruction bounds remain intact.
     pub(crate) fn acknowledge(&mut self){
@@ -237,6 +262,55 @@ mod tests{
         assert_eq!(&dense.data()[512..516],&[0,30,0,255]);
         assert_eq!(tiled.to_pixmap().unwrap().data(),dense.data());
         assert_eq!(snapshot.pixel(0),Some([20,0,0,255]));
+    }
+    #[test]
+    fn sparse_upload_regions_cover_distant_changes_without_full_union(){
+        let mut p=RgbaTiles::new(7680,4320).unwrap();
+        p.replace(0,[1,2,3,4]).unwrap();
+        p.replace(7680*4319+7679,[4,3,2,4]).unwrap();
+        assert_eq!(p.pixel_xy(0,0),p.pixel(0));
+        assert_eq!(p.pixel_xy(7679,4319),p.pixel(7680*4319+7679));
+        assert_eq!(p.pixel_xy(7680,0),None);
+        assert_eq!(p.pending_upload_regions(),vec![(0,0,1,1),(7679,4319,7680,4320)]);
+        assert!(p.allocated_payload_bytes()<256*1024);
+        p.acknowledge();
+        assert!(p.pending_upload_regions().is_empty());
+        p.replace(0,[0;4]).unwrap();
+        assert_eq!(p.pending_upload_regions(),vec![(0,0,1,1)]);
+        let mut many=RgbaTiles::new(128*40,128).unwrap();
+        for i in 0..33{many.replace(i*128,[1,1,1,1]).unwrap();}
+        assert_eq!(many.pending_upload_regions(),vec![(0,0,4097,1)]);
+    }
+    // Opt-in release-mode benchmark: sparse logical 1080p, 4K and 8K.
+    // Do not assert elapsed time on shared CI hardware.
+    #[test]
+    #[ignore = "run explicitly with --release --ignored --nocapture"]
+    fn raster_perf_sparse_tile_workloads(){
+        use std::{hint::black_box,time::Instant};
+        for (w,h) in [(1920u32,1080u32),(3840,2160),(7680,4320)]{
+            let mut samples=Vec::new();
+            for _ in 0..5{
+                let mut p=RgbaTiles::new(w,h).unwrap();
+                let start=Instant::now();
+                for j in 0..256u32{
+                    let x=(j*31)%(w-32);let y=(j*17)%(h-32);
+                    for dy in 0..32{for dx in 0..32{
+                        let i=((y+dy)*w+x+dx) as usize;
+                        let old=p.pixel_xy(x+dx,y+dy).unwrap();
+                        p.replace(i,[old[0].wrapping_add(1),0,0,255]).unwrap();
+                    }}
+                }
+                let elapsed=start.elapsed();
+                let payload=p.allocated_payload_bytes();
+                let regions=p.pending_upload_regions();
+                let upload:u64=regions.iter().map(|&(l,t,r,b)|u64::from(r-l)*u64::from(b-t)*4).sum();
+                black_box(p.pixel_xy(w-1,h-1));
+                samples.push(elapsed.as_secs_f64()*1000.);
+                eprintln!("raster_perf tile {}x{}: {:.3}ms, {} logical payload bytes, {} upload bytes, {} regions",w,h,elapsed.as_secs_f64()*1000.,payload,upload,regions.len());
+            }
+            samples.sort_by(|a,b|a.total_cmp(b));
+            eprintln!("raster_perf tile {}x{} median {:.3}ms",w,h,samples[2]);
+        }
     }
     #[test]
     fn empty_rgba_plane_exports_without_allocated_tiles(){
