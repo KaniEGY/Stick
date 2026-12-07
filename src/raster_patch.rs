@@ -253,6 +253,29 @@ fn sparse_replacement_baseline(strokes:&[Stroke],w:u32,h:u32)->Result<TileImage,
     image.acknowledge();
     Ok(image)
 }
+pub(crate) fn sparse_smart_selection(strokes:&[Stroke],w:u32,h:u32,seed:(u32,u32),
+    tolerance:u8)->Result<SelectionMask,String>{
+    let image=sparse_replacement_baseline(strokes,w,h)?;
+    let mut mask=SelectionMask::empty(w,h).ok_or("Could not allocate sparse selection")?;
+    mask.select_sparse_smart_color(&image,seed,tolerance,true)?;
+    Ok(mask)
+}
+pub(crate) fn sparse_bucket_patches(strokes:&[Stroke],w:u32,h:u32,seed:(u32,u32),
+    mask:Option<&SelectionMask>,color:[u8;4])->Result<Vec<Stroke>,String>{
+    if color[3]==0{return Ok(Vec::new());}
+    let image=sparse_replacement_baseline(strokes,w,h)?;
+    let mut region=SelectionMask::empty(w,h).ok_or("Could not allocate sparse flood")?;
+    region.select_sparse_connected_color(&image,seed,12)?;
+    if let Some(mask)=mask{
+        if !region.intersect(mask){return Err("Sparse fill selection dimensions differ".into());}
+    }
+    // Drop the source before allocating paint tiles. The selected region
+    // is already bounded by the flood sample budget.
+    drop(image);
+    let mut paint=TileImage::with_cell_budget(w,h,DISPLACE_PIXELS)?;
+    region.visit_paint_pixels(color,|i,p|{paint.replace(i,p)?;Ok(())})?;
+    encode_sparse_replacement(&paint)
+}
 fn replacement_patch_dimensions(s:&Stroke)->Option<(u32,u32)>{
     let id=s.brush_texture_id.as_deref()?;
     if let Some(data)=id.strip_prefix(TILE_PREFIX){
@@ -825,6 +848,27 @@ mod tests {
         let mut sparse_result=Pixmap::new(260,260).unwrap();
         for p in &encoded{render(&mut sparse_result,p,Transform::identity());}
         assert_eq!(sparse_result.data(),dense_result.data());
+    }
+    #[test]
+    fn sparse_8k_color_selection_and_bucket_emit_only_selected_paint(){
+        let (w,h)=(7680,4320);
+        let mut stripe=Pixmap::new(2,1).unwrap();
+        stripe.fill(tiny_skia::Color::from_rgba8(255,0,0,255));
+        let history=vec![from_pixmap_tiled(&stripe,(127,128)).unwrap(),from_pixmap_tiled(&stripe,(7678,4319)).unwrap()];
+        let mask=sparse_smart_selection(&history,w,h,(127,128),0).unwrap();
+        assert_eq!(mask.count(),4);
+        let patches=sparse_bucket_patches(&history,w,h,(127,128),Some(&mask),[0,255,0,255]).unwrap();
+        let image=sparse_replacement_baseline(&patches,w,h).unwrap();
+        assert_eq!(image.pixel_xy(127,128),Some([0,255,0,255]));
+        assert_eq!(image.pixel_xy(128,128),Some([0,255,0,255]));
+        assert_eq!(image.pixel_xy(7678,4319),Some([0;4]));
+        let mut clipped=SelectionMask::empty(w,h).unwrap();
+        clipped.edit_polygon(&[(128.,128.),(129.,128.),(129.,129.),(128.,129.)],crate::pixel_selection::EditMode::Replace);
+        let patches=sparse_bucket_patches(&history,w,h,(127,128),Some(&clipped),[0,255,0,128]).unwrap();
+        let image=sparse_replacement_baseline(&patches,w,h).unwrap();
+        assert_eq!(image.pixel_xy(127,128),Some([0;4]));
+        assert_eq!(image.pixel_xy(128,128),Some([0,128,0,128]));
+        assert_eq!(image.pixel_xy(7678,4319),Some([0;4]));
     }
     #[test]
     fn sparse_8k_manual_selection_clear_and_displacement_keep_unselected_content(){

@@ -207,35 +207,10 @@ impl PixelSelection {
             let x0=x.saturating_sub(1); let x1=(x+1).min(w-1);
             let y0=y.saturating_sub(1); let y1=(y+1).min(h-1);
             if !(y0..=y1).any(|yy|(x0..=x1).any(|xx|core.get(yy*w+xx))) {continue;}
-            let original=straight_rgba(&rgba[i*4..i*4+4]);
-            let mut best=None::<(f32,u8)>;
-            if reference[3]==255 && original[3]==255 {
-                // Find a genuine neighboring non-target endpoint. Prefer the
-                // strongest compatible contrast instead of another fringe pixel.
-                let mut strength=0.0_f32;
-                for yy in y0..=y1 {
-                    for xx in x0..=x1 {
-                        let j=yy*w+xx;
-                        if j==i || core.get(j) {continue;}
-                        let outside=straight_rgba(&rgba[j*4..j*4+4]);
-                        if outside[3]!=255 {continue;}
-                        if let Some((coverage,contrast,error))=mixed_color(reference,original,outside) {
-                            if best.is_none() || contrast>strength && error<=best.unwrap().0+25.
-                                || error+25.<best.unwrap().0 {
-                                best=Some((error,coverage)); strength=contrast;
-                            }
-                        }
-                    }
-                }
-            } else if reference[3]>0 && original[3]>0 && original[3]<reference[3]
-                && original[..3].iter().zip(&reference[..3]).all(|(&a,&b)|a.abs_diff(b)<=tolerance.max(16)) {
-                // Transparent antialiasing with the same pigment.
-                best=Some((0.,((original[3] as u16*255)/reference[3] as u16) as u8));
-            }
-            if let Some((_,coverage))=best {
-                if edges.len()>=MAX_SMART_EDGES {break;}
-                edges.push(SmartEdge{index:i,original,reference,coverage,
-                    correct_composite:correct_composite && original[3]==255 && reference[3]==255});
+            if let Some(edge)=smart_edge_at(i,w,x0,x1,y0,y1,&core,reference,tolerance,correct_composite,
+                |j|straight_rgba(&rgba[j*4..j*4+4])){
+                if edges.len()>=MAX_SMART_EDGES{break;}
+                edges.push(edge);
             }
         }
         for edge in &edges {self.selected.set(edge.index,true);}
@@ -268,6 +243,108 @@ impl PixelSelection {
             }
         }
         true
+    }
+
+    /// Global color selection on a bounded sparse reference. Missing tiles
+    /// are transparent. Build the new mask off-document before publishing.
+    pub(crate) fn select_sparse_smart_color(&mut self,image:&crate::raster_tiles::RgbaTiles,
+        seed:(u32,u32),tolerance:u8,correct_composite:bool)->Result<(),String>{
+        if (self.width,self.height)!=(image.width(),image.height()){return Err("Sparse reference dimensions differ".into());}
+        let reference=straight_rgba(&image.pixel_xy(seed.0,seed.1).ok_or("Invalid color seed")?);
+        let w=self.width as usize;let h=self.height as usize;
+        let mut core=PackedMask::new(self.selected.len()).ok_or("Could not allocate sparse color mask")?;
+        // The transparent background is a compact complement of painted
+        // cells; no full RGBA canvas and no scan of absent tile payloads.
+        if reference[3]==0{core.set_range(0,core.len(),true);}
+        image.visit_nonempty_tiles(|(ox,oy),tile|{
+            for (i,px) in tile.data().chunks_exact(4).enumerate(){
+                let x=ox as usize+i%tile.width() as usize;
+                let y=oy as usize+i/tile.width() as usize;
+                core.set(y*w+x,color_matches(reference,straight_rgba(px),tolerance));
+            }
+            Ok(())
+        })?;
+        let mut edges=Vec::new();
+        if reference[3]!=0{
+            // An entirely transparent original pixel cannot qualify for
+            // fringe recovery, so inspecting allocated tiles is sufficient.
+            image.visit_nonempty_tiles(|(ox,oy),tile|{
+                for (i,px) in tile.data().chunks_exact(4).enumerate(){
+                    if px[3]==0{continue;}
+                    let x=ox as usize+i%tile.width() as usize;
+                    let y=oy as usize+i/tile.width() as usize;
+                    let j=y*w+x;
+                    if core.get(j){continue;}
+                    let (x0,x1)=(x.saturating_sub(1),(x+1).min(w-1));
+                    let (y0,y1)=(y.saturating_sub(1),(y+1).min(h-1));
+                    if !(y0..=y1).any(|yy|(x0..=x1).any(|xx|core.get(yy*w+xx))){continue;}
+                    if let Some(edge)=smart_edge_at(j,w,x0,x1,y0,y1,&core,reference,tolerance,correct_composite,
+                        |k|straight_rgba(&image.pixel(k).unwrap_or([0;4]))){
+                        if edges.len()>=MAX_SMART_EDGES{return Err("Sparse smart edge budget exceeded".into());}
+                        edges.try_reserve(1).map_err(|_|"Could not allocate sparse smart edge")?;
+                        edges.push(edge);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        // Tile traversal is not global row-major order. Paint expects
+        // strictly increasing edge indices.
+        edges.sort_unstable_by_key(|e|e.index);
+        for edge in &edges{core.set(edge.index,true);}
+        self.selected=core;self.smart_edges=edges;
+        Ok(())
+    }
+
+    /// Four-connected flood on sparse input with bounded pending queue and
+    /// work. Failure leaves the old selection unchanged.
+    pub(crate) fn select_sparse_connected_color(&mut self,image:&crate::raster_tiles::RgbaTiles,
+        seed:(u32,u32),tolerance:u8)->Result<(),String>{
+        const MAX_FLOOD_SAMPLES:usize=1024*1024;
+        const MAX_QUEUE:usize=65_536;
+        if (self.width,self.height)!=(image.width(),image.height()){return Err("Sparse reference dimensions differ".into());}
+        let start=self.index(seed.0,seed.1).ok_or("Invalid flood seed")?;
+        let reference=straight_rgba(&image.pixel(start).ok_or("Invalid flood sample")?);
+        let mut selected=PackedMask::new(self.selected.len()).ok_or("Could not allocate flood mask")?;
+        let mut visited=PackedMask::new(self.selected.len()).ok_or("Could not allocate flood visited mask")?;
+        let mut queue=std::collections::VecDeque::new();
+        queue.try_reserve_exact(MAX_QUEUE).map_err(|_|"Could not allocate flood queue")?;
+        queue.push_back(start);visited.set(start,true);
+        let w=self.width as usize;let h=self.height as usize;
+        let mut work=0usize;
+        while let Some(i)=queue.pop_front(){
+            work+=1;
+            if work>MAX_FLOOD_SAMPLES{return Err("Sparse flood exceeds sample budget".into());}
+            let pixel=image.pixel(i).ok_or("Invalid flood sample")?;
+            if !color_matches(reference,straight_rgba(&pixel),tolerance){continue;}
+            selected.set(i,true);
+            let x=i%w;let y=i/w;
+            for next in [(x>0).then(||i-1),(x+1<w).then(||i+1),(y>0).then(||i-w),(y+1<h).then(||i+w)].into_iter().flatten(){
+                if !visited.get(next){
+                    if queue.len()>=MAX_QUEUE{return Err("Sparse flood exceeds queue budget".into());}
+                    visited.set(next,true);queue.push_back(next);
+                }
+            }
+        }
+        self.selected=selected;self.smart_edges.clear();
+        Ok(())
+    }
+
+    /// Generate premultiplied paint only for selected pixels. Reuse the
+    /// same smart-edge correction as dense paint_color.
+    pub(crate) fn visit_paint_pixels(&self,color:[u8;4],
+        mut visit:impl FnMut(usize,[u8;4])->Result<(),String>)->Result<(),String>{
+        let a=color[3];
+        let paint=[mul_alpha(color[0],a),mul_alpha(color[1],a),mul_alpha(color[2],a),a];
+        let mut edges=self.smart_edges.iter().peekable();
+        for i in self.selected.ones(){
+            let mut pixel=paint;
+            if edges.peek().is_some_and(|e|e.index==i){
+                if let Some(edge)=edges.next(){refine_paint_pixel(&mut pixel,edge);}
+            }
+            visit(i,pixel)?;
+        }
+        Ok(())
     }
 
     pub fn intersect(&mut self, other:&Self) -> bool {
@@ -415,6 +492,48 @@ impl PixelSelection {
     }
 }
 
+// Shared fringe recovery: source supplies straight RGBA from either a
+// dense image or the sparse reference tile plane.
+fn smart_edge_at(i:usize,w:usize,x0:usize,x1:usize,y0:usize,y1:usize,
+    core:&PackedMask,reference:[u8;4],tolerance:u8,correct_composite:bool,
+    sample:impl Fn(usize)->[u8;4])->Option<SmartEdge>{
+            let original=sample(i);
+            let mut best=None::<(f32,u8)>;
+            if reference[3]==255 && original[3]==255 {
+                // Find a genuine neighboring non-target endpoint. Prefer the
+                // strongest compatible contrast instead of another fringe pixel.
+                let mut strength=0.0_f32;
+                for yy in y0..=y1 {
+                    for xx in x0..=x1 {
+                        let j=yy*w+xx;
+                        if j==i || core.get(j) {continue;}
+                        let outside=sample(j);
+                        if outside[3]!=255 {continue;}
+                        if let Some((coverage,contrast,error))=mixed_color(reference,original,outside) {
+                            if best.is_none() || contrast>strength && error<=best.unwrap().0+25.
+                                || error+25.<best.unwrap().0 {
+                                best=Some((error,coverage)); strength=contrast;
+                            }
+                        }
+                    }
+                }
+            } else if reference[3]>0 && original[3]>0 && original[3]<reference[3]
+                && original[..3].iter().zip(&reference[..3]).all(|(&a,&b)|a.abs_diff(b)<=tolerance.max(16)) {
+                // Transparent antialiasing with the same pigment.
+                best=Some((0.,((original[3] as u16*255)/reference[3] as u16) as u8));
+            }
+            if let Some((_,coverage))=best {
+                return Some(SmartEdge{index:i,original,reference,coverage,
+                    correct_composite:correct_composite && original[3]==255 && reference[3]==255});
+            }
+    None
+}
+
+fn color_matches(reference:[u8;4],candidate:[u8;4],tolerance:u8)->bool{
+    if reference[3]==0{candidate[3]==0}
+    else{candidate[3]!=0&&candidate.iter().zip(reference).all(|(&a,b)|a.abs_diff(b)<=tolerance)}
+}
+
 /// Return target coverage for a pixel lying on the color line between
 /// target and neighboring non-target pigment. Reject solid non-target pixels
 /// and unrelated colors; tolerate small 8-bit rasterization rounding errors.
@@ -473,6 +592,52 @@ fn source_over(dst: &mut [u8], src: &[u8]) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn sparse_color_and_flood_match_dense_reference_with_cross_tile_fringe(){
+        let mut pix=tiny_skia::Pixmap::new(260,4).unwrap();
+        for (x,y,c) in [(126,1,[255,0,0,255]),(127,1,[255,0,0,255]),(128,1,[128,0,127,255]),
+            (129,1,[0,0,255,255]),(250,2,[255,0,0,255])]{
+            let i=(y*260+x)*4;
+            pix.data_mut()[i..i+4].copy_from_slice(&c);
+        }
+        let image=crate::raster_tiles::RgbaTiles::from_pixmap(&pix).unwrap();
+        let mut dense=PixelSelection::empty(260,4).unwrap();
+        let mut sparse=dense.clone();
+        for seed in [(127,1),(0,0)]{
+            assert!(dense.select_smart_color(pix.data(),seed,8,true));
+            sparse.select_sparse_smart_color(&image,seed,8,true).unwrap();
+            assert_eq!(sparse,dense);
+        }
+        assert!(dense.select_connected_color(pix.data(),(127,1),0));
+        sparse.select_sparse_connected_color(&image,(127,1),0).unwrap();
+        assert_eq!(sparse,dense);
+        assert!(!sparse.contains(250,2));
+        dense.select_smart_color(pix.data(),(127,1),8,true);
+        sparse.select_sparse_smart_color(&image,(127,1),8,true).unwrap();
+        let mut a=vec![0;260*4*4];let mut b=a.clone();
+        dense.paint_color(&mut a,[0,255,0,255]);
+        sparse.visit_paint_pixels([0,255,0,255],|i,p|{b[i*4..i*4+4].copy_from_slice(&p);Ok(())}).unwrap();
+        assert_eq!(a,b);
+    }
+    #[test]
+    fn large_sparse_color_complement_and_flood_budget_are_transactional(){
+        let (w,h)=(7680,4320);
+        let mut image=crate::raster_tiles::RgbaTiles::new(w,h).unwrap();
+        for (x,y) in [(127,128),(128,128),(7679,4319)]{
+            image.replace(y as usize*w as usize+x as usize,[255,0,0,255]).unwrap();
+        }
+        let mut s=PixelSelection::empty(w,h).unwrap();
+        s.select_sparse_smart_color(&image,(127,128),0,true).unwrap();
+        assert_eq!(s.count(),3);
+        s.select_sparse_connected_color(&image,(127,128),0).unwrap();
+        assert_eq!(s.count(),2);
+        let before=s.clone();
+        assert!(s.select_sparse_connected_color(&image,(0,0),0).is_err());
+        assert_eq!(s,before);
+        s.select_sparse_smart_color(&image,(0,0),0,true).unwrap();
+        assert_eq!(s.count(),w as usize*h as usize-3);
+        assert!(s.contains(7678,4319)&&!s.contains(7679,4319));
+    }
     #[test]
     fn packed_ranges_match_boolean_reference_across_words_and_tail(){
         let mut p=PackedMask::new(197).unwrap();

@@ -3571,11 +3571,52 @@ impl StickApp {
             "تم مسح البكسلات المحددة ودمج فريم الراستر. التراجع يعيد الضربات الأصلية.");
     }
 
+    // Only enable the sparse path when its single-layer reference is
+    // provably the same visible composite used by the dense smart wand.
+    fn sparse_color_reference(&self)->Result<&FrameData,String>{
+        let layer=self.project.layers.get(self.active_layer_idx).ok_or("No active layer")?;
+        let frame=layer.keyframes.get(&self.current_frame).ok_or("Select an authored raster keyframe")?;
+        if !self.project.background_transparent||self.editing_symbol_name.is_some()||
+            !layer.visible||layer.is_guide||layer.is_pose_rig||layer.opacity!=1.||
+            layer.background.is_some()||layer.effect!=LayerEffectPreset::None||
+            self.project.layers.iter().enumerate().any(|(i,l)|i!=self.active_layer_idx&&l.visible&&!l.is_guide)||
+            !frame.media_items.is_empty()||!frame.text_items.is_empty()||!frame.symbol_instances.is_empty()||
+            frame.motion_tween||frame.tween_mode!=TweenMode::None{
+            return Err(tr(self.config.lang,"Large color selection requires one visible, opaque raster layer on a transparent canvas, without effects or tweening",
+                "التحديد اللوني الكبير يتطلب طبقة راستر ظاهرة واحدة بعتامة كاملة وخلفية شفافة بدون مؤثرات أو تحريك تلقائي"));
+        }
+        Ok(frame)
+    }
+
     fn raster_bucket_fill(&mut self,seed:egui::Pos2) {
         let (w,h)=(self.project.width,self.project.height);
         if seed.x<0. || seed.y<0. || seed.x>=w as f32 || seed.y>=h as f32 {return;}
         if !pixel_selection::PixelSelection::supports_dense(w,h){
-            self.status_message=tr(self.config.lang,"Canvas too large for dense raster fill; use manual selection","الكانفا كبيرة على التعبئة الراستر الكثيفة؛ استخدم التحديد اليدوي");return;
+            let result=(||->Result<Vec<Stroke>,String>{
+                if self.is_active_layer_locked(){return Err("Layer is locked".into());}
+                let frame=self.sparse_color_reference()?;
+                if self.bucket_reference_only&&!self.project.layers[self.active_layer_idx].is_reference{
+                    return Err("Active raster layer is not a reference layer".into());
+                }
+                if self.pixel_selection.is_some()&&self.pixel_selection_context!=Some(self.selection_context()){
+                    return Err("Pixel selection is stale".into());
+                }
+                raster_patch::sparse_bucket_patches(&frame.strokes,w,h,
+                    (seed.x.floor() as u32,seed.y.floor() as u32),self.pixel_selection.as_ref(),self.brush_color)
+            })();
+            match result{
+                Ok(patches) if !patches.is_empty()=>{
+                    self.save_undo_state();
+                    if let Some(frame)=self.project.layers.get_mut(self.active_layer_idx)
+                        .and_then(|l|l.keyframes.get_mut(&self.current_frame)){
+                        frame.strokes.extend(patches);self.has_unsaved_changes=true;
+                    }
+                    self.layer_preview_cache.clear();self.wet_preview_cache.clear();
+                }
+                Ok(_)=>{},
+                Err(e)=>self.status_message=e,
+            }
+            return;
         }
         let Some(mut region)=pixel_selection::PixelSelection::empty(w,h) else {
             self.status_message=tr(self.config.lang,"Canvas too large for raster fill","الكانفا كبيرة على التعبئة الراستر");return;
@@ -12577,8 +12618,18 @@ impl eframe::App for StickApp {
                             if stage_pos.x>=0.0 && stage_pos.y>=0.0
                                 && stage_pos.x<w as f32 && stage_pos.y<h as f32 {
                                 if !pixel_selection::PixelSelection::supports_dense(w,h){
-                                    self.status_message=tr(self.config.lang,"Smart color selection exceeds dense canvas limit; use manual selection",
-                                        "التحديد الذكي يتجاوز حد اللوحة الكثيفة؛ استخدم التحديد اليدوي");
+                                    let result=self.sparse_color_reference().and_then(|frame|
+                                        raster_patch::sparse_smart_selection(&frame.strokes,w,h,
+                                            (stage_pos.x.floor() as u32,stage_pos.y.floor() as u32),self.smart_selection_tolerance));
+                                    match result{
+                                        Ok(mask)=>{
+                                            self.clear_cel_selection();
+                                            self.pixel_selection=Some(mask);
+                                            self.pixel_selection_context=Some(self.selection_context());
+                                            self.refresh_pixel_selection_preview(ctx);
+                                        }
+                                        Err(e)=>self.status_message=e,
+                                    }
                                 }else if let Some(mut mask)=pixel_selection::PixelSelection::empty(w,h) {
                                     let pix=exporter::render_frame_pixmap(&self.project,self.current_frame,
                                         self.project.background_transparent,self.project.background_color);
