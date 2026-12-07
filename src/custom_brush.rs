@@ -596,14 +596,18 @@ impl PrimaryDynamics{
 #[derive(Serialize,Deserialize,Clone,Copy,Debug,PartialEq)]
 pub struct SmudgeSettings{
     pub pickup:f32,pub retention:f32,pub mix:f32,
+    #[serde(default)]
+    pub footprint:bool,
+    #[serde(default)]
+    pub pressure_pickup:bool,
 }
 impl Default for SmudgeSettings{
-    fn default()->Self{Self{pickup:0.65,retention:0.95,mix:1.0}}
+    fn default()->Self{Self{pickup:0.65,retention:0.95,mix:1.0,footprint:false,pressure_pickup:false}}
 }
 impl SmudgeSettings{
     fn normalized(self)->Self{
         let clean=|v:f32|if v.is_finite(){v.clamp(0.0,1.0)}else{0.0};
-        Self{pickup:clean(self.pickup),retention:clean(self.retention),mix:clean(self.mix)}
+        Self{pickup:clean(self.pickup),retention:clean(self.retention),mix:clean(self.mix),..self}
     }
 }
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -4884,6 +4888,11 @@ pub fn wet_mix_for_stroke(stroke:&Stroke)->bool{
     let Some(id)=stroke_custom_id(stroke) else{return false;};
     runtime().read().ok().and_then(|m|m.get(id).map(|b|wet_enabled(&b.meta))).unwrap_or(false)
 }
+pub fn pure_smudge_for_stroke(stroke:&Stroke)->bool{
+    let Some(id)=stroke_custom_id(stroke) else{return false;};
+    runtime().read().ok().and_then(|m|m.get(id).map(|b|
+        b.meta.smudge.is_some_and(|s|s.normalized().mix==1.0))).unwrap_or(false)
+}
 fn wet_enabled(meta:&CustomBrushMeta)->bool{
     if let Some(s)=meta.smudge.map(SmudgeSettings::normalized){s.mix>0.0}
     else{meta.wet_mix.is_finite()&&meta.wet_mix>0.01}
@@ -4924,11 +4933,14 @@ impl WetReservoir{
     // Load represents the amount of sampled paint carried by this tip.
     // Retention is per dab, not wall-clock drying. Pure smudge starts
     // empty, so it cannot paint the foreground color onto blank pixels.
-    fn deposit(&mut self,sample:Option<([f32;3],f32)>)->([f32;3],f32){
+    fn deposit(&mut self,sample:Option<([f32;3],f32)>,pressure:f32)->([f32;3],f32){
         let Some(settings)=self.smudge else{return (self.dab(sample.map(|s|s.0)),1.0);};
         self.load*=settings.retention;
         if let Some((rgb,coverage))=sample{
-            let pickup=(settings.pickup*coverage).clamp(0.0,1.0);
+            let response=if settings.pressure_pickup{
+                if pressure.is_finite(){pressure.clamp(0.0,1.0)}else{0.0}
+            }else{1.0};
+            let pickup=(settings.pickup*coverage*response).clamp(0.0,1.0);
             let retained=self.load*(1.0-pickup);
             let total=retained+pickup;
             if total>0.0{
@@ -4960,6 +4972,29 @@ fn pickup_sample(back:&Pixmap,x:f32,y:f32)->Option<([f32;3],f32)>{
     if weight<1.0{return None;}
     Some((accum.map(|x|(x/weight).clamp(0.0,1.0)),(weight/(9.0*255.0)).clamp(0.0,1.0)))
 }
+// Fixed-cost quadrature over the rotated and scaled tip footprint.
+// Transparent mask regions do not contribute; pixels outside the canvas
+// contribute no paint. Premultiplied RGB is divided by alpha weight.
+const FOOTPRINT_SAMPLES:u64=25;
+fn pickup_footprint(back:&Pixmap,cx:f32,cy:f32,stamp:&Stamp,tip:&TipMask)->Option<([f32;3],f32)>{
+    let mut rgb=[0.0f32;3];let mut alpha=0.0f32;let mut total=0.0f32;
+    for iy in -2..=2{for ix in -2..=2{
+        let u=ix as f32*0.4;let v=iy as f32*0.4;
+        let weight=sample_mask(tip,(u+1.0)*0.5*tip.width as f32-0.5,
+            (v+1.0)*0.5*tip.height as f32-0.5);
+        if weight<=0.0{continue;}
+        total+=weight;
+        let x=(cx+u*stamp.along[0]+v*stamp.across[0]).floor();
+        let y=(cy+u*stamp.along[1]+v*stamp.across[1]).floor();
+        if !x.is_finite()||!y.is_finite()||x<0.0||y<0.0||x>=back.width() as f32||y>=back.height() as f32{continue;}
+        let i=(y as usize*back.width() as usize+x as usize)*4;
+        let p=&back.data()[i..i+4];
+        for k in 0..3{rgb[k]+=p[k] as f32*weight;}
+        alpha+=p[3] as f32*weight;
+    }}
+    if alpha<=0.0||total<=0.0{return None;}
+    Some((rgb.map(|v|(v/alpha).clamp(0.0,1.0)),(alpha/(255.0*total)).clamp(0.0,1.0)))
+}
 fn mix_rgb(a:[f32;3],b:[f32;3],amount:f32)->[f32;3]{
     std::array::from_fn(|i|a[i]+(b[i]-a[i])*amount)
 }
@@ -4968,9 +5003,15 @@ fn over_pixel(pixel:&mut [u8],rgb:[f32;3],alpha:f32){
     for i in 0..3{pixel[i]=(rgb[i]*255.0*alpha+pixel[i] as f32*keep).round().clamp(0.0,255.0) as u8;}
     pixel[3]=(255.0*alpha+pixel[3] as f32*keep).round().clamp(0.0,255.0) as u8;
 }
-pub fn wet_mix_patch(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32)->Result<Stroke,String>{
+pub fn wet_mix_patch(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32)->Result<Option<Stroke>,String>{
     let (overlay,origin)=wet_mix_render(stroke,previous,w,h,WET_COMMIT)?;
-    crate::raster_patch::from_pixmap(&overlay,origin).ok_or_else(||"Wet stroke produced no visible pixels".into())
+    // An empty pickup is normal (especially pure smudge on a blank layer).
+    // Distinguish it from failure to encode a nonempty patch.
+    wet_overlay_patch(&overlay,origin)
+}
+fn wet_overlay_patch(overlay:&Pixmap,origin:(u32,u32))->Result<Option<Stroke>,String>{
+    if overlay.data().chunks_exact(4).all(|p|p[3]==0){return Ok(None);}
+    crate::raster_patch::from_pixmap(overlay,origin).map(Some).ok_or_else(||"Could not encode wet stroke".into())
 }
 /// Cache one transient wet contact, never serialized with the document.
 /// Exact history equality is intentional: edits, undo, collaboration and
@@ -5289,6 +5330,9 @@ fn render_wet_stamps(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBud
         min_y=min_y.min(stamp.center[1]-ry);max_y=max_y.max(stamp.center[1]+ry);
         work=work.saturating_add(((rx*2.0+2.0).ceil() as u64).saturating_mul((ry*2.0+2.0).ceil() as u64));
     }
+    if smudge.is_some_and(|s|s.footprint){
+        work=work.saturating_add((stamps.len() as u64).saturating_mul(FOOTPRINT_SAMPLES));
+    }
     if work>budget.work{return Err("Wet stroke exceeds pixel work budget".into());}
     let x0=(min_x-2.0).floor().clamp(0.0,w as f32) as u32;
     let y0=(min_y-2.0).floor().clamp(0.0,h as f32) as u32;
@@ -5307,6 +5351,9 @@ fn render_wet_stamps(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBud
         let start=if common==entry.stamps.len(){common}else{
             entry.checkpoints.iter().rev().find(|c|c.count<=common)?.count
         };
+        // Footprint samples use additional fractional local coordinates.
+        // Until their rebase parity is proven, replay on crop changes.
+        if smudge.is_some_and(|s|s.footprint)&&entry.key.crop!=key.crop{return None;}
         if !wet_prefix_rebase_safe(&stamps[..start],entry.key.crop,key.crop){return None;}
         Some((entry,start))
     });
@@ -5373,7 +5420,11 @@ fn render_wet_stamps(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBud
         }
         let depth=grain_stamp_depth(brush.fixed_grain.as_ref(),stamp.pressure,seed,ordinal as u32);
         let cx=stamp.center[0]-x0 as f32;let cy=stamp.center[1]-y0 as f32;
-        let (rgb,deposit)=reservoir.deposit(pickup_sample(&back,cx,cy));
+        let tip=if stamp.is_dual{brush.dual_tip.as_ref().ok_or("Missing secondary brush tip")?}
+            else{brush.tips.get(stamp.tip_index).ok_or("Missing primary brush tip")?};
+        let sample=if smudge.is_some_and(|s|s.footprint){pickup_footprint(&back,cx,cy,&stamp,tip)}
+            else{pickup_sample(&back,cx,cy)};
+        let (rgb,deposit)=reservoir.deposit(sample,stamp.pressure);
         let [ax,ay]=stamp.along;let [bx,by]=stamp.across;
         let det=ax*by-ay*bx;if det.abs()<1e-6{continue;}
         let rx=ax.abs()+bx.abs();let ry=ay.abs()+by.abs();
@@ -5381,8 +5432,6 @@ fn render_wet_stamps(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBud
         let right=(cx+rx).ceil().clamp(0.0,cw as f32) as u32;
         let top=(cy-ry).floor().clamp(0.0,ch as f32) as u32;
         let bottom=(cy+ry).ceil().clamp(0.0,ch as f32) as u32;
-        let tip=if stamp.is_dual{brush.dual_tip.as_ref().ok_or("Missing secondary brush tip")?}
-            else{brush.tips.get(stamp.tip_index).ok_or("Missing primary brush tip")?};
         for y in top..bottom{for x in left..right{
             let dx=x as f32+0.5-cx;let dy=y as f32+0.5-cy;
             let u=(dx*by-dy*bx)/det;let v=(ax*dy-ay*dx)/det;
@@ -5660,15 +5709,48 @@ mod wet_mix_tests{
         assert_eq!(restored.dab(samples[3]),all[3]);
     }
     #[test]
+    fn footprint_pickup_reaches_off_center_and_respects_mask_and_alpha(){
+        let mut p=Pixmap::new(32,32).unwrap();
+        // A blue stripe outside the center 3x3, inside the wide tip.
+        for y in 8usize..24{for x in 20usize..24{
+            let i=(y*32+x)*4;p.data_mut()[i..i+4].copy_from_slice(&[0,0,128,128]);
+        }}
+        let stamp=Stamp{center:[16.,16.],along:[10.,0.],across:[0.,4.],flow:1.,pressure:1.,tip_index:0,is_dual:false};
+        let tip=TipMask{width:8,height:8,data:vec![255;64]};
+        assert!(pickup_sample(&p,16.,16.).is_none());
+        let (rgb,a)=pickup_footprint(&p,16.,16.,&stamp,&tip).unwrap();
+        assert_eq!(rgb,[0.,0.,1.]);assert!(a>0.0&&a<0.5);
+        let vertical=Stamp{along:[0.,10.],across:[-2.,0.],..stamp};
+        assert!(pickup_footprint(&p,16.,16.,&vertical,&tip).is_none());
+        let empty=TipMask{width:8,height:8,data:vec![0;64]};
+        assert!(pickup_footprint(&p,16.,16.,&stamp,&empty).is_none());
+    }
+    #[test]
+    fn pressure_pickup_and_old_smudge_fields_are_backward_compatible(){
+        let old:SmudgeSettings=serde_json::from_str(r#"{"pickup":1.0,"retention":1.0,"mix":1.0}"#).unwrap();
+        assert!(!old.footprint&&!old.pressure_pickup);
+        let mut low=WetReservoir::with_smudge([1.,0.,0.],0.,Some(SmudgeSettings{pressure_pickup:true,..old}));
+        let mut legacy=WetReservoir::with_smudge([1.,0.,0.],0.,Some(old));
+        assert_eq!(low.deposit(Some(([0.,0.,1.],1.)),0.25).1,0.25);
+        assert_eq!(legacy.deposit(Some(([0.,0.,1.],1.)),0.25).1,1.0);
+    }
+    #[test]
+    fn empty_wet_overlay_is_noop_and_nonempty_is_a_patch(){
+        let mut p=Pixmap::new(8,8).unwrap();
+        assert!(wet_overlay_patch(&p,(0,0)).unwrap().is_none());
+        p.data_mut()[..4].copy_from_slice(&[20,40,80,128]);
+        assert!(crate::raster_patch::is_patch(&wet_overlay_patch(&p,(0,0)).unwrap().unwrap()));
+    }
+    #[test]
     fn smudge_reservoir_starts_empty_and_carries_sample_without_foreground(){
-        let settings=SmudgeSettings{pickup:1.,retention:0.5,mix:1.};
+        let settings=SmudgeSettings{pickup:1.,retention:0.5,mix:1.,..Default::default()};
         let mut r=WetReservoir::with_smudge([1.,0.,0.],0.,Some(settings));
-        assert_eq!(r.deposit(None).1,0.);
-        let (rgb,a)=r.deposit(Some(([0.,0.,1.],1.)));
+        assert_eq!(r.deposit(None,1.0).1,0.);
+        let (rgb,a)=r.deposit(Some(([0.,0.,1.],1.)),1.0);
         assert_eq!(rgb,[0.,0.,1.]);assert_eq!(a,1.);
-        let (rgb,a)=r.deposit(None);
+        let (rgb,a)=r.deposit(None,1.0);
         assert_eq!(rgb,[0.,0.,1.]);assert_eq!(a,0.5);
-        let (_,a)=r.deposit(None);assert_eq!(a,0.25);
+        let (_,a)=r.deposit(None,1.0);assert_eq!(a,0.25);
     }
     #[test]
     fn smudge_metadata_migrates_and_normalizes(){
@@ -5676,15 +5758,15 @@ mod wet_mix_tests{
         let legacy=serde_json::to_string(&meta).unwrap();
         assert!(!legacy.contains("smudge"));
         assert_eq!(serde_json::from_str::<CustomBrushMeta>(&legacy).unwrap().smudge,None);
-        let s=SmudgeSettings{pickup:2.,retention:f32::NAN,mix:-1.}.normalized();
-        assert_eq!(s,SmudgeSettings{pickup:1.,retention:0.,mix:0.});
+        let s=SmudgeSettings{pickup:2.,retention:f32::NAN,mix:-1.,..Default::default()}.normalized();
+        assert_eq!(s,SmudgeSettings{pickup:1.,retention:0.,mix:0.,..Default::default()});
         meta.smudge=Some(SmudgeSettings::default());
         assert_eq!(serde_json::from_str::<CustomBrushMeta>(&serde_json::to_string(&meta).unwrap()).unwrap(),meta);
     }
     #[test]
     fn smudge_pixels_match_full_replay_and_blank_layer_stays_blank(){
         let (mut stroke,mut brush,history)=wet_fixture();
-        brush.meta.wet_mix=0.;brush.meta.smudge=Some(SmudgeSettings{pickup:1.,retention:0.8,mix:1.});
+        brush.meta.wet_mix=0.;brush.meta.smudge=Some(SmudgeSettings{pickup:1.,retention:0.8,mix:1.,footprint:true,pressure_pickup:true});
         stroke.base_width=6.;
         let (blank,_)=render_wet_dabs(&stroke,&[],96,64,WET_COMMIT,&brush,None).unwrap();
         assert!(blank.data().iter().all(|v|*v==0));
@@ -6189,7 +6271,7 @@ pub fn studio_sample_color(meta:&CustomBrushMeta,resources:&StudioResources,rgb:
     }).collect();
     studio_freehand(meta,resources,&[points],rgb)
 }
-/// Small dry test surface. No project mutation or runtime registration.
+/// Small dry/wet test surface. No project mutation or runtime registration.
 pub fn studio_freehand(meta:&CustomBrushMeta,resources:&StudioResources,paths:&[Vec<crate::project::StrokePoint>],rgb:[u8;3])->Result<egui::ColorImage,String>{
     if paths.len()>4||paths.iter().any(|p|p.len()>96){return Err("Too many preview points".into());}
     let draft=studio_draft(meta,resources)?;
@@ -6203,6 +6285,19 @@ pub fn studio_freehand(meta:&CustomBrushMeta,resources:&StudioResources,paths:&[
     let brush=RuntimeBrush{fixed_grain,dual_tip,meta:meta.clone(),tips,icon:None,hokusai:None};
     let mut canvas=Pixmap::new(360,168).ok_or("Preview allocation failed")?;
     canvas.fill(tiny_skia::Color::from_rgba8(250,250,250,255));
+    let wet=wet_enabled(meta);
+    let mut history=Vec::new();
+    if wet{
+        // Keep the display paper separate from actual sampled paint.
+        // The test path crosses two swatches and then transparent space.
+        let mut swatches=Pixmap::new(360,168).ok_or("Preview allocation failed")?;
+        for y in 32usize..136{for x in 40usize..240{
+            let color=if x<140{[220,73,40,255]}else{[40,115,205,255]};
+            let j=(y*360+x)*4;swatches.data_mut()[j..j+4].copy_from_slice(&color);
+        }}
+        history.push(crate::raster_patch::from_pixmap(&swatches,(0,0)).ok_or("Could not encode test swatches")?);
+        canvas.draw_pixmap(0,0,swatches.as_ref(),&PixmapPaint::default(),Transform::identity(),None);
+    }
     for (i,points) in paths.iter().enumerate(){
         if points.is_empty(){continue;}
         if points.iter().any(|p|!p.x.is_finite()||!p.y.is_finite()||!p.pressure.is_finite()||
@@ -6212,9 +6307,19 @@ pub fn studio_freehand(meta:&CustomBrushMeta,resources:&StudioResources,paths:&[
         let stroke=Stroke{points:points.clone(),color:[rgb[0],rgb[1],rgb[2],255],fill_color:None,base_width:meta.default_size.clamp(1.0,64.0),
             is_vector:false,brush_preset:crate::project::KritaBrushPreset::GPenInk,opacity:meta.opacity,
             brush_texture_id:Some(format!("custom:{}:studio-sample-{i}",meta.id)),tip_shape:crate::project::BrushTipShape::Round};
-        let (pix,x,y,step)=dynamic_color_raster(&stroke,&brush,[rgb[0],rgb[1],rgb[2],(meta.opacity*255.0).round() as u8])
-            .ok_or("Preview exceeds its render budget")?;
-        canvas.draw_pixmap(0,0,pix.as_ref(),&PixmapPaint{quality:FilterQuality::Bilinear,..Default::default()},dynamic_raster_transform(x,y,step),None);
+        if wet{
+            // Four short strokes; cap work more tightly than final canvas commit.
+            let budget=WetBudget{pixels:128*1024,work:2*1024*1024,points:96,previous:5,previous_points:64};
+            let (pix,origin)=render_wet_dabs(&stroke,&history,360,168,budget,&brush,None)?;
+            if let Some(patch)=wet_overlay_patch(&pix,origin)?{
+                history.push(patch);
+                canvas.draw_pixmap(origin.0 as i32,origin.1 as i32,pix.as_ref(),&PixmapPaint::default(),Transform::identity(),None);
+            }
+        }else{
+            let (pix,x,y,step)=dynamic_color_raster(&stroke,&brush,[rgb[0],rgb[1],rgb[2],(meta.opacity*255.0).round() as u8])
+                .ok_or("Preview exceeds its render budget")?;
+            canvas.draw_pixmap(0,0,pix.as_ref(),&PixmapPaint{quality:FilterQuality::Bilinear,..Default::default()},dynamic_raster_transform(x,y,step),None);
+        }
     }
     let pixels=canvas.pixels().iter().map(|p|egui::Color32::from_rgb(p.red(),p.green(),p.blue())).collect();
     Ok(egui::ColorImage{size:[360,168],pixels})

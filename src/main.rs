@@ -4536,7 +4536,7 @@ impl StickApp {
                 let mut previous=frame.strokes;
                 let mut baked=Vec::new();
                 for s in &strokes_to_add{
-                    let patch=custom_brush::wet_mix_patch(s,&previous,self.project.width,self.project.height)?;
+                    let Some(patch)=custom_brush::wet_mix_patch(s,&previous,self.project.width,self.project.height)? else{continue;};
                     let patch=if let Some(mask)=self.pixel_selection.as_ref(){
                         let Some(clipped)=raster_patch::clipped(&patch,self.project.width,self.project.height,mask) else{continue;};
                         clipped
@@ -13045,6 +13045,9 @@ impl eframe::App for StickApp {
                     if visible{raster_patch::preview_pixmap(&painter,&pix,origin,8,&to_screen);}
                 }else{
                 self.wet_preview_cache.clear();
+                // A dry foreground preview would falsely show paint for
+                // pure smudge when the wet preview budget is exceeded.
+                if !custom_brush::pure_smudge_for_stroke(stroke){
                 for (slot,preview) in previews.into_iter().enumerate() {
                     if let Some(mask)=self.pixel_selection.as_ref() {
                         raster_patch::preview_clipped(&painter,&preview,self.project.width,self.project.height,mask,slot,&to_screen);
@@ -13059,6 +13062,7 @@ impl eframe::App for StickApp {
                     } else {
                         draw_stroke_pro(&painter, &preview, None, 1.0, scale, 0.0, 0.0, &to_screen);
                     }
+                }
                 }
                 }
             }else{self.wet_preview_cache.clear();}
