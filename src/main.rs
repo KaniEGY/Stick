@@ -813,6 +813,8 @@ struct AppConfig {
     tablet_pressure_enabled: bool,
     #[serde(default)]
     native_tablet_enabled:bool,
+    #[serde(default)]
+    wintab_persistent_enabled:bool,
     #[serde(default = "default_tablet_pressure_sensitivity")]
     tablet_pressure_sensitivity: f32,
     #[serde(default = "default_tablet_min_pressure")]
@@ -1038,6 +1040,7 @@ impl Default for AppConfig {
             symmetry_axis_guide: false,
             tablet_pressure_enabled: true,
             native_tablet_enabled:false,
+            wintab_persistent_enabled:false,
             tablet_pressure_sensitivity: 1.0,
             tablet_min_pressure: 0.02,
             autosave_interval_minutes: 5,
@@ -7248,7 +7251,14 @@ impl eframe::App for StickApp {
         // A pressure-capable pen that reports zero/missing pressure on lift
         // stays at zero for that contact instead of becoming a 100% mouse dab.
         #[cfg(windows)]
-        self.native_pen.wintab_test.update(ctx);
+        {
+            let focused=ctx.input(|i|i.raw.focused);
+            let probe_busy=self.native_pen.wintab.status()==stylus::WinTabStatus::Checking;
+            self.native_pen.wintab_test.maintain(_frame,
+                self.config.wintab_persistent_enabled&&self.config.tablet_pressure_enabled,
+                focused,!pointer_down&&!pointer_pressed&&!pointer_released,probe_busy);
+            self.native_pen.wintab_test.update(ctx);
+        }
         let native_sample=self.native_pen.update(_frame,self.config.native_tablet_enabled);
         let pixels_per_point=ctx.pixels_per_point();
         let raw_drawing_pressure =
@@ -9283,6 +9293,19 @@ impl eframe::App for StickApp {
                     }
                     ui.separator();
                     use stylus::WinTabStatus;
+                    tablet_changed|=ui.checkbox(&mut self.config.wintab_persistent_enabled,
+                        tr(lang,"Persistent WinTab pressure (experimental)","ضغط WinTab المستمر (تجريبي)")).changed();
+                    if self.config.wintab_persistent_enabled{
+                        ui.small(tr(lang,"Saved opt-in. Opens only in the focused window with pressure enabled. Disable it if your tablet driver is unstable.",
+                            "اختيار محفوظ. يفتح الاتصال في النافذة النشطة فقط عند تشغيل الحساسية. أوقفه لو تعريف القلم غير مستقر."));
+                        if !self.config.tablet_pressure_enabled{
+                            ui.small(tr(lang,"Paused: pressure sensitivity is disabled.","متوقف مؤقتًا: حساسية الضغط غير مفعّلة."));
+                        }else if self.native_pen.wintab_test.persistent_failed{
+                            ui.small(tr(lang,"Connection failed. Turn this option off and on to retry.","فشل الاتصال. أوقف الخيار وشغّله لإعادة المحاولة."));
+                        }else if !self.native_pen.wintab_test.persistent_session{
+                            ui.small(tr(lang,"Waiting for a focused, idle window.","بانتظار النافذة النشطة وعدم وجود ضغطة جارية."));
+                        }
+                    }
                     let status=self.native_pen.wintab.status();
                     if ui.add_enabled(status!=WinTabStatus::Checking&&self.native_pen.wintab_test.state!=stylus::WinTabTestState::Running,egui::Button::new(
                         tr(lang,"Check WinTab driver","فحص تعريف WinTab"))).clicked(){
@@ -9294,7 +9317,7 @@ impl eframe::App for StickApp {
                         WinTabStatus::LibraryUnavailable=>tr(lang,"System WinTab library unavailable or blocked","مكتبة WinTab في النظام غير متاحة أو محظورة"),
                         WinTabStatus::MissingExports=>tr(lang,"WinTab library is missing required functions","مكتبة WinTab تفتقد وظائف مطلوبة"),
                         WinTabStatus::InterfaceUnavailable=>tr(lang,"WinTab interface reports unavailable","واجهة WinTab غير متاحة"),
-                        WinTabStatus::InterfaceAvailable=>tr(lang,"WinTab interface detected (input not enabled)","تم اكتشاف واجهة WinTab (الإدخال غير مفعّل)"),
+                        WinTabStatus::InterfaceAvailable=>tr(lang,"WinTab interface detected","تم اكتشاف واجهة WinTab"),
                         WinTabStatus::WorkerFailed=>tr(lang,"WinTab diagnostic could not complete","تعذر إكمال فحص WinTab"),
                     };
                     ui.small(status_text);
@@ -9330,16 +9353,16 @@ impl eframe::App for StickApp {
                     use stylus::WinTabTestState;
                     let test_state=self.native_pen.wintab_test.state;
                     if test_state==WinTabTestState::Running{
-                        if ui.button(tr(lang,"Stop WinTab packet test","إيقاف اختبار حزم WinTab")).clicked(){
+                        if !self.native_pen.wintab_test.persistent_session&&ui.button(tr(lang,"Stop WinTab packet test","إيقاف اختبار حزم WinTab")).clicked(){
                             self.native_pen.wintab_test.stop();
                         }
-                    }else if ui.add_enabled(status==WinTabStatus::InterfaceAvailable,egui::Button::new(
+                    }else if ui.add_enabled(!self.config.wintab_persistent_enabled&&status==WinTabStatus::InterfaceAvailable,egui::Button::new(
                         tr(lang,"Test WinTab packets (15 s)","اختبار حزم WinTab (15 ثانية)"))).clicked(){
                         self.native_pen.wintab_test.start(_frame,false);
                         ctx.request_repaint();
                     }
                     if test_state!=WinTabTestState::Running&&ui.add_enabled(
-                        status==WinTabStatus::InterfaceAvailable&&self.config.tablet_pressure_enabled,
+                        !self.config.wintab_persistent_enabled&&status==WinTabStatus::InterfaceAvailable&&self.config.tablet_pressure_enabled,
                         egui::Button::new(tr(lang,"Test WinTab brush pressure (15 s)","اختبار ضغط فرشاة WinTab (15 ثانية)"))).clicked(){
                         self.native_pen.wintab_test.start(_frame,true);
                         ctx.request_repaint();
@@ -9387,15 +9410,18 @@ impl eframe::App for StickApp {
                     };
                     ui.small(format!("{}: {} · {}",tr(lang,"Trial source","مصدر الاختبار"),source,
                         trial.pressure.map(|p|format!("{:.1}%",p*100.0)).unwrap_or_else(||"—".into())));
-                    if self.native_pen.wintab_test.live{
+                    if self.native_pen.wintab_test.persistent_session{
+                        ui.small(tr(lang,"Persistent experimental brush pressure connected. Pauses on focus loss.",
+                            "ضغط الفرشاة التجريبي المستمر متصل. يتوقف عند فقدان التركيز."));
+                    }else if self.native_pen.wintab_test.live{
                         ui.small(tr(lang,"Experimental brush pressure enabled for this test only. Select the Brush and draw on the canvas.",
                             "ضغط الفرشاة التجريبي مفعّل للاختبار فقط. اختر الفرشاة وارسم على اللوحة."));
                     }else{
                         ui.small(tr(lang,"Packet diagnostic does not replace drawing pressure.",
                             "تشخيص الحزم لا يستبدل ضغط الرسم."));
                     }
-                    ui.small(tr(lang,"One source per contact; interrupted WinTab strokes stop rather than revert to full pressure. Test ends on focus loss or after 15 seconds.",
-                        "مصدر واحد لكل ضغطة؛ تتوقف ضربة WinTab عند الانقطاع بدل العودة للضغط الكامل. ينتهي الاختبار عند فقدان التركيز أو بعد 15 ثانية."));
+                    ui.small(tr(lang,"One source per contact; interrupted WinTab strokes stop rather than revert to full pressure. Manual tests end on focus loss or after 15 seconds.",
+                        "مصدر واحد لكل ضغطة؛ تتوقف ضربة WinTab عند الانقطاع بدل العودة للضغط الكامل. تنتهي الاختبارات اليدوية عند فقدان التركيز أو بعد 15 ثانية."));
                 }
                 if tablet_changed { self.config.save(); }
                 let detected = self.stylus_tracker.pressure_is_available();
@@ -13330,6 +13356,18 @@ mod tool_discovery_tests {
         assert_ne!(c.tool_select,c.flip_canvas_h_key);
     }
 
+    #[test]
+    fn wintab_persistent_opt_in_is_off_by_default_and_backward_compatible(){
+        let mut cfg=AppConfig::default();
+        assert!(!cfg.wintab_persistent_enabled);
+        cfg.wintab_persistent_enabled=true;
+        let mut saved=serde_json::to_value(&cfg).unwrap();
+        let restored:AppConfig=serde_json::from_value(saved.clone()).unwrap();
+        assert!(restored.wintab_persistent_enabled);
+        saved.as_object_mut().unwrap().remove("wintab_persistent_enabled");
+        let legacy:AppConfig=serde_json::from_value(saved).unwrap();
+        assert!(!legacy.wintab_persistent_enabled);
+    }
     #[test]
     fn extend_frame_shortcut_defaults_to_f3_and_preserves_custom_bindings() {
         let mut config = AppConfig::default();

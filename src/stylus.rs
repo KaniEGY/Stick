@@ -190,6 +190,9 @@ pub struct WinTabTest{
     pub tip_down:Option<bool>,
     pub arbitration:WinTabArbitration,
     pub live:bool,
+    pub persistent_session:bool,
+    pub persistent_failed:bool,
+    persistent_requested:bool,
     pub live_pressure:Option<f32>,
     // Hold a recent pressure only while the pointer stays stationary.
     last_candidate:Option<(u32,f32,egui::Pos2,Instant)>,
@@ -202,31 +205,56 @@ pub struct WinTabTest{
 #[cfg(windows)]
 impl WinTabTest{
     pub fn start(&mut self,frame:&eframe::Frame,live:bool){
-        use raw_window_handle::{HasWindowHandle,RawWindowHandle};
-        if self.session.is_some(){return;}
+        if self.persistent_requested{return;}
+        self.start_mode(frame,live,false);
+    }
+    fn start_mode(&mut self,frame:&eframe::Frame,live:bool,persistent:bool){
+        // Do not reset a previously selected contact until release.
+        if self.session.is_some()||self.arbitration.live_selected{return;}
         self.latest=None;self.normalized=None;self.position=None;self.tip_down=None;
-        // Do not allow a previous live contact to switch back mid-press.
-        if self.arbitration.live_selected{return;}
+        self.persistent_session=persistent;
         self.arbitration=Default::default();
         self.live_pressure=None;self.last_candidate=None;
         self.live=live;
         self.matched_batches=0;self.unmatched_batches=0;self.rejected_timing_batches=0;
         self.packet_age_ms=None;self.packets=0;
-        let hwnd=frame.window_handle().ok().and_then(|h|match h.as_raw(){
-            RawWindowHandle::Win32(win)=>Some(win.hwnd.get() as usize),_=>None,
-        });
-        self.session=hwnd.and_then(wintab_probe::Session::open);
+        self.session=window_handle(frame).and_then(wintab_probe::Session::open);
         self.state=if self.session.is_some(){WinTabTestState::Running}else{WinTabTestState::Failed};
-        if self.session.is_none(){self.live=false;}
+        if self.session.is_none(){
+            self.live=false;self.persistent_session=false;
+            if persistent{self.persistent_failed=true;}
+        }
+    }
+
+    /// One persistent context at a time. Failure is latched until opt-out,
+    /// not retried on every frame. Focus loss pauses rather than latches.
+    pub fn maintain(&mut self,frame:&eframe::Frame,requested:bool,focused:bool,idle:bool,probe_busy:bool){
+        if requested!=self.persistent_requested{
+            if self.persistent_session||requested{self.stop();}
+            self.persistent_requested=requested;
+            self.persistent_failed=false;
+        }
+        if !requested{return;}
+        let hwnd=window_handle(frame);
+        let foreground=focused&&hwnd.is_some_and(wintab_probe::is_foreground);
+        if self.session.as_ref().is_some_and(|session|
+            !foreground||Some(session.window())!=hwnd){
+            self.stop();
+        }
+        if can_open_persistent(requested,foreground,idle,probe_busy,
+            self.persistent_failed,self.session.is_some(),self.arbitration.live_selected){
+            self.start_mode(frame,true,true);
+        }
     }
     pub fn stop(&mut self){
         if self.session.take().is_some(){self.state=WinTabTestState::Finished;}
         self.position=None;self.tip_down=None;self.live=false;self.last_candidate=None;
+        self.persistent_session=false;
         self.packet_age_ms=None;
     }
     pub fn update(&mut self,ctx:&egui::Context){
         let Some(session)=self.session.as_mut() else{return;};
-        if !session.is_current(){
+        if !session.is_current(self.persistent_session){
             self.stop();return;
         }
         match session.poll(){
@@ -267,12 +295,26 @@ impl WinTabTest{
             }
             Err(())=>{
                 self.session=None;
+                if self.persistent_session{self.persistent_failed=true;}
+                self.persistent_session=false;
                 self.position=None;self.tip_down=None;self.live=false;self.last_candidate=None;
                 self.packet_age_ms=None;
                 self.state=WinTabTestState::Failed;
             }
         }
     }
+}
+#[cfg(windows)]
+fn window_handle(frame:&eframe::Frame)->Option<usize>{
+    use raw_window_handle::{HasWindowHandle,RawWindowHandle};
+    frame.window_handle().ok().and_then(|h|match h.as_raw(){
+        RawWindowHandle::Win32(win)=>Some(win.hwnd.get() as usize),_=>None,
+    })
+}
+#[cfg(windows)]
+fn can_open_persistent(requested:bool,foreground:bool,idle:bool,probe_busy:bool,
+    failed:bool,has_session:bool,selected_contact:bool)->bool{
+    requested&&foreground&&idle&&!probe_busy&&!failed&&!has_session&&!selected_contact
 }
 #[cfg(windows)]
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
@@ -659,8 +701,9 @@ mod wintab_probe {
         lc.packet_data==PACKET_MASK&&lc.packet_mode&PACKET_MASK==0&&
             lc.options&CXO_SYSTEM!=0&&lc.options&CXO_MESSAGES==0
     }
-    // This short, manually-started session belongs to the window/UI thread.
-    // A native driver may block or fail; do not start it automatically.
+    // Context belongs to the window/UI thread. The default is off; only
+    // an explicit trial or the user's saved experimental opt-in opens it.
+    // A faulty native driver can still block or fail.
     pub(super) struct Session{
         handle:ContextHandle,
         hwnd:usize,
@@ -676,9 +719,12 @@ mod wintab_probe {
     impl Drop for Session{
         fn drop(&mut self){unsafe{(self.close)(self.handle);}}
     }
+    pub(super) fn is_foreground(hwnd:usize)->bool{
+        hwnd!=0&&unsafe{GetForegroundWindow()} as usize==hwnd
+    }
     impl Session{
         pub(super) fn open(hwnd:usize)->Option<Self>{
-            if hwnd==0||unsafe{GetForegroundWindow()} as usize!=hwnd{return None;}
+            if !is_foreground(hwnd){return None;}
             let name:Vec<u16>="Wintab32.dll".encode_utf16().chain(Some(0)).collect();
             let handle=unsafe{LoadLibraryExW(name.as_ptr(),std::ptr::null_mut(),LOAD_LIBRARY_SEARCH_SYSTEM32)};
             if handle.is_null(){return None;}
@@ -725,9 +771,10 @@ mod wintab_probe {
             let mut lc:LogContext=unsafe{std::mem::zeroed()};
             ((unsafe{(self.get)(self.handle,&mut lc)!=0})&&layout_matches(&lc)).then_some(lc)
         }
-        pub(super) fn is_current(&self)->bool{
-            self.started.elapsed()<std::time::Duration::from_secs(15)&&
-                unsafe{GetForegroundWindow()} as usize==self.hwnd
+        pub(super) fn window(&self)->usize{self.hwnd}
+        pub(super) fn is_current(&self,persistent:bool)->bool{
+            (persistent||self.started.elapsed()<std::time::Duration::from_secs(15))&&
+                is_foreground(self.hwnd)
         }
         pub(super) fn tip_down(&self,packet:Packet)->Option<bool>{
             if packet.status&INVALID_PACKET_STATUS!=0{return None;}
@@ -768,6 +815,18 @@ mod wintab_probe {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn persistent_open_requires_opt_in_focus_idle_and_no_failure(){
+            use super::super::can_open_persistent;
+            assert!(can_open_persistent(true,true,true,false,false,false,false));
+            assert!(!can_open_persistent(false,true,true,false,false,false,false));
+            assert!(!can_open_persistent(true,false,true,false,false,false,false));
+            assert!(!can_open_persistent(true,true,false,false,false,false,false));
+            assert!(!can_open_persistent(true,true,true,true,false,false,false));
+            assert!(!can_open_persistent(true,true,true,false,true,false,false));
+            assert!(!can_open_persistent(true,true,true,false,false,true,false));
+            assert!(!can_open_persistent(true,true,true,false,false,false,true));
+        }
         #[test]
         fn packet_age_rejects_stale_and_incompatible_clocks_and_handles_wrap(){
             assert_eq!(packet_age(1000,900),Some(100));
