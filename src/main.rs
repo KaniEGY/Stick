@@ -7256,8 +7256,20 @@ impl eframe::App for StickApp {
                 native_sample,pixels_per_point));
         let pressure_available = self.stylus_tracker.pressure_is_available();
         #[cfg(windows)]
-        self.native_pen.wintab_test.compare_sources(pointer_pressed,pointer_down,pressure_available,pointer_pos);
-        let drawing_pressure = if self.config.tablet_pressure_enabled && pressure_available {
+        {
+            let unambiguous=ctx.input(|i|i.events.iter().filter(|event|matches!(event,
+                egui::Event::PointerButton{button:egui::PointerButton::Primary,..})).count()<=1);
+            self.native_pen.wintab_test.compare_sources(pointer_pressed,pointer_down,pressure_available,pointer_pos,
+                self.config.tablet_pressure_enabled&&self.active_tool_ui==ActiveToolUI::Brush,unambiguous);
+        }
+        #[cfg(windows)]
+        let live_pressure=self.native_pen.wintab_test.live_pressure;
+        #[cfg(not(windows))]
+        let live_pressure:Option<f32>=None;
+        let raw_drawing_pressure=live_pressure.unwrap_or(raw_drawing_pressure);
+        let pressure_available=live_pressure.is_some()||pressure_available;
+        let drawing_pressure = if live_pressure==Some(0.0){0.0}
+        else if self.config.tablet_pressure_enabled && pressure_available {
             if raw_drawing_pressure <= 0.001 {
                 0.0
             } else {
@@ -9323,7 +9335,13 @@ impl eframe::App for StickApp {
                         }
                     }else if ui.add_enabled(status==WinTabStatus::InterfaceAvailable,egui::Button::new(
                         tr(lang,"Test WinTab packets (15 s)","اختبار حزم WinTab (15 ثانية)"))).clicked(){
-                        self.native_pen.wintab_test.start(_frame);
+                        self.native_pen.wintab_test.start(_frame,false);
+                        ctx.request_repaint();
+                    }
+                    if test_state!=WinTabTestState::Running&&ui.add_enabled(
+                        status==WinTabStatus::InterfaceAvailable&&self.config.tablet_pressure_enabled,
+                        egui::Button::new(tr(lang,"Test WinTab brush pressure (15 s)","اختبار ضغط فرشاة WinTab (15 ثانية)"))).clicked(){
+                        self.native_pen.wintab_test.start(_frame,true);
                         ctx.request_repaint();
                     }
                     let test_text=match self.native_pen.wintab_test.state{
@@ -9364,12 +9382,17 @@ impl eframe::App for StickApp {
                         stylus::TrialSource::Existing=>tr(lang,"Existing input","الإدخال الحالي"),
                         stylus::TrialSource::WinTab(_)=>tr(lang,"WinTab candidate","مرشح WinTab"),
                     };
-                    ui.small(format!("{}: {} · {}",tr(lang,"Trial source (not applied)","مصدر الاختبار (غير مطبق)"),source,
+                    ui.small(format!("{}: {} · {}",tr(lang,"Trial source","مصدر الاختبار"),source,
                         trial.pressure.map(|p|format!("{:.1}%",p*100.0)).unwrap_or_else(||"—".into())));
-                    ui.small(tr(lang,"A trial selects once per primary press. No drawing data is replaced.",
-                        "يُختار المصدر التجريبي مرة واحدة لكل ضغطة أساسية. لا يتم استبدال بيانات الرسم."));
-                    ui.small(tr(lang,"Experimental diagnostic only; packets are not used for drawing. The test closes on focus loss or after 15 seconds.",
-                        "اختبار تجريبي فقط؛ الحزم لا تستخدم للرسم. ينتهي عند فقدان التركيز أو بعد 15 ثانية."));
+                    if self.native_pen.wintab_test.live{
+                        ui.small(tr(lang,"Experimental brush pressure enabled for this test only. Select the Brush and draw on the canvas.",
+                            "ضغط الفرشاة التجريبي مفعّل للاختبار فقط. اختر الفرشاة وارسم على اللوحة."));
+                    }else{
+                        ui.small(tr(lang,"Packet diagnostic does not replace drawing pressure.",
+                            "تشخيص الحزم لا يستبدل ضغط الرسم."));
+                    }
+                    ui.small(tr(lang,"One source per contact; interrupted WinTab strokes stop rather than revert to full pressure. Test ends on focus loss or after 15 seconds.",
+                        "مصدر واحد لكل ضغطة؛ تتوقف ضربة WinTab عند الانقطاع بدل العودة للضغط الكامل. ينتهي الاختبار عند فقدان التركيز أو بعد 15 ثانية."));
                 }
                 if tablet_changed { self.config.save(); }
                 let detected = self.stylus_tracker.pressure_is_available();
@@ -11879,7 +11902,12 @@ impl eframe::App for StickApp {
                 let strength = if vector { self.vector_stabilizer_strength } else { self.stabilizer_strength };
                 let stabilization = (if pressure_available { strength } else { strength * 0.45 })
                     .clamp(0.0, if vector { 0.70 } else { 0.75 });
-                let pressure = if vector { 1.0 } else { drawing_pressure };
+                let pressure = if live_pressure==Some(0.0){0.0}else if vector { 1.0 } else { drawing_pressure };
+                // An interrupted live test must not bridge a missing-data gap
+                // or finish with an endpoint using unrelated mouse pressure.
+                if live_pressure==Some(0.0)&&self.current_stroke.is_some(){
+                    self.finish_freehand_stroke(None,now_time);
+                }
                 let mut captured = continued_contact;
                 let mut previous = self.last_pointer_pos.map(to_stage);
                 for contact in contacts {
@@ -11900,8 +11928,10 @@ impl eframe::App for StickApp {
                             if on_canvas(pos) {
                                 let point = to_stage(pos);
                                 let pen=if vector{None}else{
-                                    let mut input=self.stylus_tracker.pose_for(pos,pixels_per_point)
-                                        .and_then(|pose|pose.document_axes(sin_r,cos_r,fh,fv)).unwrap_or_default();
+                                    let mut input=if live_pressure.is_some(){Default::default()}else{
+                                        self.stylus_tracker.pose_for(pos,pixels_per_point)
+                                            .and_then(|pose|pose.document_axes(sin_r,cos_r,fh,fv)).unwrap_or_default()
+                                    };
                                     input.speed_px_s=speed;
                                     input.normalized()
                                 };

@@ -189,27 +189,36 @@ pub struct WinTabTest{
     pub position:Option<wintab_probe::WindowPosition>,
     pub tip_down:Option<bool>,
     pub arbitration:WinTabArbitration,
+    pub live:bool,
+    pub live_pressure:Option<f32>,
+    // Hold a recent pressure only while the pointer stays stationary.
+    last_candidate:Option<(u32,f32,egui::Pos2,Instant)>,
     pub matched_batches:u64,
     pub unmatched_batches:u64,
     pub packets:u64,
 }
 #[cfg(windows)]
 impl WinTabTest{
-    pub fn start(&mut self,frame:&eframe::Frame){
+    pub fn start(&mut self,frame:&eframe::Frame,live:bool){
         use raw_window_handle::{HasWindowHandle,RawWindowHandle};
         if self.session.is_some(){return;}
         self.latest=None;self.normalized=None;self.position=None;self.tip_down=None;
+        // Do not allow a previous live contact to switch back mid-press.
+        if self.arbitration.live_selected{return;}
         self.arbitration=Default::default();
+        self.live_pressure=None;self.last_candidate=None;
+        self.live=live;
         self.matched_batches=0;self.unmatched_batches=0;self.packets=0;
         let hwnd=frame.window_handle().ok().and_then(|h|match h.as_raw(){
             RawWindowHandle::Win32(win)=>Some(win.hwnd.get() as usize),_=>None,
         });
         self.session=hwnd.and_then(wintab_probe::Session::open);
         self.state=if self.session.is_some(){WinTabTestState::Running}else{WinTabTestState::Failed};
+        if self.session.is_none(){self.live=false;}
     }
     pub fn stop(&mut self){
         if self.session.take().is_some(){self.state=WinTabTestState::Finished;}
-        self.position=None;self.tip_down=None;
+        self.position=None;self.tip_down=None;self.live=false;self.last_candidate=None;
     }
     pub fn update(&mut self,ctx:&egui::Context){
         let Some(session)=self.session.as_mut() else{return;};
@@ -221,10 +230,21 @@ impl WinTabTest{
                 self.packets=self.packets.saturating_add(count as u64);
                 self.position=None;self.tip_down=None;
                 if let Some(packet)=packet{
+                    self.last_candidate=None;
                     self.latest=Some(packet);
                     self.normalized=normalized;
                     self.position=session.window_position(packet,ctx.pixels_per_point());
                     self.tip_down=session.tip_down(packet);
+                    // A saturated batch may still have a queued backlog.
+                    // Exclude it from live selection, even if its final point matches.
+                    if count<64&&self.tip_down==Some(true){
+                        if let Some((p,position))=normalized.and_then(|n|n.pressure).zip(self.position){
+                            if p>0.001&&position.matches_cursor{
+                                self.last_candidate=Some((packet.cursor,p,
+                                    egui::pos2(position.client_points[0],position.client_points[1]),Instant::now()));
+                            }
+                        }
+                    }
                     if self.position.is_some_and(|p|p.matches_cursor){
                         self.matched_batches=self.matched_batches.saturating_add(1);
                     }else{
@@ -235,7 +255,7 @@ impl WinTabTest{
             }
             Err(())=>{
                 self.session=None;
-                self.position=None;self.tip_down=None;
+                self.position=None;self.tip_down=None;self.live=false;self.last_candidate=None;
                 self.state=WinTabTestState::Failed;
             }
         }
@@ -255,20 +275,35 @@ pub struct WinTabArbitration{
     pub source:TrialSource,
     pub pressure:Option<f32>,
     interrupted:bool,
+    live_selected:bool,
 }
 #[cfg(windows)]
 impl WinTabArbitration{
-    // Shadow decision only: no pointer events or actual pressure replacement.
+    #[cfg(test)]
     fn update(&mut self,pressed:bool,down:bool,existing:bool,candidate:Option<(u32,f32)>){
-        if !down{*self=Self::default();return;}
+        self.update_mode(pressed,down,existing,candidate,candidate,false);
+    }
+    // The pressure source is locked at the start of a primary contact.
+    // Live selection is never recovered mid-contact after an interruption.
+    fn update_mode(&mut self,pressed:bool,down:bool,existing:bool,
+        fresh:Option<(u32,f32)>,continuing:Option<(u32,f32)>,live:bool)->Option<f32>{
+        if !down{
+            let release=self.live_selected.then_some(0.0);
+            *self=Self::default();
+            return release;
+        }
         if self.source==TrialSource::Idle{
             self.source=if pressed&&!existing{
-                candidate.map_or(TrialSource::Existing,|(id,_)|TrialSource::WinTab(id))
+                fresh.map_or(TrialSource::Existing,|(id,_)|TrialSource::WinTab(id))
             }else{TrialSource::Existing};
+            self.live_selected=live&&matches!(self.source,TrialSource::WinTab(_));
+        }else if pressed&&self.live_selected{
+            // A second press in a coalesced frame is ambiguous: fail closed.
+            self.interrupted=true;
         }
         self.pressure=match self.source{
-            TrialSource::WinTab(id) if !self.interrupted&&!existing=>{
-                match candidate{
+            TrialSource::WinTab(id) if !self.interrupted&&!existing&&(!self.live_selected||live)=>{
+                match continuing{
                     Some((cursor,p)) if cursor==id=>Some(p),
                     _=>{self.interrupted=true;None}
                 }
@@ -276,21 +311,26 @@ impl WinTabArbitration{
             TrialSource::WinTab(_)=>{self.interrupted=true;None}
             _=>None,
         };
+        self.live_selected.then_some(self.pressure.unwrap_or(0.0))
     }
 }
 #[cfg(windows)]
 impl WinTabTest{
-    pub fn compare_sources(&mut self,pressed:bool,down:bool,existing:bool,pointer:Option<egui::Pos2>){
-        let candidate=if self.state==WinTabTestState::Running&&self.tip_down==Some(true){
-            self.latest.zip(self.normalized).zip(self.position).zip(pointer)
-                .and_then(|(((packet,normalized),position),pointer)|{
-                    let p=normalized.pressure?;
-                    let pos=egui::pos2(position.client_points[0],position.client_points[1]);
-                    (p>0.001&&position.matches_cursor&&pos.distance(pointer)<=16.0)
-                        .then_some((packet.cursor,p))
-                })
+    pub fn compare_sources(&mut self,pressed:bool,down:bool,existing:bool,pointer:Option<egui::Pos2>,
+        allow_live:bool,unambiguous:bool){
+        let active=self.state==WinTabTestState::Running;
+        let live=active&&self.live&&allow_live&&unambiguous;
+        let fresh=if active&&self.tip_down==Some(true)&&self.position.is_some(){
+            self.last_candidate.zip(pointer).and_then(|((id,p,pos,_),pointer)|
+                (pos.distance(pointer)<=16.0).then_some((id,p)))
         }else{None};
-        self.arbitration.update(pressed,down,existing,candidate);
+        let held=if active&&self.position.is_none()&&self.tip_down.is_none(){
+            self.last_candidate.zip(pointer).and_then(|((id,p,pos,when),pointer)|
+                (when.elapsed()<=Duration::from_millis(80)&&pos.distance(pointer)<=1.0).then_some((id,p)))
+        }else{None};
+        self.live_pressure=self.arbitration.update_mode(pressed,down,existing,
+            if self.live&&!live{None}else{fresh},
+            if self.live&&!live{None}else{fresh.or(held)},live);
     }
 }
 #[cfg(windows)]
@@ -685,6 +725,26 @@ mod wintab_probe {
             assert_eq!(tip_mask(2,&map),Some(32));
             assert_eq!(tip_mask(0,&map),None);
             assert_eq!(tip_mask(32,&map),None);
+        }
+        #[test]
+        fn live_override_stops_without_mouse_fallback_and_clears_after_release(){
+            use super::super::WinTabArbitration;
+            let mut a=WinTabArbitration::default();
+            assert_eq!(a.update_mode(true,true,false,Some((1,0.3)),Some((1,0.3)),true),Some(0.3));
+            assert_eq!(a.update_mode(false,true,false,None,Some((1,0.4)),true),Some(0.4));
+            assert_eq!(a.update_mode(false,true,true,None,None,true),Some(0.0));
+            assert_eq!(a.update_mode(false,true,false,Some((1,0.9)),Some((1,0.9)),true),Some(0.0));
+            assert_eq!(a.update_mode(false,false,false,None,None,false),Some(0.0));
+            assert_eq!(a.update_mode(true,true,false,None,None,false),None);
+        }
+        #[test]
+        fn live_override_is_opt_in_and_never_promotes_existing_contact(){
+            use super::super::WinTabArbitration;
+            let mut a=WinTabArbitration::default();
+            assert_eq!(a.update_mode(true,true,false,Some((1,0.2)),Some((1,0.2)),false),None);
+            assert_eq!(a.update_mode(false,true,false,Some((1,0.2)),Some((1,0.2)),true),None);
+            a.update_mode(false,false,false,None,None,false);
+            assert_eq!(a.update_mode(true,true,true,Some((1,0.2)),Some((1,0.2)),true),None);
         }
         #[test]
         fn trial_arbitration_locks_source_and_never_recovers_mid_press(){
