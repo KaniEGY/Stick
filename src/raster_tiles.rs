@@ -23,6 +23,7 @@ struct Tile<T>{
     data:Arc<Vec<T>>,
     dirty:DirtyRect,
     pending:Option<DirtyRect>,
+    nondefault:usize,
 }
 
 #[derive(Clone)]
@@ -77,6 +78,9 @@ impl<T:Copy+PartialEq> TilePlane<T>{
                 tile.data=Arc::new(copy);
             }
             let data=Arc::get_mut(&mut tile.data).ok_or("Raster tile is unexpectedly shared")?;
+            let old=data[local];
+            if old==self.default{tile.nondefault+=1;}
+            if value==self.default{tile.nondefault-=1;}
             data[local]=value;
             tile.dirty.include(lx,ly);
             if let Some(r)=tile.pending.as_mut(){r.include(lx,ly);}else{tile.pending=Some(DirtyRect::pixel(lx,ly));}
@@ -91,9 +95,24 @@ impl<T:Copy+PartialEq> TilePlane<T>{
         data.try_reserve_exact(count as usize).map_err(|_|"Could not allocate raster tile")?;
         data.resize(count as usize,self.default);
         data[local]=value;
-        self.tiles.insert((tx,ty),Tile{data:Arc::new(data),dirty:DirtyRect::pixel(lx,ly),pending:Some(DirtyRect::pixel(lx,ly))});
+        self.tiles.insert((tx,ty),Tile{data:Arc::new(data),dirty:DirtyRect::pixel(lx,ly),pending:Some(DirtyRect::pixel(lx,ly)),nondefault:1});
         self.allocated_cells=total;
         Ok(true)
+    }
+    /// Evict only default-valued tiles whose clear updates have been
+    /// acknowledged. Cloned snapshots retain their own Arc payloads.
+    pub(crate) fn acknowledge_and_evict(&mut self){
+        let mut freed=0u64;
+        self.tiles.retain(|_,tile|{
+            tile.pending=None;
+            if tile.nondefault==0{freed+=tile.data.len() as u64;false}else{true}
+        });
+        self.allocated_cells-=freed;
+    }
+    /// Conservative payload bound: shared Arc payloads are counted in
+    /// each logical plane. Excludes map/allocator overhead.
+    pub(crate) fn logical_payload_bytes(&self)->u64{
+        self.allocated_cells.saturating_mul(std::mem::size_of::<T>() as u64)
     }
 }
 
@@ -113,8 +132,9 @@ impl RgbaTiles{
     pub(crate) fn pixel(&self,i:usize)->Option<[u8;4]>{self.plane.get_linear(i)}
     #[inline]
     pub(crate) fn pixel_xy(&self,x:u32,y:u32)->Option<[u8;4]>{self.plane.get_xy(x,y)}
+    pub(crate) fn logical_payload_bytes(&self)->u64{self.plane.logical_payload_bytes()}
     #[cfg(test)]
-    pub(crate) fn allocated_payload_bytes(&self)->u64{self.plane.allocated_cells*4}
+    pub(crate) fn allocated_payload_bytes(&self)->u64{self.logical_payload_bytes()}
     pub(crate) fn replace(&mut self,i:usize,value:[u8;4])->Result<bool,&'static str>{
         self.plane.replace_linear(i,value)
     }
@@ -139,15 +159,17 @@ impl RgbaTiles{
                     data.push([px[0],px[1],px[2],px[3]]);
                 }
             }
+            let nondefault=data.iter().filter(|&&p|p!=[0;4]).count();
             out.plane.tiles.insert((tx,ty),Tile{data:Arc::new(data),
-                dirty:DirtyRect{left:0,top:0,right:tw,bottom:th},pending:Some(DirtyRect{left:0,top:0,right:tw,bottom:th})});
+                dirty:DirtyRect{left:0,top:0,right:tw,bottom:th},pending:Some(DirtyRect{left:0,top:0,right:tw,bottom:th}),nondefault});
             out.plane.allocated_cells+=count as u64;
         }}
         Ok(out)
     }
     /// Copy accumulated dirty rectangles, including zero-valued pixels.
-    /// A zeroed destination reconstructs the full plane; a nonzero
-    /// destination must be a matching baseline for incremental use.
+    /// A zeroed destination reconstructs the full plane. After an
+    /// acknowledgement empty tiles may be evicted, so a nonzero destination
+    /// must be synchronized with sync_pending before acknowledgement.
     pub(crate) fn write_dirty(&self,dst:&mut tiny_skia::Pixmap)->Result<(),&'static str>{
         self.write_regions(dst,false)
     }
@@ -204,7 +226,7 @@ impl RgbaTiles{
     /// Acknowledge changes only when the caller already owns an exact
     /// matching dense baseline. Full reconstruction bounds remain intact.
     pub(crate) fn acknowledge(&mut self){
-        for tile in self.plane.tiles.values_mut(){tile.pending=None;}
+        self.plane.acknowledge_and_evict();
     }
     /// Synchronize an exact baseline, including clear pixels. A failed
     /// dimension check leaves pending changes available for retry.
@@ -262,6 +284,47 @@ mod tests{
         assert_eq!(&dense.data()[512..516],&[0,30,0,255]);
         assert_eq!(tiled.to_pixmap().unwrap().data(),dense.data());
         assert_eq!(snapshot.pixel(0),Some([20,0,0,255]));
+    }
+    #[test]
+    fn cleared_tile_eviction_waits_for_sync_and_preserves_snapshots(){
+        let mut dense=tiny_skia::Pixmap::new(257,129).unwrap();
+        dense.data_mut()[..4].copy_from_slice(&[20,0,0,255]);
+        dense.data_mut()[4..8].copy_from_slice(&[0,20,0,255]);
+        let mut tiled=RgbaTiles::from_pixmap(&dense).unwrap();
+        tiled.acknowledge();
+        let snapshot=tiled.clone();
+        let bytes=tiled.logical_payload_bytes();
+        tiled.replace(0,[0;4]).unwrap();
+        tiled.sync_pending(&mut dense).unwrap();
+        assert_eq!(tiled.logical_payload_bytes(),bytes);
+        assert_eq!(tiled.plane.tiles[&(0,0)].nondefault,1);
+        tiled.replace(1,[0;4]).unwrap();
+        assert_eq!(tiled.logical_payload_bytes(),bytes);
+        assert_eq!(tiled.pending_upload_regions(),vec![(1,0,2,1)]);
+        assert!(tiled.sync_pending(&mut tiny_skia::Pixmap::new(1,1).unwrap()).is_err());
+        assert_eq!(tiled.logical_payload_bytes(),bytes);
+        tiled.sync_pending(&mut dense).unwrap();
+        assert_eq!(tiled.logical_payload_bytes(),0);
+        assert!(tiled.plane.tiles.is_empty());
+        assert_eq!(tiled.to_pixmap().unwrap().data(),dense.data());
+        assert!(dense.data().iter().all(|&v|v==0));
+        assert_eq!(snapshot.pixel(0),Some([20,0,0,255]));
+        assert_eq!(snapshot.pixel(1),Some([0,20,0,255]));
+        tiled.replace(128,[0,0,40,255]).unwrap();
+        tiled.sync_pending(&mut dense).unwrap();
+        assert_eq!(tiled.pixel(128),Some([0,0,40,255]));
+        assert_eq!(tiled.to_pixmap().unwrap().data(),dense.data());
+    }
+    #[test]
+    fn evicted_default_tile_returns_budget_for_other_tiles(){
+        let mut p=TilePlane::new(256,128,7u32,128*128).unwrap();
+        p.replace_linear(0,9).unwrap();
+        p.replace_linear(0,7).unwrap();
+        assert!(p.replace_linear(128,3).is_err());
+        p.acknowledge_and_evict();
+        assert_eq!(p.logical_payload_bytes(),0);
+        assert!(p.replace_linear(128,3).unwrap());
+        assert_eq!(p.get_linear(0),Some(7));
     }
     #[test]
     fn sparse_upload_regions_cover_distant_changes_without_full_union(){

@@ -5384,6 +5384,9 @@ struct WetPreviewEntry{
     checkpoints:Vec<WetCheckpoint>,
 }
 const MAX_WET_CHECKPOINTS:usize=2;
+// Conservative per-cache snapshot payload ceiling; shared tiles are
+// counted once per snapshot. Active surfaces and dense baseline are separate.
+const MAX_WET_CHECKPOINT_BYTES:u64=2*1024*1024;
 struct WetCheckpoint{
     count:usize,back:RgbaTiles,overlay:RgbaTiles,reservoir:WetReservoir,moisture:Option<WetnessField>,
 }
@@ -5393,11 +5396,21 @@ fn common_stamp_prefix(old:&[Stamp],new:&[Stamp])->usize{
 fn checkpoint_targets(count:usize)->[usize;2]{
     [count.saturating_sub(32),count.saturating_sub(1)]
 }
+fn wet_snapshot_bytes(back:&RgbaTiles,overlay:&RgbaTiles,moisture:Option<&WetnessField>)->u64{
+    back.logical_payload_bytes().saturating_add(overlay.logical_payload_bytes())
+        .saturating_add(moisture.map_or(0,|f|f.cells.logical_payload_bytes()))
+}
 fn remember_wet_checkpoint(checkpoints:&mut Vec<WetCheckpoint>,count:usize,
     back:&RgbaTiles,overlay:&RgbaTiles,reservoir:WetReservoir,moisture:Option<&WetnessField>){
     if count==0||checkpoints.iter().any(|c|c.count==count){return;}
-    // Keep at most two snapshots, in increasing ordinal order.
-    if checkpoints.len()>=MAX_WET_CHECKPOINTS{checkpoints.remove(0);}
+    // Keep newest eligible snapshots within the conservative logical
+    // payload limit. Missing checkpoints simply trigger full replay.
+    let bytes=wet_snapshot_bytes(back,overlay,moisture);
+    if bytes>MAX_WET_CHECKPOINT_BYTES{return;}
+    while checkpoints.len()>=MAX_WET_CHECKPOINTS||
+        checkpoints.iter().fold(bytes,|n,c|n.saturating_add(wet_snapshot_bytes(&c.back,&c.overlay,c.moisture.as_ref())))>MAX_WET_CHECKPOINT_BYTES{
+        checkpoints.remove(0);
+    }
     checkpoints.push(WetCheckpoint{count,back:back.clone(),overlay:overlay.clone(),reservoir,moisture:moisture.cloned()});
 }
 #[derive(Clone,PartialEq)]
@@ -5768,6 +5781,30 @@ mod wet_mix_tests{
         assert_wet_pixel_parity(&mut cache,&stroke,&brush,&history,&[a,c,left],1,2);
         assert_wet_pixel_parity(&mut cache,&stroke,&brush,&[],&[a,c,left],1,0);
         assert_wet_pixel_parity(&mut cache,&stroke,&brush,&[],&[a,c,left],2,0);
+    }
+    #[test]
+    fn wet_checkpoint_budget_evicts_oldest_and_rejects_oversize(){
+        let mut dense=Pixmap::new(512,256).unwrap();
+        dense.fill(tiny_skia::Color::from_rgba8(100,80,40,255));
+        let back=RgbaTiles::from_pixmap(&dense).unwrap();
+        let overlay=RgbaTiles::from_pixmap(&dense).unwrap();
+        let mut moisture=WetnessField::new(512,256,WetnessSettings::default()).unwrap();
+        // Allocate all eight moisture tiles while touching only one cell each.
+        for y in [0,128]{for x in [0,128,256,384]{
+            moisture.deposit(y*512+x,1,1.).unwrap();
+        }}
+        let reservoir=WetReservoir::with_smudge([1.,0.,0.],0.5,None);
+        let mut snapshots=Vec::new();
+        remember_wet_checkpoint(&mut snapshots,1,&back,&overlay,reservoir,Some(&moisture));
+        assert_eq!(snapshots.len(),1);
+        remember_wet_checkpoint(&mut snapshots,2,&back,&overlay,reservoir,Some(&moisture));
+        assert_eq!(snapshots.iter().map(|c|c.count).collect::<Vec<_>>(),vec![2]);
+        let big=RgbaTiles::from_pixmap(&{
+            let mut p=Pixmap::new(1024,768).unwrap();
+            p.fill(tiny_skia::Color::from_rgba8(1,2,3,255));p
+        }).unwrap();
+        remember_wet_checkpoint(&mut snapshots,3,&big,&overlay,reservoir,None);
+        assert_eq!(snapshots.iter().map(|c|c.count).collect::<Vec<_>>(),vec![2]);
     }
     #[test]
     fn wet_rollback_reuses_nearest_valid_checkpoint_and_matches_pixels(){

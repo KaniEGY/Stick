@@ -51,6 +51,15 @@ jobs:
           STICK_GOOGLE_CLIENT_ID: ${{ vars.STICK_GOOGLE_CLIENT_ID }}
         run: cargo build --release
 
+      - name: Measure raster performance (development PR)
+        if: github.event_name == 'pull_request' && github.head_ref == 'feat/brush-engine-hokusai-procraft-security-20261206'
+        env:
+          STICK_BUILD_VERSION: ${{ steps.meta.outputs.version }}.${{ github.run_number }}
+        shell: pwsh
+        run: |
+          cargo test --release raster_perf -- --ignored --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Package Clean Folder
         shell: pwsh
         run: |
