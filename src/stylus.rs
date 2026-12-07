@@ -100,10 +100,36 @@ pub enum WinTabStatus {
 }
 
 #[cfg(windows)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct WinTabAxis {
+    pub min: i32,
+    pub max: i32,
+}
+#[cfg(windows)]
+#[derive(Debug,Default)]
+pub struct WinTabDevice {
+    pub index: u32,
+    pub rate_hz: Option<u32>,
+    pub packet_mask: Option<u32>,
+    pub pressure: Option<WinTabAxis>,
+    pub x: Option<WinTabAxis>,
+    pub y: Option<WinTabAxis>,
+    pub orientation: Option<bool>,
+    pub rotation: Option<bool>,
+}
+#[cfg(windows)]
+#[derive(Debug,Default)]
+pub struct WinTabCapabilities {
+    pub version: Option<u16>,
+    pub device_count: Option<u32>,
+    pub devices: Vec<WinTabDevice>,
+}
+#[cfg(windows)]
 #[derive(Default)]
 pub struct WinTabProbe {
     status: WinTabStatus,
-    pending: Option<std::sync::mpsc::Receiver<WinTabStatus>>,
+    pub capabilities: Option<WinTabCapabilities>,
+    pending: Option<std::sync::mpsc::Receiver<(WinTabStatus,Option<WinTabCapabilities>)>>,
 }
 
 #[cfg(windows)]
@@ -111,7 +137,9 @@ impl WinTabProbe {
     pub fn status(&mut self) -> WinTabStatus {
         if let Some(receiver) = &self.pending {
             match receiver.try_recv() {
-                Ok(status) => { self.status = status; self.pending = None; }
+                Ok((status,capabilities)) => {
+                    self.status = status; self.capabilities = capabilities; self.pending = None;
+                }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.status = WinTabStatus::WorkerFailed;
                     self.pending = None;
@@ -124,6 +152,7 @@ impl WinTabProbe {
 
     pub fn request(&mut self, ctx: &egui::Context) {
         if self.status() == WinTabStatus::Checking { return; }
+        self.capabilities = None;
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         match std::thread::Builder::new().name("stick-wintab-probe".into()).spawn(move || {
@@ -141,7 +170,7 @@ impl WinTabProbe {
 
 #[cfg(windows)]
 mod wintab_probe {
-    use super::WinTabStatus;
+    use super::{WinTabStatus,WinTabAxis,WinTabDevice,WinTabCapabilities};
     use std::ffi::c_void;
     use windows_sys::Win32::{
         Foundation::{FreeLibrary, HMODULE},
@@ -170,30 +199,126 @@ mod wintab_probe {
         else { WinTabStatus::InterfaceUnavailable }
     }
 
-    pub(super) fn detect() -> WinTabStatus {
+    type Query = unsafe extern "system" fn(u32,u32,*mut c_void)->u32;
+    const MAX_INFO_BYTES:usize=1024*1024;
+    const MAX_DEVICES:u32=16;
+    const WTI_INTERFACE:u32=1;
+    const WTI_DEVICES:u32=100;
+    const IFC_SPECVERSION:u32=2;
+    const IFC_NDEVICES:u32=4;
+    const DVC_PKTRATE:u32=5;
+    const DVC_PKTDATA:u32=6;
+    const DVC_X:u32=12;
+    const DVC_Y:u32=13;
+    const DVC_NPRESSURE:u32=15;
+    const DVC_ORIENTATION:u32=17;
+    const DVC_ROTATION:u32=18;
+
+    // Decode the documented fixed-width AXIS layout without unaligned reads.
+    fn axis(bytes:&[u8])->Option<WinTabAxis>{
+        if bytes.len()!=16{return None;}
+        let min=i32::from_le_bytes(bytes[0..4].try_into().ok()?);
+        let max=i32::from_le_bytes(bytes[4..8].try_into().ok()?);
+        (max>min).then_some(WinTabAxis{min,max})
+    }
+    fn u32_value(bytes:Option<Vec<u8>>)->Option<u32>{
+        Some(u32::from_le_bytes(bytes?.as_slice().try_into().ok()?))
+    }
+    fn u16_value(bytes:Option<Vec<u8>>)->Option<u16>{
+        Some(u16::from_le_bytes(bytes?.as_slice().try_into().ok()?))
+    }
+    fn axis_array(bytes:Option<Vec<u8>>)->Option<bool>{
+        let b=bytes?;
+        if b.len()!=48{return None;}
+        Some(b.chunks_exact(16).any(|part|axis(part).is_some()))
+    }
+    fn collect(mut read:impl FnMut(u32,u32,usize)->Option<Vec<u8>>)->WinTabCapabilities{
+        let version=u16_value(read(WTI_INTERFACE,IFC_SPECVERSION,2));
+        let device_count=u32_value(read(WTI_INTERFACE,IFC_NDEVICES,4));
+        let mut devices=Vec::new();
+        for index in 0..device_count.unwrap_or(0).min(MAX_DEVICES){
+            let category=WTI_DEVICES+index;
+            devices.push(WinTabDevice{
+                index,
+                rate_hz:u32_value(read(category,DVC_PKTRATE,4)).filter(|&v|v>0),
+                packet_mask:u32_value(read(category,DVC_PKTDATA,4)),
+                pressure:read(category,DVC_NPRESSURE,16).as_deref().and_then(axis)
+                    .filter(|a|a.min>=0),
+                x:read(category,DVC_X,16).as_deref().and_then(axis),
+                y:read(category,DVC_Y,16).as_deref().and_then(axis),
+                orientation:axis_array(read(category,DVC_ORIENTATION,48)),
+                rotation:axis_array(read(category,DVC_ROTATION,48)),
+            });
+        }
+        WinTabCapabilities{version,device_count,devices}
+    }
+
+    // WTInfo has no buffer length parameter. The trusted installed driver
+    // reports the largest category size; allocate an aligned buffer of that
+    // size and accept only the expected fixed-width result. A broken native
+    // driver can still violate its ABI, so this is not a sandbox.
+    fn read_info(query:Query,category:u32,index:u32,expected:usize)->Option<Vec<u8>>{
+        let largest=unsafe{query(0,0,std::ptr::null_mut())} as usize;
+        let required=unsafe{query(category,index,std::ptr::null_mut())} as usize;
+        if required!=expected||largest<required||largest>MAX_INFO_BYTES{return None;}
+        let mut buffer=vec![0u32;largest.div_ceil(4)];
+        let written=unsafe{query(category,index,buffer.as_mut_ptr().cast())} as usize;
+        if written!=expected{return None;}
+        let bytes=unsafe{std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(),expected)};
+        Some(bytes.to_vec())
+    }
+
+    pub(super) fn detect() -> (WinTabStatus,Option<WinTabCapabilities>) {
         let name: Vec<u16> = "Wintab32.dll".encode_utf16().chain(Some(0)).collect();
         let handle = unsafe {
             LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
         };
-        if handle.is_null() { return WinTabStatus::LibraryUnavailable; }
+        if handle.is_null() { return (WinTabStatus::LibraryUnavailable,None); }
         let module = Module(handle);
-        classify(
+        let status=classify(
             |name| unsafe { GetProcAddress(module.0, name.as_ptr()).is_some() },
             || {
                 let Some(raw) = (unsafe { GetProcAddress(module.0, b"WTInfoA\0".as_ptr()) })
                     else { return false; };
                 // WinTab reference: UINT WINAPI WTInfoA(UINT, UINT, LPVOID).
                 // WTInfoA(0, 0, NULL) queries availability without writing a buffer.
-                let query: unsafe extern "system" fn(u32, u32, *mut c_void) -> u32 =
-                    unsafe { std::mem::transmute(raw) };
+                let query: Query = unsafe { std::mem::transmute(raw) };
                 unsafe { query(0, 0, std::ptr::null_mut()) != 0 }
             },
-        )
+        );
+        if status!=WinTabStatus::InterfaceAvailable{return (status,None);}
+        let Some(raw)=(unsafe{GetProcAddress(module.0,b"WTInfoA\0".as_ptr())})
+            else{return (WinTabStatus::MissingExports,None);};
+        let query:Query=unsafe{std::mem::transmute(raw)};
+        (status,Some(collect(|cat,idx,size|read_info(query,cat,idx,size))))
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn capability_ranges_reject_truncated_or_degenerate_axes(){
+            let mut raw=vec![0u8;16];
+            raw[4..8].copy_from_slice(&8191i32.to_le_bytes());
+            assert_eq!(axis(&raw),Some(WinTabAxis{min:0,max:8191}));
+            assert!(axis(&raw[..15]).is_none());
+            assert!(axis(&[0;16]).is_none());
+            assert_eq!(axis_array(Some(vec![0;48])),Some(false));
+            assert_eq!(axis_array(None),None);
+        }
+        #[test]
+        fn capability_collection_preserves_missing_and_bounds_device_count(){
+            let result=collect(|cat,idx,_|{
+                if (cat,idx)==(WTI_INTERFACE,IFC_NDEVICES){
+                    Some(u32::MAX.to_le_bytes().to_vec())
+                }else{None}
+            });
+            assert_eq!(result.device_count,Some(u32::MAX));
+            assert_eq!(result.devices.len(),MAX_DEVICES as usize);
+            assert!(result.devices[0].pressure.is_none());
+            assert!(result.devices[0].rate_hz.is_none());
+            assert!(result.version.is_none());
+        }
         #[test]
         fn missing_exports_never_call_driver_query() {
             assert_eq!(classify(|name| name != b"WTClose\0", || panic!("must not query")),

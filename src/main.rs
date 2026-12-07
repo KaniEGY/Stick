@@ -9282,6 +9282,34 @@ impl eframe::App for StickApp {
                         WinTabStatus::WorkerFailed=>tr(lang,"WinTab diagnostic could not complete","تعذر إكمال فحص WinTab"),
                     };
                     ui.small(status_text);
+                    if let Some(caps)=&self.native_pen.wintab.capabilities{
+                        if let Some(v)=caps.version{
+                            ui.small(format!("WinTab API {}.{}",v>>8,v&255));
+                        }
+                        if let Some(count)=caps.device_count{
+                            ui.small(format!("{}: {}",tr(lang,"Reported devices","الأجهزة المُبلغ عنها"),count));
+                            if count as usize>caps.devices.len(){
+                                ui.small(tr(lang,"Device list limited to 16 entries","عرض أول 16 جهاز فقط"));
+                            }
+                        }
+                        for dev in &caps.devices{
+                            egui::CollapsingHeader::new(format!("{} {}",tr(lang,"WinTab device","جهاز WinTab"),dev.index+1))
+                                .id_salt(("wintab_device",dev.index)).show(ui,|ui|{
+                                let range=|a:Option<stylus::WinTabAxis>|a.map(|a|format!("{} .. {}",a.min,a.max)).unwrap_or_else(||"—".into());
+                                ui.small(format!("{}: {}",tr(lang,"Tip pressure range","نطاق ضغط السن"),range(dev.pressure)));
+                                ui.small(format!("X: {} · Y: {}",range(dev.x),range(dev.y)));
+                                ui.small(format!("{}: {}",tr(lang,"Max report rate (Hz)","أقصى معدل إرسال (هرتز)"),dev.rate_hz.map(|v|v.to_string()).unwrap_or_else(||"—".into())));
+                                if let Some(mask)=dev.packet_mask{ui.small(format!("Packet mask: 0x{mask:08X}"));}
+                                let availability=|a:Option<bool>|match a{
+                                    Some(true)=>tr(lang,"Range reported","النطاق مُبلغ عنه"),
+                                    Some(false)=>tr(lang,"No valid range","لا يوجد نطاق صالح"),
+                                    None=>tr(lang,"Unknown","غير معروف"),
+                                };
+                                ui.small(format!("{}: {}",tr(lang,"Orientation","الاتجاه"),availability(dev.orientation)));
+                                ui.small(format!("{}: {}",tr(lang,"Rotation","الدوران"),availability(dev.rotation)));
+                            });
+                        }
+                    }
                     ui.small(tr(lang,"Detection only; no WinTab context is opened. Windows Ink and mouse input are unchanged.",
                         "فحص فقط؛ لا يتم فتح سياق WinTab. إدخال Windows Ink والماوس بدون تغيير."));
                 }
