@@ -5,6 +5,10 @@
 use std::{collections::BTreeMap,sync::Arc};
 
 const TILE:u32=128;
+fn rect_area(r:(u32,u32,u32,u32))->u64{u64::from(r.2-r.0)*u64::from(r.3-r.1)}
+fn rect_union(a:(u32,u32,u32,u32),b:(u32,u32,u32,u32))->(u32,u32,u32,u32){
+    (a.0.min(b.0),a.1.min(b.1),a.2.max(b.2),a.3.max(b.3))
+}
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct DirtyRect{
@@ -207,21 +211,56 @@ impl RgbaTiles{
         }
         bounds
     }
-    /// Prefer disjoint dirty rectangles for distant edits. Bound the
-    /// number of GPU updates and fall back to their union for dense edits.
+    /// Spatially group dirty rectangles instead of reverting to an entire
+    /// canvas upload when the number of touched tiles exceeds the limit.
+    /// Every returned rectangle covers its source edits, including clears.
+    /// Groups use disjoint tile-aligned bins, so uploads cannot overlap.
     pub(crate) fn pending_upload_regions(&self)->Vec<(u32,u32,u32,u32)>{
+        const MAX_REGIONS:usize=32;
         let Some(union)=self.pending_bounds() else{return Vec::new();};
-        let mut regions=Vec::new();
         let mut area=0u64;
-        for (&(tx,ty),tile) in &self.plane.tiles{
-            let Some(r)=tile.pending else{continue;};
-            if regions.len()==32{return vec![union];}
-            area+=u64::from(r.right-r.left)*u64::from(r.bottom-r.top);
-            let (x,y)=(tx*TILE,ty*TILE);
-            regions.push((x+r.left,y+r.top,x+r.right,y+r.bottom));
+        for tile in self.plane.tiles.values(){
+            if let Some(r)=tile.pending{
+                area=area.saturating_add(u64::from(r.right-r.left)*u64::from(r.bottom-r.top));
+            }
         }
-        let union_area=u64::from(union.2-union.0)*u64::from(union.3-union.1);
-        if union_area<=area.saturating_mul(2){vec![union]}else{regions}
+        if rect_area(union)<=area.saturating_mul(2){return vec![union];}
+        // Keep at most MAX_REGIONS bins in memory. Increase the bin size
+        // geometrically until all dirty tiles fit. For the first fitting
+        // scale, consider horizontal and vertical alternatives as well.
+        let mut scale=1u32;
+        loop{
+            let mut best:Option<(u64,Vec<(u32,u32,u32,u32)>)>=None;
+            let half=(scale/2).max(1);
+            for (sx,sy) in [(scale,scale),(scale,half),(half,scale)]{
+                let mut bins:BTreeMap<(u32,u32),(u32,u32,u32,u32)>=BTreeMap::new();
+                let mut fits=true;
+                for (&(tx,ty),tile) in &self.plane.tiles{
+                    let Some(r)=tile.pending else{continue;};
+                    let (x,y)=(tx*TILE,ty*TILE);
+                    let next=(x+r.left,y+r.top,x+r.right,y+r.bottom);
+                    let key=(tx/sx,ty/sy);
+                    if let Some(old)=bins.get_mut(&key){
+                        *old=rect_union(*old,next);
+                    }else{
+                        if bins.len()==MAX_REGIONS{fits=false;break;}
+                        bins.insert(key,next);
+                    }
+                }
+                if fits{
+                    let cost=bins.values().map(|&r|rect_area(r)).sum::<u64>();
+                    if best.as_ref().is_none_or(|(old,_)|cost<*old){
+                        best=Some((cost,bins.into_values().collect()));
+                    }
+                }
+                if scale==1{break;}
+            }
+            if let Some((_,regions))=best{return regions;}
+            // A single bin eventually covers the entire u32 coordinate
+            // domain (tile indices have at most 25 bits).
+            if scale>=1<<25{return vec![union];}
+            scale*=2;
+        }
     }
     /// Acknowledge changes only when the caller already owns an exact
     /// matching dense baseline. Full reconstruction bounds remain intact.
@@ -342,7 +381,48 @@ mod tests{
         assert_eq!(p.pending_upload_regions(),vec![(0,0,1,1)]);
         let mut many=RgbaTiles::new(128*40,128).unwrap();
         for i in 0..33{many.replace(i*128,[1,1,1,1]).unwrap();}
-        assert_eq!(many.pending_upload_regions(),vec![(0,0,4097,1)]);
+        let regions=many.pending_upload_regions();
+        assert_eq!(regions.len(),17);
+        assert!(regions.iter().map(|&r|rect_area(r)).sum::<u64>()<4097);
+        for i in 0..33u32{assert!(regions.iter().any(|&(l,t,r,b)|l<=i*128&&i*128<r&&t==0&&b==1));}
+    }
+    // The same deterministic dirty geometry as the performance workload,
+    // without spending time drawing every covered cell.
+    fn sparse_workload_geometry(w:u32,h:u32)->RgbaTiles{
+        let mut p=RgbaTiles::new(w,h).unwrap();
+        for j in 0..256u32{
+            let x=(j*31)%(w-32);let y=(j*17)%(h-32);
+            // Mark the corners of each intersection with a tile; this
+            // produces exactly the same pending rectangles as full writes.
+            for ty in y/TILE..=(y+31)/TILE{for tx in x/TILE..=(x+31)/TILE{
+                let l=x.max(tx*TILE);let t=y.max(ty*TILE);
+                let r=(x+31).min(tx*TILE+TILE-1);let b=(y+31).min(ty*TILE+TILE-1);
+                for (px,py) in [(l,t),(r,b)]{
+                    p.replace((py*w+px) as usize,[1,1,1,255]).unwrap();
+                }
+            }}
+        }
+        p
+    }
+    #[test]
+    fn spatial_upload_plan_covers_dirty_tiles_without_large_canvas_fallback(){
+        for (w,h) in [(3840,2160),(7680,4320)]{
+            let p=sparse_workload_geometry(w,h);
+            let regions=p.pending_upload_regions();
+            assert!((2..=32).contains(&regions.len()));
+            let union=p.pending_bounds().unwrap();
+            let area=regions.iter().map(|&r|rect_area(r)).sum::<u64>();
+            assert!(area<rect_area(union)/2,"{}x{} planned area {}",w,h,area);
+            assert_eq!(regions,p.pending_upload_regions());
+            for (&(tx,ty),tile) in &p.plane.tiles{
+                let Some(r)=tile.pending else{continue;};
+                let (x,y)=(tx*TILE,ty*TILE);
+                assert!(regions.iter().any(|&(l,t,rr,b)|l<=x+r.left&&t<=y+r.top&&rr>=x+r.right&&b>=y+r.bottom));
+            }
+            for (i,&a) in regions.iter().enumerate(){for &b in &regions[i+1..]{
+                assert!(a.2<=b.0||b.2<=a.0||a.3<=b.1||b.3<=a.1);
+            }}
+        }
     }
     // Opt-in release-mode benchmark: sparse logical 1080p, 4K and 8K.
     // Do not assert elapsed time on shared CI hardware.
@@ -365,11 +445,14 @@ mod tests{
                 }
                 let elapsed=start.elapsed();
                 let payload=p.allocated_payload_bytes();
+                let plan_start=Instant::now();
                 let regions=p.pending_upload_regions();
+                let plan_elapsed=plan_start.elapsed();
+                let old_union=p.pending_bounds().map_or(0,|r|rect_area(r)*4);
                 let upload:u64=regions.iter().map(|&(l,t,r,b)|u64::from(r-l)*u64::from(b-t)*4).sum();
                 black_box(p.pixel_xy(w-1,h-1));
                 samples.push(elapsed.as_secs_f64()*1000.);
-                eprintln!("raster_perf tile {}x{}: {:.3}ms, {} logical payload bytes, {} upload bytes, {} regions",w,h,elapsed.as_secs_f64()*1000.,payload,upload,regions.len());
+                eprintln!("raster_perf tile {}x{}: {:.3}ms, {} logical payload bytes, {} upload bytes, {} regions, plan {:.3}ms, full dirty union {} bytes",w,h,elapsed.as_secs_f64()*1000.,payload,upload,regions.len(),plan_elapsed.as_secs_f64()*1000.,old_union);
             }
             samples.sort_by(|a,b|a.total_cmp(b));
             eprintln!("raster_perf tile {}x{} median {:.3}ms",w,h,samples[2]);
