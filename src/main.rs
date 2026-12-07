@@ -23,6 +23,8 @@ mod selection_tools;
 mod pixel_selection;
 mod raster_patch;
 mod raster_tiles;
+#[cfg(test)]
+mod gpu_brush_compute;
 mod layer_ops;
 mod canvas_sizes;
 mod canvas_appearance;
