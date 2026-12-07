@@ -162,6 +162,20 @@ impl RgbaTiles{
         }
         Ok(())
     }
+    /// Canvas-space union of pending dirty rectangles, half-open.
+    pub(crate) fn pending_bounds(&self)->Option<(u32,u32,u32,u32)>{
+        let mut bounds:Option<(u32,u32,u32,u32)>=None;
+        for (&(tx,ty),tile) in &self.plane.tiles{
+            let Some(r)=tile.pending else{continue;};
+            let (x,y)=(tx*TILE,ty*TILE);
+            let next=(x+r.left,y+r.top,x+r.right,y+r.bottom);
+            bounds=Some(match bounds{
+                Some((l,t,r,b))=>(l.min(next.0),t.min(next.1),r.max(next.2),b.max(next.3)),
+                None=>next,
+            });
+        }
+        bounds
+    }
     /// Acknowledge changes only when the caller already owns an exact
     /// matching dense baseline. Full reconstruction bounds remain intact.
     pub(crate) fn acknowledge(&mut self){
@@ -213,10 +227,12 @@ mod tests{
         let snapshot=tiled.clone();
         tiled.replace(0,[0;4]).unwrap();
         tiled.replace(128,[0,30,0,255]).unwrap();
+        assert_eq!(tiled.pending_bounds(),Some((0,0,129,1)));
         assert!(tiled.sync_pending(&mut tiny_skia::Pixmap::new(1,1).unwrap()).is_err());
         assert!(tiled.plane.tiles.values().any(|t|t.pending.is_some()));
         tiled.sync_pending(&mut dense).unwrap();
         assert!(tiled.plane.tiles.values().all(|t|t.pending.is_none()));
+        assert_eq!(tiled.pending_bounds(),None);
         assert_eq!(&dense.data()[..4],&[0;4]);
         assert_eq!(&dense.data()[512..516],&[0,30,0,255]);
         assert_eq!(tiled.to_pixmap().unwrap().data(),dense.data());

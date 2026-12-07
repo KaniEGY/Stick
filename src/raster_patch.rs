@@ -305,6 +305,19 @@ pub(crate) fn displace_composited_strokes(strokes:&[Stroke],gestures:&[Stroke],w
     let mut work=0u64;
     let mut changed=false;
     for stroke in gestures{
+        changed|=apply_displacement_gesture(&mut image,stroke,mask,settings,0,&mut work,DISPLACE_WORK)?;
+    }
+    if !changed{return Ok(None);}
+    image.sync_pending(&mut dense)?;
+    Ok(Some(encode_replacement(&dense)?))
+}
+
+// Shared by authoritative commit and live preview. A segment has no
+// dependence on later points, so exact prefix extension can resume.
+fn apply_displacement_gesture(image:&mut TileImage,stroke:&Stroke,mask:Option<&SelectionMask>,
+    settings:crate::custom_brush::SmudgeSettings,start_segment:usize,work:&mut u64,limit:u64)->Result<bool,String>{
+    let (w,h)=(image.width(),image.height());
+    let mut changed=false;
         if stroke.is_vector||!stroke.base_width.is_finite()||!stroke.opacity.is_finite()||
             stroke.points.len()>20_000||stroke.points.iter().any(|p|!p.x.is_finite()||!p.y.is_finite()||
                 !p.pressure.is_finite()||p.x<0.||p.y<0.||p.x>w as f32||p.y>h as f32){
@@ -313,8 +326,8 @@ pub(crate) fn displace_composited_strokes(strokes:&[Stroke],gestures:&[Stroke],w
         let radius=(stroke.base_width.abs()*0.5).clamp(1.,64.);
         let spacing=(radius*0.5).clamp(0.5,4.);
         let strength=(settings.pickup*settings.mix*stroke.opacity.clamp(0.,1.)).clamp(0.,1.);
-        if strength<=0.{continue;}
-        for pair in stroke.points.windows(2){
+        if strength<=0.{return Ok(false);}
+        for pair in stroke.points.windows(2).skip(start_segment){
             let (a,b)=(&pair[0],&pair[1]);
             let (dx,dy)=(b.x-a.x,b.y-a.y);
             let dist=dx.hypot(dy);
@@ -325,13 +338,106 @@ pub(crate) fn displace_composited_strokes(strokes:&[Stroke],gestures:&[Stroke],w
             for j in 1..=steps{
                 let f=j as f32/steps as f32;
                 let pressure=if settings.pressure_pickup{(a.pressure+(b.pressure-a.pressure)*f).clamp(0.,1.)}else{1.};
-                changed|=displace_dab(&mut image,(a.x+dx*f,a.y+dy*f),delta,radius,strength*pressure,mask,&mut work)?;
+                changed|=displace_dab(image,(a.x+dx*f,a.y+dy*f),delta,radius,strength*pressure,mask,work)?;
+                if *work>limit{return Err("Displacement exceeds live work budget".into());}
             }
         }
+    Ok(changed)
+}
+
+const LIVE_DISPLACE_PIXELS:u64=2*1024*1024;
+const LIVE_DISPLACE_WORK:u64=1024*1024;
+type DirtyBounds=(u32,u32,u32,u32);
+
+#[derive(Default)]
+pub(crate) struct DisplacementPreviewCache{
+    entry:Option<DisplacementPreviewEntry>,
+    blocked:bool,
+}
+struct DisplacementPreviewEntry{
+    context:(usize,usize),history:Vec<Stroke>,gesture:Stroke,
+    mask:Option<SelectionMask>,settings:crate::custom_brush::SmudgeSettings,
+    image:TileImage,dense:Pixmap,work:u64,
+    texture:Option<egui::TextureHandle>,
+    #[cfg(test)]
+    reused_segments:usize,
+}
+impl DisplacementPreviewCache{
+    pub(crate) fn clear(&mut self){self.entry=None;self.blocked=false;}
+    fn render(&mut self,context:(usize,usize),history:&[Stroke],gesture:&Stroke,w:u32,h:u32,
+        mask:Option<&SelectionMask>,settings:crate::custom_brush::SmudgeSettings)
+        ->Result<(&mut DisplacementPreviewEntry,Option<DirtyBounds>),String>{
+        if w==0||h==0||w>4096||h>4096||u64::from(w)*u64::from(h)>LIVE_DISPLACE_PIXELS||
+            gesture.points.len()>256||history.len()>32{
+            return Err("Displacement preview exceeds canvas or input budget".into());
+        }
+        let mut encoded=0usize;let mut pixels=0u64;
+        for s in history{
+            encoded=encoded.saturating_add(s.brush_texture_id.as_ref().map_or(0,|id|id.len()));
+            pixels=pixels.saturating_add(preview_patch_pixels(s).ok_or("Unsupported live raster patch")?);
+        }
+        if encoded>2*1024*1024||pixels>4*1024*1024{
+            return Err("Displacement preview exceeds history budget".into());
+        }
+        let mut start=0;
+        let candidate=self.entry.take().filter(|e|{
+            e.context==context&&e.history==history&&e.mask.as_ref()==mask&&e.settings==settings&&
+            (e.dense.width(),e.dense.height())==(w,h)&&
+            gesture.points.starts_with(&e.gesture.points)&&{
+                let mut old=e.gesture.clone();old.points.clear();
+                let mut new=gesture.clone();new.points.clear();
+                old==new
+            }
+        });
+        let mut entry=if let Some(e)=candidate{
+            start=e.gesture.points.len().saturating_sub(1);
+            e
+        }else{
+            let dense=replacement_baseline(history,w,h)?;
+            let mut image=TileImage::from_pixmap(&dense)?;
+            image.acknowledge();
+            DisplacementPreviewEntry{context,history:history.to_vec(),gesture:gesture.clone(),
+                mask:mask.cloned(),settings,image,dense,work:0,texture:None,
+                #[cfg(test)] reused_segments:0}
+        };
+        apply_displacement_gesture(&mut entry.image,gesture,mask,settings,start,&mut entry.work,LIVE_DISPLACE_WORK)?;
+        let dirty=entry.image.pending_bounds();
+        entry.image.sync_pending(&mut entry.dense)?;
+        entry.gesture=gesture.clone();
+        #[cfg(test)]{entry.reused_segments=start;}
+        self.entry=Some(entry);
+        Ok((self.entry.as_mut().ok_or("Missing displacement preview")?,dirty))
     }
-    if !changed{return Ok(None);}
-    image.sync_pending(&mut dense)?;
-    Ok(Some(encode_replacement(&dense)?))
+    // One texture for one contact. On failure suppress the preview for
+    // the remaining contact, rather than replaying an expensive failure.
+    pub(crate) fn texture(&mut self,ctx:&egui::Context,context:(usize,usize),history:&[Stroke],
+        gesture:&Stroke,w:u32,h:u32,mask:Option<&SelectionMask>,
+        settings:crate::custom_brush::SmudgeSettings)->Option<egui::TextureHandle>{
+        if self.blocked{return None;}
+        match self.render(context,history,gesture,w,h,mask,settings){
+            Ok((entry,dirty))=>{
+                if let Some(tex)=entry.texture.as_mut(){
+                    if let Some((l,t,r,b))=dirty{
+                        tex.set_partial([l as usize,t as usize],pixmap_region_image(&entry.dense,(l,t,r,b)),egui::TextureOptions::LINEAR);
+                    }
+                }else{
+                    entry.texture=Some(ctx.load_texture("stick displacement contact",
+                        pixmap_region_image(&entry.dense,(0,0,w,h)),egui::TextureOptions::LINEAR));
+                }
+                entry.texture.clone()
+            }
+            Err(_)=>{self.entry=None;self.blocked=true;None}
+        }
+    }
+}
+fn pixmap_region_image(p:&Pixmap,bounds:DirtyBounds)->egui::ColorImage{
+    let (l,t,r,b)=bounds;
+    let mut rgba=Vec::with_capacity((r-l) as usize*(b-t) as usize*4);
+    for y in t..b{for x in l..r{
+        let px=p.pixels()[y as usize*p.width() as usize+x as usize].demultiply();
+        rgba.extend_from_slice(&[px.red(),px.green(),px.blue(),px.alpha()]);
+    }}
+    egui::ColorImage::from_rgba_unmultiplied([(r-l) as usize,(b-t) as usize],&rgba)
 }
 
 pub fn preview<F:Fn(egui::Pos2)->egui::Pos2>(painter:&egui::Painter,s:&Stroke,opacity:f32,ox:f32,oy:f32,to_screen:&F) {
@@ -526,6 +632,39 @@ mod tests {
         assert_eq!(img.to_pixmap().unwrap().data(),before.data());
         let mut work=DISPLACE_WORK;
         assert!(displace_dab(&mut img,(128.5,1.5),(1.,0.),1.,1.,None,&mut work).is_err());
+    }
+    #[test]
+    fn displacement_preview_prefix_tail_and_context_match_commit(){
+        let mut src=Pixmap::new(260,6).unwrap();
+        src.data_mut()[(260+127)*4..(260+128)*4].copy_from_slice(&[100,30,0,128]);
+        src.data_mut()[(260+250)*4..(260+251)*4].copy_from_slice(&[20,30,40,255]);
+        let history=vec![from_pixmap_tiled(&src,(0,0)).unwrap()];
+        let mut gesture=history[0].clone();
+        gesture.base_width=6.;
+        let pt=|x|StrokePoint{pen:None,x,y:1.5,pressure:1.};
+        gesture.points=vec![pt(127.5),pt(128.5)];
+        let settings=crate::custom_brush::SmudgeSettings{pickup:1.,mix:1.,..Default::default()};
+        let mut cache=DisplacementPreviewCache::default();
+        for (context,tail,reused) in [((0,1),129.5,0),((0,1),130.5,2),((1,1),131.5,0)]{
+            gesture.points.push(pt(tail));
+            let (entry,dirty)=cache.render(context,&history,&gesture,260,6,None,settings).unwrap();
+            assert_eq!(entry.reused_segments,reused);
+            if reused==0{assert!(dirty.is_some());}
+            let result=displace_composited_strokes(&history,&[gesture.clone()],260,6,None,settings).unwrap().unwrap();
+            let mut expected=Pixmap::new(260,6).unwrap();
+            for s in &result{render(&mut expected,s,Transform::identity());}
+            assert_eq!(entry.dense.data(),expected.data());
+        }
+        gesture.points[1]=pt(126.5);
+        let (entry,_)=cache.render((1,1),&history,&gesture,260,6,None,settings).unwrap();
+        assert_eq!(entry.reused_segments,0);
+        let result=displace_composited_strokes(&history,&[gesture.clone()],260,6,None,settings).unwrap().unwrap();
+        let mut expected=Pixmap::new(260,6).unwrap();
+        for s in &result{render(&mut expected,s,Transform::identity());}
+        assert_eq!(entry.dense.data(),expected.data());
+        let (_,dirty)=cache.render((1,1),&history,&gesture,260,6,None,settings).unwrap();
+        assert!(dirty.is_none());
+        cache.clear();assert!(cache.entry.is_none());
     }
     #[test]
     fn displacement_transaction_preserves_original_and_replays_exactly(){

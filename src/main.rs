@@ -2257,6 +2257,7 @@ struct StickApp {
     allow_close: bool,
     current_stroke: Option<Stroke>,
     wet_preview_cache:custom_brush::WetPreviewCache,
+    displacement_preview_cache:raster_patch::DisplacementPreviewCache,
     stylus_tracker: TouchPressureTracker,
     native_pen:stylus::NativePenMonitor,
     texture_cache: HashMap<String, egui::TextureHandle>,
@@ -2500,6 +2501,7 @@ impl StickApp {
             allow_close: false,
             current_stroke: None,
             wet_preview_cache:Default::default(),
+            displacement_preview_cache:Default::default(),
             stylus_tracker: TouchPressureTracker::default(),
             native_pen:Default::default(),
             texture_cache: HashMap::new(),
@@ -4495,6 +4497,7 @@ impl StickApp {
         }
         self.save_undo_state();
         self.wet_preview_cache.clear();
+        self.displacement_preview_cache.clear();
         let vector = self.active_tool_ui == ActiveToolUI::VectorPen;
         self.current_stroke = Some(Stroke {
             points: vec![point], color: self.brush_color, fill_color: None, is_vector: vector,
@@ -4512,6 +4515,7 @@ impl StickApp {
         self.stabilized_cursor = None;
         self.frame_velocity.reset();
         self.wet_preview_cache.clear();
+        self.displacement_preview_cache.clear();
         let Some(mut stroke) = self.current_stroke.take() else { return };
         if let (Some(raw), Some(last)) = (endpoint.filter(|_| !stroke.is_vector), stroke.points.last()) {
             let end = self.snap_drawing_point(egui::pos2(last.x, last.y), raw);
@@ -5313,6 +5317,7 @@ impl StickApp {
         self.advanced_selected_cels.clear();
         self.timeline_cel_drag = None;
         self.current_stroke = None;
+        self.displacement_preview_cache.clear();
         self.shape_drag_start = None;
         self.shape_drag_current = None;
         self.selected_audio_idx = None;
@@ -12794,6 +12799,24 @@ impl eframe::App for StickApp {
                 .saturating_mul(u64::from(self.project.height.max(1))).saturating_mul(4);
             let preview_slots = ((64 * 1024 * 1024u64) / preview_bytes.max(1)).min(8) as usize;
             let mut used_layer_previews = Vec::new();
+            // Replacement-aware preview is drawn at the active layer's normal
+            // stack position, never over its original pixels.
+            let displacement_texture=if let Some(stroke)=self.current_stroke.as_ref(){
+                if let Some(settings)=custom_brush::displacement_for_stroke(stroke){
+                    let context=self.selection_context();
+                    if matches!(self.symmetry_mode,SymmetryMode::Off)&&self.editing_symbol_name.is_none()&&
+                        !self.is_active_layer_locked()&&(self.pixel_selection.is_none()||self.pixel_selection_context==Some(context)){
+                        self.project.layers.get(self.active_layer_idx).and_then(|layer|{
+                            if !layer.visible||layer.is_guide||layer.is_pose_rig||layer.background.is_some()||layer.effect!=LayerEffectPreset::None{return None;}
+                            let frame=layer.keyframes.get(&self.current_frame)?;
+                            if !frame.media_items.is_empty()||!frame.text_items.is_empty()||!frame.symbol_instances.is_empty()||
+                                frame.motion_tween||frame.tween_mode!=crate::project::TweenMode::None{return None;}
+                            self.displacement_preview_cache.texture(ctx,(self.active_layer_idx,self.current_frame),&frame.strokes,stroke,
+                                self.project.width,self.project.height,self.pixel_selection.as_ref(),settings)
+                        })
+                    }else{self.displacement_preview_cache.clear();None}
+                }else{self.displacement_preview_cache.clear();None}
+            }else{self.displacement_preview_cache.clear();None};
             for (layer_index,layer) in self.project.layers.iter().enumerate().rev() {
                 if layer.is_perspective_guide() {continue;}
                 if layer.is_pose_rig {
@@ -12811,7 +12834,17 @@ impl eframe::App for StickApp {
                     // Export applies layer opacity once after painting its artwork.
                     // Match that group-opacity behavior on the canvas too.
                     let mut group_preview = false;
-                    if !layer.is_guide && l_op < 1.0 && used_layer_previews.len() < preview_slots
+                    if let Some(texture)=displacement_texture.as_ref().filter(|_|layer_index==self.active_layer_idx){
+                        group_preview=true;
+                        let mut mesh=egui::Mesh::with_texture(texture.id());
+                        let tint=egui::Color32::from_white_alpha((l_op*255.).round() as u8);
+                        for (x,y,u,v) in [(0.,0.,0.,0.),(stage_w,0.,1.,0.),(stage_w,stage_h,1.,1.),(0.,stage_h,0.,1.)]{
+                            mesh.vertices.push(egui::epaint::Vertex{pos:to_screen(egui::pos2(x,y)),uv:egui::pos2(u,v),color:tint});
+                        }
+                        mesh.indices.extend_from_slice(&[0,1,2,0,2,3]);
+                        paper_painter.add(egui::Shape::mesh(mesh));
+                    }
+                    if !group_preview && !layer.is_guide && l_op < 1.0 && used_layer_previews.len() < preview_slots
                         && self.project.width <= 4096 && self.project.height <= 4096
                         && (layer.background.is_some() || !(fd.media_items.is_empty() && fd.strokes.is_empty()
                             && fd.text_items.is_empty() && fd.symbol_instances.is_empty())) {
