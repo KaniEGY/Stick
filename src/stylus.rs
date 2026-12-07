@@ -186,6 +186,9 @@ pub struct WinTabTest{
     pub state:WinTabTestState,
     pub latest:Option<wintab_probe::Packet>,
     pub normalized:Option<wintab_probe::NormalizedPacket>,
+    pub position:Option<wintab_probe::WindowPosition>,
+    pub matched_batches:u64,
+    pub unmatched_batches:u64,
     pub packets:u64,
 }
 #[cfg(windows)]
@@ -193,7 +196,8 @@ impl WinTabTest{
     pub fn start(&mut self,frame:&eframe::Frame){
         use raw_window_handle::{HasWindowHandle,RawWindowHandle};
         if self.session.is_some(){return;}
-        self.latest=None;self.normalized=None;self.packets=0;
+        self.latest=None;self.normalized=None;self.position=None;
+        self.matched_batches=0;self.unmatched_batches=0;self.packets=0;
         let hwnd=frame.window_handle().ok().and_then(|h|match h.as_raw(){
             RawWindowHandle::Win32(win)=>Some(win.hwnd.get() as usize),_=>None,
         });
@@ -202,6 +206,7 @@ impl WinTabTest{
     }
     pub fn stop(&mut self){
         if self.session.take().is_some(){self.state=WinTabTestState::Finished;}
+        self.position=None;
     }
     pub fn update(&mut self,ctx:&egui::Context){
         let Some(session)=self.session.as_mut() else{return;};
@@ -211,14 +216,22 @@ impl WinTabTest{
         match session.poll(){
             Ok((count,packet,normalized))=>{
                 self.packets=self.packets.saturating_add(count as u64);
+                self.position=None;
                 if let Some(packet)=packet{
                     self.latest=Some(packet);
                     self.normalized=normalized;
+                    self.position=session.window_position(packet,ctx.pixels_per_point());
+                    if self.position.is_some_and(|p|p.matches_cursor){
+                        self.matched_batches=self.matched_batches.saturating_add(1);
+                    }else{
+                        self.unmatched_batches=self.unmatched_batches.saturating_add(1);
+                    }
                 }
                 ctx.request_repaint_after(Duration::from_millis(16));
             }
             Err(())=>{
                 self.session=None;
+                self.position=None;
                 self.state=WinTabTestState::Failed;
             }
         }
@@ -229,9 +242,10 @@ mod wintab_probe {
     use super::{WinTabStatus,WinTabAxis,WinTabDevice,WinTabCapabilities};
     use std::ffi::c_void;
     use windows_sys::Win32::{
-        Foundation::{FreeLibrary, HMODULE, HWND},
+        Foundation::{FreeLibrary, HMODULE, HWND, POINT, RECT},
+        Graphics::Gdi::ScreenToClient,
         System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
-        UI::WindowsAndMessaging::GetForegroundWindow,
+        UI::WindowsAndMessaging::{GetForegroundWindow,GetCursorPos,GetClientRect},
     };
 
     // Only search the Windows system directory, never the project's current
@@ -386,6 +400,28 @@ mod wintab_probe {
     #[derive(Clone,Copy,Debug,PartialEq,Eq)]
     struct Mapping{
         device:u32, origin:[i32;2], extent:[i32;2], pressure:Option<WinTabAxis>,
+        system_mode:i32,system_origin:[i32;2],system_extent:[i32;2],
+    }
+    /// A diagnostic correspondence, not proof of pen contact or identity.
+    #[derive(Clone,Copy,Debug)]
+    pub struct WindowPosition{
+        pub client_points:[f32;2],
+        pub distance_points:f32,
+        pub matches_cursor:bool,
+    }
+    fn compare_client(packet:[i32;2],cursor:[i32;2],size:[i32;2],scale:f32)->Option<WindowPosition>{
+        if !scale.is_finite()||scale<=0.0||size.iter().any(|&v|v<=0){return None;}
+        if (0..2).any(|i|packet[i]<0||packet[i]>=size[i]||cursor[i]<0||cursor[i]>=size[i]){
+            return None;
+        }
+        let xy=packet.map(|v|v as f64/f64::from(scale));
+        let dx=(f64::from(packet[0])-f64::from(cursor[0]))/f64::from(scale);
+        let dy=(f64::from(packet[1])-f64::from(cursor[1]))/f64::from(scale);
+        let distance=dx.hypot(dy);
+        if xy.iter().any(|v|!v.is_finite()||*v>f64::from(f32::MAX))||
+            !distance.is_finite()||distance>f64::from(f32::MAX){return None;}
+        Some(WindowPosition{client_points:xy.map(|v|v as f32),
+            distance_points:distance as f32,matches_cursor:distance<=16.0})
     }
     #[derive(Clone,Copy,Debug,PartialEq)]
     pub struct NormalizedPacket{
@@ -400,7 +436,8 @@ mod wintab_probe {
     impl Mapping{
         fn from_context(lc:&LogContext,pressure:Option<WinTabAxis>)->Self{
             Self{device:lc.device,origin:[lc.out_origin[0],lc.out_origin[1]],
-                extent:[lc.out_extent[0],lc.out_extent[1]],pressure}
+                extent:[lc.out_extent[0],lc.out_extent[1]],pressure,
+                system_mode:lc.system_mode,system_origin:lc.system_origin,system_extent:lc.system_extent}
         }
         fn normalize(&self,p:Packet)->NormalizedPacket{
             let coordinate=|v:i32,i:usize|unit_axis(i64::from(v),i64::from(self.origin[i]),i64::from(self.extent[i]));
@@ -499,6 +536,20 @@ mod wintab_probe {
             self.started.elapsed()<std::time::Duration::from_secs(15)&&
                 unsafe{GetForegroundWindow()} as usize==self.hwnd
         }
+        pub(super) fn window_position(&self,packet:Packet,scale:f32)->Option<WindowPosition>{
+            // Wacom's default system context provides screen-pixel packet
+            // coordinates. Do not project normalized digitizer coordinates
+            // into the client rectangle or assume relative tracking is absolute.
+            if self.mapping.system_mode!=0||self.mapping.system_extent.contains(&0){return None;}
+            let hwnd=self.hwnd as HWND;
+            let mut point=POINT{x:packet.x,y:packet.y};
+            let mut cursor=POINT{x:0,y:0};
+            let mut rect=RECT{left:0,top:0,right:0,bottom:0};
+            if unsafe{GetCursorPos(&mut cursor)==0||ScreenToClient(hwnd,&mut point)==0||
+                ScreenToClient(hwnd,&mut cursor)==0||GetClientRect(hwnd,&mut rect)==0}{return None;}
+            compare_client([point.x,point.y],[cursor.x,cursor.y],
+                [rect.right.checked_sub(rect.left)?,rect.bottom.checked_sub(rect.top)?],scale)
+        }
         pub(super) fn poll(&self)->Result<(usize,Option<Packet>,Option<NormalizedPacket>),()>{
             // Never normalize queued packets with a different coordinate
             // mapping or pressure calibration after a driver context change.
@@ -517,9 +568,32 @@ mod wintab_probe {
     mod tests {
         use super::*;
         #[test]
+        fn client_comparison_checks_dpi_bounds_and_cursor_distance(){
+            let matched=compare_client([200,100],[220,100],[800,600],2.0).unwrap();
+            assert_eq!(matched.client_points,[100.0,50.0]);
+            assert_eq!(matched.distance_points,10.0);
+            assert!(matched.matches_cursor);
+            let far=compare_client([200,100],[280,100],[800,600],2.0).unwrap();
+            assert!(!far.matches_cursor);
+            assert!(compare_client([-1,0],[0,0],[800,600],1.0).is_none());
+            assert!(compare_client([0,0],[800,0],[800,600],1.0).is_none());
+            assert!(compare_client([0,0],[0,0],[800,600],f32::NAN).is_none());
+        }
+        #[test]
+        fn system_mapping_changes_are_distinct_from_device_coordinates(){
+            let mut lc:LogContext=unsafe{std::mem::zeroed()};
+            lc.system_extent=[1920,1080];
+            let before=Mapping::from_context(&lc,None);
+            lc.system_origin=[-1920,0];
+            assert_ne!(before,Mapping::from_context(&lc,None));
+            lc.system_origin=[0,0];lc.system_mode=1;
+            assert_ne!(before,Mapping::from_context(&lc,None));
+        }
+        #[test]
         fn normalize_context_coordinates_and_pressure_without_guessing(){
             let mapping=Mapping{device:0,origin:[100,500],extent:[1000,-400],
-                pressure:Some(WinTabAxis{min:100,max:8100})};
+                pressure:Some(WinTabAxis{min:100,max:8100}),system_mode:0,
+                system_origin:[0,0],system_extent:[1920,1080]};
             let p=Packet{x:600,y:400,pressure:4100,..Default::default()};
             assert_eq!(mapping.normalize(p),NormalizedPacket{x:Some(0.5),y:Some(0.25),pressure:Some(0.5)});
             let invalid=Packet{x:99,y:501,pressure:8101,..p};

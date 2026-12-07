@@ -9343,6 +9343,16 @@ impl eframe::App for StickApp {
                         ui.small(tr(lang,"Context coordinates are not canvas or screen pixels.",
                             "إحداثيات السياق ليست بكسلات اللوحة أو الشاشة."));
                     }
+                    if let Some(p)=self.native_pen.wintab_test.position{
+                        ui.small(format!("{}: {:.1}, {:.1} · Δ {:.1}",tr(lang,"Client points","إحداثيات النافذة"),
+                            p.client_points[0],p.client_points[1],p.distance_points));
+                        ui.small(if p.matches_cursor{tr(lang,"Near system cursor (diagnostic)","قريب من مؤشر النظام (تشخيص)")}
+                            else{tr(lang,"Does not match system cursor","لا يطابق مؤشر النظام")});
+                    }
+                    ui.small(format!("{}: {} / {}",tr(lang,"Matched / unmatched batches","الدفعات المتطابقة / غير المتطابقة"),
+                        self.native_pen.wintab_test.matched_batches,self.native_pen.wintab_test.unmatched_batches));
+                    ui.small(tr(lang,"Cursor proximity does not prove a pen contact. Drawing continues through the existing input path only.",
+                        "قرب المؤشر لا يثبت ملامسة القلم. الرسم يستمر عبر مسار الإدخال الحالي فقط."));
                     ui.small(tr(lang,"Experimental diagnostic only; packets are not used for drawing. The test closes on focus loss or after 15 seconds.",
                         "اختبار تجريبي فقط؛ الحزم لا تستخدم للرسم. ينتهي عند فقدان التركيز أو بعد 15 ثانية."));
                 }
