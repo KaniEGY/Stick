@@ -9397,6 +9397,10 @@ impl eframe::App for StickApp {
                     ui.small(format!("{}: {} · {}: {}",tr(lang,"Timing/status rejected batches","الدفعات المرفوضة بالتوقيت أو الحالة"),
                         self.native_pen.wintab_test.rejected_timing_batches,tr(lang,"Last packet age (ms)","عمر آخر حزمة (مللي ثانية)"),
                         self.native_pen.wintab_test.packet_age_ms.map(|age|age.to_string()).unwrap_or_else(||"—".into())));
+                    if let Some(p)=self.native_pen.wintab_test.orientation{
+                        let angle=|v:Option<f32>|v.map(|v|format!("{v:.1}°")).unwrap_or_else(||"—".into());
+                        ui.small(format!("WinTab Tilt X/Y: {} / {} · Twist: {}",angle(p.tilt_x),angle(p.tilt_y),angle(p.rotation)));
+                    }
                     let tip=match self.native_pen.wintab_test.tip_down{
                         Some(true)=>tr(lang,"Down","ملامس"),Some(false)=>tr(lang,"Up","مرفوع"),
                         None=>tr(lang,"Unknown","غير معروف"),
@@ -11957,7 +11961,13 @@ impl eframe::App for StickApp {
                             if on_canvas(pos) {
                                 let point = to_stage(pos);
                                 let pen=if vector{None}else{
-                                    let mut input=if live_pressure.is_some(){Default::default()}else{
+                                    let mut input=if live_pressure.is_some(){
+                                        #[cfg(windows)]
+                                        let pose=self.native_pen.wintab_test.pose_for(pos);
+                                        #[cfg(not(windows))]
+                                        let pose:Option<project::PenPose>=None;
+                                        pose.and_then(|pose|pose.document_axes(sin_r,cos_r,fh,fv)).unwrap_or_default()
+                                    }else{
                                         self.stylus_tracker.pose_for(pos,pixels_per_point)
                                             .and_then(|pose|pose.document_axes(sin_r,cos_r,fh,fv)).unwrap_or_default()
                                     };

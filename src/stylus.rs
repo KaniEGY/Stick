@@ -194,6 +194,7 @@ pub struct WinTabTest{
     pub persistent_failed:bool,
     persistent_requested:bool,
     pub live_pressure:Option<f32>,
+    pub orientation:Option<crate::project::PenPose>,
     // Hold a recent pressure only while the pointer stays stationary.
     last_candidate:Option<(u32,f32,egui::Pos2,Instant)>,
     pub matched_batches:u64,
@@ -213,6 +214,7 @@ impl WinTabTest{
         if self.session.is_some()||self.arbitration.live_selected{return;}
         self.latest=None;self.normalized=None;self.position=None;self.tip_down=None;
         self.persistent_session=persistent;
+        self.orientation=None;
         self.arbitration=Default::default();
         self.live_pressure=None;self.last_candidate=None;
         self.live=live;
@@ -250,6 +252,7 @@ impl WinTabTest{
         if self.session.take().is_some(){self.state=WinTabTestState::Finished;}
         self.position=None;self.tip_down=None;self.live=false;self.last_candidate=None;
         self.persistent_session=false;
+        self.orientation=None;
         self.packet_age_ms=None;
     }
     pub fn update(&mut self,ctx:&egui::Context){
@@ -265,13 +268,17 @@ impl WinTabTest{
                     self.rejected_timing_batches=self.rejected_timing_batches.saturating_add(1);
                 }
                 self.packets=self.packets.saturating_add(count as u64);
-                self.position=None;self.tip_down=None;
+                self.position=None;self.tip_down=None;self.orientation=None;
                 if let Some(packet)=packet{
                     self.last_candidate=None;
                     self.latest=Some(packet);
                     self.normalized=normalized;
                     self.position=session.window_position(packet,ctx.pixels_per_point());
                     self.tip_down=session.tip_down(packet);
+                    if batch.timing_ok&&count<64&&self.tip_down==Some(true)&&
+                        self.position.is_some_and(|p|p.matches_cursor){
+                        self.orientation=batch.pose;
+                    }
                     // A saturated batch may still have a queued backlog.
                     // Exclude it from live selection, even if its final point matches.
                     if count<64&&batch.timing_ok&&self.tip_down==Some(true){
@@ -298,7 +305,7 @@ impl WinTabTest{
                 if self.persistent_session{self.persistent_failed=true;}
                 self.persistent_session=false;
                 self.position=None;self.tip_down=None;self.live=false;self.last_candidate=None;
-                self.packet_age_ms=None;
+                self.packet_age_ms=None;self.orientation=None;
                 self.state=WinTabTestState::Failed;
             }
         }
@@ -386,6 +393,13 @@ impl WinTabTest{
         self.live_pressure=self.arbitration.update_mode(pressed,down,existing,
             if self.live&&!live{None}else{fresh},
             if self.live&&!live{None}else{fresh.or(held)},live);
+    }
+    pub fn pose_for(&self,pos:egui::Pos2)->Option<crate::project::PenPose>{
+        if !self.live_pressure.is_some_and(|p|p>0.001){return None;}
+        let (cursor,_,candidate,when)=self.last_candidate?;
+        if self.arbitration.source!=TrialSource::WinTab(cursor)||
+            when.elapsed()>Duration::from_millis(120)||candidate.distance(pos)>16.0{return None;}
+        self.orientation
     }
 }
 #[cfg(windows)]
@@ -537,6 +551,10 @@ mod wintab_probe {
     // Absolute packet fields in ascending PK bit order. No pointers or
     // variable-size extension fields are requested.
     const PACKET_MASK:u32=0x0002|0x0004|0x0010|0x0020|0x0040|0x0080|0x0100|0x0400;
+    const PK_ORIENTATION:u32=0x1000;
+    const TU_CIRCLE:u32=3;
+    const BASE_WORDS:usize=8;
+    const ORIENTATION_WORDS:usize=11;
     const CXO_SYSTEM:u32=0x0001;
     const CXO_MESSAGES:u32=0x0004;
     const WTI_DEFSYSCTX:u32=4;
@@ -548,6 +566,56 @@ mod wintab_probe {
         pub x:i32,pub y:i32,pub pressure:u32,
     }
     const _:()=assert!(std::mem::size_of::<Packet>()==32);
+
+    #[derive(Clone,Copy,Debug,PartialEq)]
+    struct AngularAxis{range:WinTabAxis,per_turn:f64}
+    impl AngularAxis{
+        fn parse(bytes:&[u8])->Option<Self>{
+            let range=axis(bytes)?;
+            let units=u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+            let resolution=u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+            if units!=TU_CIRCLE||resolution==0{return None;}
+            Some(Self{range,per_turn:f64::from(resolution)/65536.0})
+        }
+        fn degrees(self,value:i32)->Option<f64>{
+            if !(self.range.min..=self.range.max).contains(&value){return None;}
+            Some(f64::from(value)*360.0/self.per_turn)
+        }
+    }
+    #[derive(Clone,Copy,Debug,Default)]
+    struct OrientationAxes{azimuth:Option<AngularAxis>,altitude:Option<AngularAxis>,twist:Option<AngularAxis>}
+    impl OrientationAxes{
+        fn parse(bytes:&[u8])->Self{
+            if bytes.len()!=48{return Self::default();}
+            Self{azimuth:AngularAxis::parse(&bytes[..16]),altitude:AngularAxis::parse(&bytes[16..32]),
+                twist:AngularAxis::parse(&bytes[32..48])}
+        }
+        fn available(self)->bool{(self.azimuth.is_some()&&self.altitude.is_some())||self.twist.is_some()}
+        fn pose(self,raw:[i32;3])->Option<crate::project::PenPose>{
+            let tilt=self.azimuth.and_then(|a|a.degrees(raw[0])).zip(self.altitude.and_then(|a|a.degrees(raw[1])))
+                .and_then(|(az,alt)|{
+                    // Reject inverted/flat or impossible altitude; do not turn
+                    // eraser orientation into a normal pen tilt. Screen axes
+                    // are positive right/down, azimuth zero points upward.
+                    if !(0.0..=360.0).contains(&az)||!(0.0..=90.0).contains(&alt)||alt==0.0{return None;}
+                    let az=az.to_radians();
+                    let slope=(90.0-alt).to_radians().tan();
+                    Some(((slope*az.sin()).atan().to_degrees() as f32,
+                        (-slope*az.cos()).atan().to_degrees() as f32))
+                });
+            let rotation=self.twist.and_then(|a|a.degrees(raw[2]))
+                .filter(|v|(-360.0..=360.0).contains(v)).map(|v|v.rem_euclid(360.0) as f32);
+            crate::project::PenPose{tilt_x:tilt.map(|v|v.0),tilt_y:tilt.map(|v|v.1),
+                rotation,speed_px_s:None}.normalized()
+        }
+    }
+    fn decode_packet(words:&[u32])->Option<(Packet,Option<[i32;3]>)>{
+        if words.len()!=BASE_WORDS&&words.len()!=ORIENTATION_WORDS{return None;}
+        let packet=Packet{status:words[0],time:words[1],serial:words[2],cursor:words[3],
+            buttons:words[4],x:words[5] as i32,y:words[6] as i32,pressure:words[7]};
+        let orientation=(words.len()==ORIENTATION_WORDS).then(||[words[8] as i32,words[9] as i32,words[10] as i32]);
+        Some((packet,orientation))
+    }
 
     // Some drivers use a different time base. Reject such samples from the
     // experimental live path; diagnostics still expose the raw packet.
@@ -586,7 +654,7 @@ mod wintab_probe {
     }
     pub(super) struct PolledBatch{
         pub count:usize,pub last:Option<Packet>,pub normalized:Option<NormalizedPacket>,
-        pub timing_ok:bool,pub age_ms:Option<u32>,
+        pub timing_ok:bool,pub age_ms:Option<u32>,pub pose:Option<crate::project::PenPose>,
     }
     const WTI_CURSORS:u32=200;
     const CSR_PKTDATA:u32=3;
@@ -599,7 +667,7 @@ mod wintab_probe {
         let logical=*map.get(usize::from(physical))?;
         1u32.checked_shl(u32::from(logical))
     }
-    fn cursor_tip_masks(query:Query,category:u32)->Vec<(u32,u32)>{
+    fn cursor_tip_masks(query:Query,category:u32)->Vec<(u32,u32,bool)>{
         let Some(first)=u32_value(read_info(query,category,DVC_FIRSTCSR,4))else{return Vec::new();};
         let Some(count)=u32_value(read_info(query,category,DVC_NCSRTYPES,4))else{return Vec::new();};
         let mut masks=Vec::new();
@@ -610,7 +678,7 @@ mod wintab_probe {
             if supported&(0x0040|0x0400)!=(0x0040|0x0400){continue;}
             let Some(button)=read_info(query,cat,CSR_NPBUTTON,1)else{continue;};
             let Some(map)=read_info(query,cat,CSR_BUTTONMAP,32)else{continue;};
-            if let Some(mask)=tip_mask(button[0],&map){masks.push((cursor,mask));}
+            if let Some(mask)=tip_mask(button[0],&map){masks.push((cursor,mask,supported&PK_ORIENTATION!=0));}
         }
         masks
     }
@@ -697,8 +765,11 @@ mod wintab_probe {
         lc.buttons_up=lc.buttons_down;
         lc
     }
-    fn layout_matches(lc:&LogContext)->bool{
-        lc.packet_data==PACKET_MASK&&lc.packet_mode&PACKET_MASK==0&&
+    #[cfg(test)]
+    fn layout_matches(lc:&LogContext)->bool{layout_matches_mask(lc,PACKET_MASK)}
+    fn layout_matches_mask(lc:&LogContext,mask:u32)->bool{
+        (mask==PACKET_MASK||mask==PACKET_MASK|PK_ORIENTATION)&&
+            lc.packet_data==mask&&lc.packet_mode&mask==0&&
             lc.options&CXO_SYSTEM!=0&&lc.options&CXO_MESSAGES==0
     }
     // Context belongs to the window/UI thread. The default is off; only
@@ -711,7 +782,9 @@ mod wintab_probe {
         get:Get,
         packets:Packets,
         mapping:Mapping,
-        tip_masks:Vec<(u32,u32)>,
+        tip_masks:Vec<(u32,u32,bool)>,
+        orientation_axes:OrientationAxes,
+        packet_mask:u32,
         sequence:PacketSequence,
         started:std::time::Instant,
         _module:Module,
@@ -754,12 +827,19 @@ mod wintab_probe {
                 .filter(|a|a.min>=0);
             let requested_device=lc.device;
             let tip_masks=cursor_tip_masks(query,category);
+            let orientation_axes=read_info(query,category,DVC_ORIENTATION,48)
+                .as_deref().map(OrientationAxes::parse).unwrap_or_default();
+            let mut packet_mask=PACKET_MASK;
+            if supported&PK_ORIENTATION!=0&&orientation_axes.available()&&tip_masks.iter().any(|v|v.2){
+                packet_mask|=PK_ORIENTATION;
+            }
             lc=configure_context(lc);
+            lc.packet_data=packet_mask;lc.move_mask=packet_mask;
             let handle=unsafe{open(hwnd as HWND,&mut lc,0)};
             if handle.is_null(){return None;}
             // Install RAII before further calls so all failure paths close it.
             let mut session=Self{handle,hwnd,close,get,packets,mapping:Mapping::from_context(&lc,pressure),
-                tip_masks,sequence:Default::default(),started:std::time::Instant::now(),_module:module};
+                tip_masks,orientation_axes,packet_mask,sequence:Default::default(),started:std::time::Instant::now(),_module:module};
             let effective=session.effective_context()?;
             if effective.device!=requested_device{return None;}
             session.mapping=Mapping::from_context(&effective,pressure);
@@ -769,7 +849,7 @@ mod wintab_probe {
         fn effective_context(&self)->Option<LogContext>{
             // Zero is a valid initial bit pattern for this integer-only struct.
             let mut lc:LogContext=unsafe{std::mem::zeroed()};
-            ((unsafe{(self.get)(self.handle,&mut lc)!=0})&&layout_matches(&lc)).then_some(lc)
+            ((unsafe{(self.get)(self.handle,&mut lc)!=0})&&layout_matches_mask(&lc,self.packet_mask)).then_some(lc)
         }
         pub(super) fn window(&self)->usize{self.hwnd}
         pub(super) fn is_current(&self,persistent:bool)->bool{
@@ -778,7 +858,7 @@ mod wintab_probe {
         }
         pub(super) fn tip_down(&self,packet:Packet)->Option<bool>{
             if packet.status&INVALID_PACKET_STATUS!=0{return None;}
-            let mask=self.tip_masks.iter().find(|(id,_)|*id==packet.cursor)?.1;
+            let mask=self.tip_masks.iter().find(|(id,_,_)|*id==packet.cursor)?.1;
             Some(packet.buttons&mask!=0)
         }
         pub(super) fn window_position(&self,packet:Packet,scale:f32)->Option<WindowPosition>{
@@ -801,20 +881,60 @@ mod wintab_probe {
             // mapping or pressure calibration after a driver context change.
             let lc=self.effective_context().ok_or(())?;
             if Mapping::from_context(&lc,self.mapping.pressure)!=self.mapping{return Err(());}
-            let mut buffer=[Packet::default();MAX_PACKETS];
+            // Allocate for the largest supported layout; the driver packs
+            // records contiguously with the verified context's actual stride.
+            let stride=if self.packet_mask&PK_ORIENTATION!=0{ORIENTATION_WORDS}else{BASE_WORDS};
+            let mut buffer=[0u32;MAX_PACKETS*ORIENTATION_WORDS];
             let n=unsafe{(self.packets)(self.handle,MAX_PACKETS as i32,buffer.as_mut_ptr().cast())};
             let n=usize::try_from(n).map_err(|_|())?;
             if n>MAX_PACKETS{return Err(());}
-            let (timing_ok,age_ms)=self.sequence.validate(&buffer[..n],unsafe{GetTickCount()});
-            let last=n.checked_sub(1).map(|index|buffer[index]);
+            let mut packets=[Packet::default();MAX_PACKETS];
+            let mut pose=None;
+            for (i,words) in buffer[..n*stride].chunks_exact(stride).enumerate(){
+                let (packet,raw)=decode_packet(words).ok_or(())?;
+                packets[i]=packet;
+                pose=raw.filter(|_|self.tip_masks.iter().any(|v|v.0==packet.cursor&&v.2))
+                    .and_then(|raw|self.orientation_axes.pose(raw));
+            }
+            let (timing_ok,age_ms)=self.sequence.validate(&packets[..n],unsafe{GetTickCount()});
+            let last=n.checked_sub(1).map(|index|packets[index]);
             Ok(PolledBatch{count:n,last,normalized:last.map(|packet|self.mapping.normalize(packet)),
-                timing_ok,age_ms})
+                timing_ok,age_ms,pose})
         }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn optional_orientation_layout_decodes_without_changing_base_stride(){
+            let base=[1,2,3,4,5,6,7,8];
+            let (packet,pose)=decode_packet(&base).unwrap();
+            assert_eq!(packet.pressure,8);assert_eq!(pose,None);
+            let extended=[1,2,3,4,5,6,7,8,900,450,(-20i32) as u32];
+            assert_eq!(decode_packet(&extended).unwrap().1,Some([900,450,-20]));
+            assert!(decode_packet(&extended[..10]).is_none());
+        }
+        #[test]
+        fn angular_resolution_and_unavailable_twist_are_respected(){
+            let descriptor=|min:i32,max:i32,res:u32|{
+                let mut a=[0u8;16];
+                a[..4].copy_from_slice(&min.to_le_bytes());a[4..8].copy_from_slice(&max.to_le_bytes());
+                a[8..12].copy_from_slice(&TU_CIRCLE.to_le_bytes());a[12..].copy_from_slice(&res.to_le_bytes());a
+            };
+            let mut raw=[0u8;48];
+            raw[..16].copy_from_slice(&descriptor(0,3600,3600<<16));
+            raw[16..32].copy_from_slice(&descriptor(-900,900,3600<<16));
+            let axes=OrientationAxes::parse(&raw);
+            let p=axes.pose([900,450,0]).unwrap();
+            assert!((p.tilt_x.unwrap()-45.0).abs()<0.001);
+            assert!(p.tilt_y.unwrap().abs()<0.001);
+            assert_eq!(p.rotation,None);
+            assert!(axes.pose([900,-450,0]).is_none());
+            raw[32..].copy_from_slice(&descriptor(0,3600,3600<<16));
+            let p=OrientationAxes::parse(&raw).pose([0,900,1800]).unwrap();
+            assert_eq!(p.tilt_x,Some(0.0));assert_eq!(p.rotation,Some(180.0));
+        }
         #[test]
         fn persistent_open_requires_opt_in_focus_idle_and_no_failure(){
             use super::super::can_open_persistent;
