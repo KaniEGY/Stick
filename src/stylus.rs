@@ -44,6 +44,8 @@ pub struct NativePenMonitor{
     pub latest:Option<NativePenSample>,
     #[cfg(windows)]
     pub wintab:WinTabProbe,
+    #[cfg(windows)]
+    pub wintab_test:WinTabTest,
 }
 impl NativePenMonitor{
     pub fn update(&mut self,frame:&eframe::Frame,enabled:bool)->Option<NativePenSample>{
@@ -84,8 +86,8 @@ impl NativePenMonitor{
 #[cfg(windows)]
 impl Drop for NativePenMonitor{fn drop(&mut self){self.detach();}}
 
-// WinTab discovery is explicit and independent of Windows Ink. No context
-// is opened, no packets are consumed, and the UI thread never calls the driver.
+// WinTab discovery is explicit and independent of Windows Ink. Discovery
+// itself never opens a context and runs on a worker. Packet testing is separate.
 #[cfg(windows)]
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub enum WinTabStatus {
@@ -169,12 +171,63 @@ impl WinTabProbe {
 }
 
 #[cfg(windows)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub enum WinTabTestState{
+    #[default]
+    Idle,
+    Running,
+    Finished,
+    Failed,
+}
+#[cfg(windows)]
+#[derive(Default)]
+pub struct WinTabTest{
+    session:Option<wintab_probe::Session>,
+    pub state:WinTabTestState,
+    pub latest:Option<wintab_probe::Packet>,
+    pub packets:u64,
+}
+#[cfg(windows)]
+impl WinTabTest{
+    pub fn start(&mut self,frame:&eframe::Frame){
+        use raw_window_handle::{HasWindowHandle,RawWindowHandle};
+        if self.session.is_some(){return;}
+        self.latest=None;self.packets=0;
+        let hwnd=frame.window_handle().ok().and_then(|h|match h.as_raw(){
+            RawWindowHandle::Win32(win)=>Some(win.hwnd.get() as usize),_=>None,
+        });
+        self.session=hwnd.and_then(wintab_probe::Session::open);
+        self.state=if self.session.is_some(){WinTabTestState::Running}else{WinTabTestState::Failed};
+    }
+    pub fn stop(&mut self){
+        if self.session.take().is_some(){self.state=WinTabTestState::Finished;}
+    }
+    pub fn update(&mut self,ctx:&egui::Context){
+        let Some(session)=self.session.as_mut() else{return;};
+        if !session.is_current(){
+            self.stop();return;
+        }
+        match session.poll(){
+            Ok((count,packet))=>{
+                self.packets=self.packets.saturating_add(count as u64);
+                if let Some(packet)=packet{self.latest=Some(packet);}
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+            Err(())=>{
+                self.session=None;
+                self.state=WinTabTestState::Failed;
+            }
+        }
+    }
+}
+#[cfg(windows)]
 mod wintab_probe {
     use super::{WinTabStatus,WinTabAxis,WinTabDevice,WinTabCapabilities};
     use std::ffi::c_void;
     use windows_sys::Win32::{
-        Foundation::{FreeLibrary, HMODULE},
+        Foundation::{FreeLibrary, HMODULE, HWND},
         System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+        UI::WindowsAndMessaging::GetForegroundWindow,
     };
 
     // Only search the Windows system directory, never the project's current
@@ -293,9 +346,149 @@ mod wintab_probe {
         (status,Some(collect(|cat,idx,size|read_info(query,cat,idx,size))))
     }
 
+    // The ANSI LOGCONTEXT ABI contains only 32-bit integers after its
+    // 40-byte name. Explicit fields preserve the driver's default mapping.
+    #[repr(C)]
+    #[derive(Clone,Copy)]
+    struct LogContext{
+        name:[u8;40],
+        options:u32,status:u32,locks:u32,message_base:u32,device:u32,
+        rate:u32,packet_data:u32,packet_mode:u32,move_mask:u32,
+        buttons_down:u32,buttons_up:u32,
+        in_origin:[i32;3],in_extent:[i32;3],
+        out_origin:[i32;3],out_extent:[i32;3],
+        sensitivity:[u32;3],
+        system_mode:i32,system_origin:[i32;2],system_extent:[i32;2],
+        system_sensitivity:[u32;2],
+    }
+    const _:()=assert!(std::mem::size_of::<LogContext>()==172);
+    // Absolute packet fields in ascending PK bit order. No pointers or
+    // variable-size extension fields are requested.
+    const PACKET_MASK:u32=0x0004|0x0020|0x0040|0x0080|0x0100|0x0400;
+    const CXO_SYSTEM:u32=0x0001;
+    const CXO_MESSAGES:u32=0x0004;
+    const WTI_DEFSYSCTX:u32=4;
+    const MAX_PACKETS:usize=64;
+    #[repr(C)]
+    #[derive(Clone,Copy,Debug,Default)]
+    pub struct Packet{
+        pub time:u32,pub cursor:u32,pub buttons:u32,
+        pub x:i32,pub y:i32,pub pressure:u32,
+    }
+    const _:()=assert!(std::mem::size_of::<Packet>()==24);
+    type ContextHandle=*mut c_void;
+    type Open=unsafe extern "system" fn(HWND,*mut LogContext,i32)->ContextHandle;
+    type Close=unsafe extern "system" fn(ContextHandle)->i32;
+    type Get=unsafe extern "system" fn(ContextHandle,*mut LogContext)->i32;
+    type Enable=unsafe extern "system" fn(ContextHandle,i32)->i32;
+    type Packets=unsafe extern "system" fn(ContextHandle,i32,*mut c_void)->i32;
+
+    fn configure_context(mut lc:LogContext)->LogContext{
+        lc.options=(lc.options|CXO_SYSTEM)&!CXO_MESSAGES;
+        lc.packet_data=PACKET_MASK;
+        lc.packet_mode=0;
+        lc.move_mask=PACKET_MASK;
+        lc.buttons_up=lc.buttons_down;
+        lc
+    }
+    fn layout_matches(lc:&LogContext)->bool{
+        lc.packet_data==PACKET_MASK&&lc.packet_mode&PACKET_MASK==0&&
+            lc.options&CXO_SYSTEM!=0&&lc.options&CXO_MESSAGES==0
+    }
+    // This short, manually-started session belongs to the window/UI thread.
+    // A native driver may block or fail; do not start it automatically.
+    pub(super) struct Session{
+        handle:ContextHandle,
+        hwnd:usize,
+        close:Close,
+        get:Get,
+        packets:Packets,
+        started:std::time::Instant,
+        _module:Module,
+    }
+    impl Drop for Session{
+        fn drop(&mut self){unsafe{(self.close)(self.handle);}}
+    }
+    impl Session{
+        pub(super) fn open(hwnd:usize)->Option<Self>{
+            if hwnd==0||unsafe{GetForegroundWindow()} as usize!=hwnd{return None;}
+            let name:Vec<u16>="Wintab32.dll".encode_utf16().chain(Some(0)).collect();
+            let handle=unsafe{LoadLibraryExW(name.as_ptr(),std::ptr::null_mut(),LOAD_LIBRARY_SEARCH_SYSTEM32)};
+            if handle.is_null(){return None;}
+            let module=Module(handle);
+            // Resolve each symbol with its exact documented ABI.
+            macro_rules! proc{
+                ($name:literal,$ty:ty)=>{{
+                    let raw=unsafe{GetProcAddress(module.0,concat!($name,"\0").as_ptr())}?;
+                    unsafe{std::mem::transmute::<_, $ty>(raw)}
+                }};
+            }
+            let query=proc!("WTInfoA",Query);
+            let open=proc!("WTOpenA",Open);
+            let close=proc!("WTClose",Close);
+            let get=proc!("WTGetA",Get);
+            let enable=proc!("WTEnable",Enable);
+            let packets=proc!("WTPacketsGet",Packets);
+            let bytes=read_info(query,WTI_DEFSYSCTX,0,std::mem::size_of::<LogContext>())?;
+            // All fields are integer types with no invalid bit patterns.
+            let mut lc=unsafe{std::ptr::read_unaligned(bytes.as_ptr().cast::<LogContext>())};
+            // Unknown/virtual device masks are not assumed to be compatible.
+            let category=WTI_DEVICES.checked_add(lc.device)?;
+            if lc.device>=MAX_DEVICES{return None;}
+            let supported=u32_value(read_info(query,category,DVC_PKTDATA,4))?;
+            if supported&PACKET_MASK!=PACKET_MASK{return None;}
+            lc=configure_context(lc);
+            let handle=unsafe{open(hwnd as HWND,&mut lc,0)};
+            if handle.is_null(){return None;}
+            // Install RAII before further calls so all failure paths close it.
+            let session=Self{handle,hwnd,close,get,packets,started:std::time::Instant::now(),_module:module};
+            if !session.check_layout()||unsafe{enable(handle,1)}==0{return None;}
+            Some(session)
+        }
+        fn check_layout(&self)->bool{
+            // Zero is a valid initial bit pattern for this integer-only struct.
+            let mut lc:LogContext=unsafe{std::mem::zeroed()};
+            (unsafe{(self.get)(self.handle,&mut lc)!=0})&&layout_matches(&lc)
+        }
+        pub(super) fn is_current(&self)->bool{
+            self.started.elapsed()<std::time::Duration::from_secs(15)&&
+                unsafe{GetForegroundWindow()} as usize==self.hwnd
+        }
+        pub(super) fn poll(&self)->Result<(usize,Option<Packet>),()>{
+            // Verify the effective layout before polling; a changed context
+            // must not be decoded using the original packet structure.
+            if !self.check_layout(){return Err(());}
+            let mut buffer=[Packet::default();MAX_PACKETS];
+            let n=unsafe{(self.packets)(self.handle,MAX_PACKETS as i32,buffer.as_mut_ptr().cast())};
+            let n=usize::try_from(n).map_err(|_|())?;
+            if n>MAX_PACKETS{return Err(());}
+            Ok((n,n.checked_sub(1).map(|index|buffer[index])))
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn context_packet_layout_is_explicit_and_keeps_system_cursor(){
+            let mut lc:LogContext=unsafe{std::mem::zeroed()};
+            lc.options=CXO_MESSAGES;lc.packet_mode=u32::MAX;lc.buttons_down=3;
+            let mut lc=configure_context(lc);
+            assert!(layout_matches(&lc));
+            assert_eq!(lc.buttons_up,3);
+            assert_eq!(lc.move_mask,PACKET_MASK);
+            lc.packet_data|=0x800;
+            assert!(!layout_matches(&lc));
+            lc.packet_data=PACKET_MASK;lc.packet_mode=0x400;
+            assert!(!layout_matches(&lc));
+        }
+        #[test]
+        fn packet_layout_is_fixed_width_in_native_field_order(){
+            assert_eq!(std::mem::size_of::<Packet>(),24);
+            assert_eq!(std::mem::offset_of!(Packet,pressure),20);
+            assert_eq!(std::mem::offset_of!(Packet,x),12);
+            assert_eq!(std::mem::offset_of!(LogContext,packet_data),64);
+        }
         #[test]
         fn capability_ranges_reject_truncated_or_degenerate_axes(){
             let mut raw=vec![0u8;16];

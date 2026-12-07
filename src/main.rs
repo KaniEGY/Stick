@@ -7247,6 +7247,8 @@ impl eframe::App for StickApp {
         // Best-effort tablet pressure delivered by egui Touch events.
         // A pressure-capable pen that reports zero/missing pressure on lift
         // stays at zero for that contact instead of becoming a 100% mouse dab.
+        #[cfg(windows)]
+        self.native_pen.wintab_test.update(ctx);
         let native_sample=self.native_pen.update(_frame,self.config.native_tablet_enabled);
         let pixels_per_point=ctx.pixels_per_point();
         let raw_drawing_pressure =
@@ -9268,7 +9270,7 @@ impl eframe::App for StickApp {
                     ui.separator();
                     use stylus::WinTabStatus;
                     let status=self.native_pen.wintab.status();
-                    if ui.add_enabled(status!=WinTabStatus::Checking,egui::Button::new(
+                    if ui.add_enabled(status!=WinTabStatus::Checking&&self.native_pen.wintab_test.state!=stylus::WinTabTestState::Running,egui::Button::new(
                         tr(lang,"Check WinTab driver","فحص تعريف WinTab"))).clicked(){
                         self.native_pen.wintab.request(ui.ctx());
                     }
@@ -9310,8 +9312,32 @@ impl eframe::App for StickApp {
                             });
                         }
                     }
-                    ui.small(tr(lang,"Detection only; no WinTab context is opened. Windows Ink and mouse input are unchanged.",
-                        "فحص فقط؛ لا يتم فتح سياق WinTab. إدخال Windows Ink والماوس بدون تغيير."));
+                    ui.separator();
+                    use stylus::WinTabTestState;
+                    let test_state=self.native_pen.wintab_test.state;
+                    if test_state==WinTabTestState::Running{
+                        if ui.button(tr(lang,"Stop WinTab packet test","إيقاف اختبار حزم WinTab")).clicked(){
+                            self.native_pen.wintab_test.stop();
+                        }
+                    }else if ui.add_enabled(status==WinTabStatus::InterfaceAvailable,egui::Button::new(
+                        tr(lang,"Test WinTab packets (15 s)","اختبار حزم WinTab (15 ثانية)"))).clicked(){
+                        self.native_pen.wintab_test.start(_frame);
+                        ctx.request_repaint();
+                    }
+                    let test_text=match self.native_pen.wintab_test.state{
+                        WinTabTestState::Idle=>tr(lang,"Packet test not started","لم يبدأ اختبار الحزم"),
+                        WinTabTestState::Running=>tr(lang,"Move the pen to receive diagnostic packets","حرّك القلم لاستقبال حزم الاختبار"),
+                        WinTabTestState::Finished=>tr(lang,"Packet test ended","انتهى اختبار الحزم"),
+                        WinTabTestState::Failed=>tr(lang,"Context or packet layout unavailable","تعذر فتح السياق أو قراءة شكل الحزم"),
+                    };
+                    ui.small(test_text);
+                    ui.small(format!("{}: {}",tr(lang,"Packets received","الحزم المستلمة"),self.native_pen.wintab_test.packets));
+                    if let Some(p)=self.native_pen.wintab_test.latest{
+                        ui.small(format!("X: {} · Y: {} · {}: {}",p.x,p.y,tr(lang,"Raw pressure","الضغط الخام"),p.pressure));
+                        ui.small(format!("Time: {} · Cursor: {} · Buttons: 0x{:X}",p.time,p.cursor,p.buttons));
+                    }
+                    ui.small(tr(lang,"Experimental diagnostic only; packets are not used for drawing. The test closes on focus loss or after 15 seconds.",
+                        "اختبار تجريبي فقط؛ الحزم لا تستخدم للرسم. ينتهي عند فقدان التركيز أو بعد 15 ثانية."));
                 }
                 if tablet_changed { self.config.save(); }
                 let detected = self.stylus_tracker.pressure_is_available();
