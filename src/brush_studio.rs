@@ -279,7 +279,17 @@ impl BrushStudio{
                             slider(ui,&mut m.paint_load,0.0..=1.0,tr(lang,"Paint load","تحميل اللون"));
                             slider(ui,&mut m.dilution,0.0..=1.0,tr(lang,"Dilution","التخفيف"));
                             slider(ui,&mut m.accumulation,0.0..=1.0,tr(lang,"Accumulation","التراكم"));
-                            ui.small(tr(lang,"Artistic per-dab approximation; no fluid spread, drying or impasto geometry. Legacy smudge settings are preserved but inactive.","تقريب فني لكل ختم دون انتشار السوائل أو الجفاف أو تضاريس الألوان. إعدادات السحب القديمة محفوظة لكنها غير نشطة."));
+                            let mut wetness=m.wetness.is_some();
+                            if ui.checkbox(&mut wetness,tr(lang,"Local moisture and drying","الرطوبة والجفاف الموضعي")).changed(){
+                                m.wetness=wetness.then(custom_brush::WetnessSettings::default);
+                            }
+                            if let Some(w)=m.wetness.as_mut(){
+                                slider(ui,&mut w.moisture,0.0..=1.0,tr(lang,"Moisture","الرطوبة"));
+                                slider(ui,&mut w.drying,0.0..=1.0,tr(lang,"Drying per dab","الجفاف لكل ختم"));
+                                slider(ui,&mut w.rewet,0.0..=1.0,tr(lang,"Rewet dry paint","إعادة ترطيب اللون الجاف"));
+                                ui.small(tr(lang,"Moisture resets after each stroke; drying follows dab order, not real time.","تبدأ الرطوبة من جديد مع كل ضربة؛ الجفاف حسب ترتيب الأختام وليس الزمن الحقيقي."));
+                            }
+                            ui.small(tr(lang,"Artistic per-dab approximation; no fluid spread or impasto geometry. Legacy smudge settings are preserved but inactive.","تقريب فني لكل ختم دون انتشار السوائل أو تضاريس الألوان. إعدادات السحب القديمة محفوظة لكنها غير نشطة."));
                         }else{
                         let mut explicit=self.edited.smudge.is_some();
                         if ui.checkbox(&mut explicit,tr(lang,"Independent smudge controls","إعدادات مستقلة لسحب الألوان")).changed(){
