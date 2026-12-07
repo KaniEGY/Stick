@@ -4839,13 +4839,38 @@ mod dual_tests{
 }
 
 
-/// Approximate wet pickup baked on release; live dragging uses stamp preview.
+/// Destination-aware wet pickup; commit bakes an embedded raster patch.
 pub fn wet_mix_for_stroke(stroke:&Stroke)->bool{
     let Some(id)=stroke_custom_id(stroke) else{return false;};
     runtime().read().ok().and_then(|m|m.get(id).map(|b|b.meta.wet_mix.is_finite() && b.meta.wet_mix>0.01)).unwrap_or(false)
 }
 const MAX_WET_PIXELS:u64=4*1024*1024;
 const MAX_WET_WORK:u64=24*1024*1024;
+#[derive(Clone,Copy)]
+struct WetBudget{
+    pixels:u64,work:u64,points:usize,previous:usize,previous_points:usize,
+}
+const WET_COMMIT:WetBudget=WetBudget{pixels:MAX_WET_PIXELS,work:MAX_WET_WORK,
+    points:20_000,previous:2048,previous_points:500_000};
+// A conservative live budget. The full commit budget is unchanged.
+const WET_PREVIEW:WetBudget=WetBudget{pixels:128*1024,work:512*1024,
+    points:256,previous:32,previous_points:4096};
+impl WetBudget{
+    fn accepts_history(self,previous:&[Stroke])->bool{
+        previous.len()<=self.previous&&previous.iter().fold(0usize,|n,s|n.saturating_add(s.points.len()))<=self.previous_points
+    }
+    fn accepts_crop(self,w:u32,h:u32,work:u64)->bool{
+        w>0&&h>0&&u64::from(w)*u64::from(h)<=self.pixels&&work<=self.work
+    }
+}
+struct WetReservoir{paint:[f32;3],loaded:[f32;3],amount:f32}
+impl WetReservoir{
+    fn new(paint:[f32;3],amount:f32)->Self{Self{paint,loaded:paint,amount}}
+    fn dab(&mut self,sample:Option<[f32;3]>)->[f32;3]{
+        if let Some(sample)=sample{self.loaded=mix_rgb(self.loaded,sample,self.amount);}
+        mix_rgb(self.paint,self.loaded,self.amount)
+    }
+}
 fn pickup_color(back:&Pixmap,x:f32,y:f32)->Option<[f32;3]>{
     let mut accum=[0.0f32;3];let mut weight=0.0;
     for dy in -1..=1{for dx in -1..=1{
@@ -4868,21 +4893,55 @@ fn over_pixel(pixel:&mut [u8],rgb:[f32;3],alpha:f32){
     pixel[3]=(255.0*alpha+pixel[3] as f32*keep).round().clamp(0.0,255.0) as u8;
 }
 pub fn wet_mix_patch(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32)->Result<Stroke,String>{
+    let (overlay,origin)=wet_mix_render(stroke,previous,w,h,WET_COMMIT)?;
+    crate::raster_patch::from_pixmap(&overlay,origin).ok_or_else(||"Wet stroke produced no visible pixels".into())
+}
+/// Preview uses the very same dab evaluator, but cannot consume the full
+/// commit budget on each UI frame. Unsupported/large histories fall back.
+pub fn wet_mix_preview(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32)->Option<(Pixmap,(u32,u32))>{
+    if !WET_PREVIEW.accepts_history(previous){return None;}
+    // Replaying compressed patches and complex imported strokes can cost
+    // substantially more than their point counts imply. Bound live history.
+    let mut replay_pixels=0u64;
+    let mut replay_work=0u64;
+    for s in previous{
+        if crate::raster_patch::is_patch(s){
+            replay_pixels=replay_pixels.saturating_add(crate::raster_patch::preview_patch_pixels(s)?);
+            if replay_pixels>512*1024{return None;}
+        }else{
+            if s.brush_texture_id.is_some()||!s.base_width.is_finite()||s.base_width.abs()>128.0||
+                s.points.iter().any(|p|!p.x.is_finite()||!p.y.is_finite()){return None;}
+            let length=s.points.windows(2).try_fold(0.0f64,|n,p|{
+                let v=n+f64::from(p[1].x-p[0].x).hypot(f64::from(p[1].y-p[0].y));
+                v.is_finite().then_some(v)
+            })?;
+            replay_work=replay_work.saturating_add(((length+1.0)*(f64::from(s.base_width.abs())+2.0)*8.0) as u64);
+            if replay_work>1024*1024{return None;}
+        }
+    }
+    wet_mix_render(stroke,previous,w,h,WET_PREVIEW).ok()
+}
+fn wet_mix_render(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBudget)->Result<(Pixmap,(u32,u32)),String>{
     let id=stroke_custom_id(stroke).ok_or("Missing wet brush")?;
     // Clone before replaying: export also takes the runtime lock.
     let brush=runtime().read().ok().and_then(|m|m.get(id).cloned()).ok_or("Wet brush unavailable")?;
+    render_wet_dabs(stroke,previous,w,h,budget,&brush)
+}
+fn render_wet_dabs(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBudget,brush:&RuntimeBrush)->Result<(Pixmap,(u32,u32)),String>{
     let amount=brush.meta.wet_mix.clamp(0.0,1.0);
     if !amount.is_finite()||amount<=0.01||brush.tips.is_empty(){return Err("No wet brush coverage".into());}
-    if stroke.points.is_empty()||stroke.points.len()>20_000||!stroke.base_width.is_finite()||
+    if stroke.points.is_empty()||stroke.points.len()>budget.points||!stroke.base_width.is_finite()||
         !(0.25..=2000.0).contains(&stroke.base_width)||
         stroke.points.iter().any(|p|!p.x.is_finite()||!p.y.is_finite()||!p.pressure.is_finite()||p.x.abs()>1e6||p.y.abs()>1e6){
         return Err("Invalid wet stroke".into());
     }
-    if previous.len()>2048 || previous.iter().map(|s|s.points.len()).sum::<usize>()>500_000{
+    if !budget.accepts_history(previous){
         return Err("Wet mix layer exceeds replay budget".into());
     }
     let mut stamps=Vec::new();
-    emit_all_stamps(stroke,&brush,Some(8000),|stamp|stamps.push(stamp));
+    // Keep the same stamp count/spacing as commit. Never silently reduce
+    // the preview's dab count, because that would change its mixed colors.
+    emit_all_stamps(stroke,brush,Some(8000),|stamp|stamps.push(stamp));
     if stamps.is_empty(){return Err("Empty wet stroke".into());}
     let (mut min_x,mut min_y,mut max_x,mut max_y)=(f32::INFINITY,f32::INFINITY,f32::NEG_INFINITY,f32::NEG_INFINITY);
     let mut work=0u64;
@@ -4894,26 +4953,25 @@ pub fn wet_mix_patch(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32)->Result<Stro
         min_y=min_y.min(stamp.center[1]-ry);max_y=max_y.max(stamp.center[1]+ry);
         work=work.saturating_add(((rx*2.0+2.0).ceil() as u64).saturating_mul((ry*2.0+2.0).ceil() as u64));
     }
-    if work>MAX_WET_WORK{return Err("Wet stroke exceeds pixel work budget".into());}
+    if work>budget.work{return Err("Wet stroke exceeds pixel work budget".into());}
     let x0=(min_x-2.0).floor().clamp(0.0,w as f32) as u32;
     let y0=(min_y-2.0).floor().clamp(0.0,h as f32) as u32;
     let x1=(max_x+2.0).ceil().clamp(0.0,w as f32) as u32;
     let y1=(max_y+2.0).ceil().clamp(0.0,h as f32) as u32;
     let (cw,ch)=(x1.saturating_sub(x0),y1.saturating_sub(y0));
-    if cw==0||ch==0||u64::from(cw)*u64::from(ch)>MAX_WET_PIXELS{return Err("Wet mix crop exceeds bounds".into());}
+    if !budget.accepts_crop(cw,ch,work){return Err("Wet mix crop exceeds bounds".into());}
     let mut back=Pixmap::new(cw,ch).ok_or("Could not allocate wet backdrop")?;
     let mut overlay=Pixmap::new(cw,ch).ok_or("Could not allocate wet overlay")?;
     let ts=Transform::from_translate(-(x0 as f32),-(y0 as f32));
     for old in previous{crate::exporter::draw_skia_stroke(&mut back,old,ts);}
     let paint=[stroke.color[0],stroke.color[1],stroke.color[2]].map(|v|v as f32/255.0);
-    let mut reservoir=paint;
+    let mut reservoir=WetReservoir::new(paint,amount);
     let alpha=stroke.color[3] as f32/255.0*stroke.opacity.clamp(0.0,1.0);
     let seed=hash_id(&stroke_cache_token(stroke));
     for (ordinal,stamp) in stamps.into_iter().enumerate(){
         let depth=grain_stamp_depth(brush.fixed_grain.as_ref(),stamp.pressure,seed,ordinal as u32);
         let cx=stamp.center[0]-x0 as f32;let cy=stamp.center[1]-y0 as f32;
-        if let Some(sample)=pickup_color(&back,cx,cy){reservoir=mix_rgb(reservoir,sample,amount);}
-        let rgb=mix_rgb(paint,reservoir,amount);
+        let rgb=reservoir.dab(pickup_color(&back,cx,cy));
         let [ax,ay]=stamp.along;let [bx,by]=stamp.across;
         let det=ax*by-ay*bx;if det.abs()<1e-6{continue;}
         let rx=ax.abs()+bx.abs();let ry=ay.abs()+by.abs();
@@ -4937,11 +4995,28 @@ pub fn wet_mix_patch(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32)->Result<Stro
             over_pixel(&mut overlay.data_mut()[i..i+4],rgb,a);
         }}
     }
-    crate::raster_patch::from_pixmap(&overlay,(x0,y0)).ok_or_else(||"Wet stroke produced no visible pixels".into())
+    Ok((overlay,(x0,y0)))
 }
 #[cfg(test)]
 mod wet_mix_tests{
     use super::*;
+    #[test]
+    fn wet_reservoir_keeps_legacy_pickup_and_retention(){
+        let mut r=WetReservoir::new([1.,0.,0.],0.5);
+        assert_eq!(r.dab(None),[1.,0.,0.]);
+        assert_eq!(r.dab(Some([0.,0.,1.])),[0.75,0.,0.25]);
+        assert_eq!(r.dab(None),[0.75,0.,0.25]);
+        assert_eq!(r.dab(Some([0.,0.,1.])),[0.625,0.,0.375]);
+    }
+    #[test]
+    fn preview_budget_is_strict_without_reducing_commit_limits(){
+        assert!(WET_PREVIEW.accepts_crop(256,512,512*1024));
+        assert!(!WET_PREVIEW.accepts_crop(257,512,512*1024));
+        assert!(!WET_PREVIEW.accepts_crop(256,512,512*1024+1));
+        assert!(!WET_PREVIEW.accepts_crop(0,512,1));
+        assert!(WET_COMMIT.accepts_crop(1024,1024,1024*1024));
+        assert!(WET_PREVIEW.accepts_history(&[]));
+    }
     #[test]
     fn pickup_uses_premultiplied_alpha_and_ignores_empty_pixels(){
         let mut p=Pixmap::new(3,3).unwrap();

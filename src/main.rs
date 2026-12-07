@@ -13021,7 +13021,26 @@ impl eframe::App for StickApp {
                 }
             }
             if let Some(stroke) = &self.current_stroke {
-                for (slot,preview) in self.symmetry_strokes(stroke.clone()).into_iter().enumerate() {
+                let previews=self.symmetry_strokes(stroke.clone());
+                // The initial wet preview is deliberately bounded to a
+                // single ordinary layer stroke. Symmetry continues to use
+                // the dry preview until sequential wet replay is supported.
+                let wet_preview=if previews.len()==1&&stroke.points.len()<=256&&
+                    self.editing_symbol_name.is_none()&&custom_brush::wet_mix_for_stroke(stroke){
+                    self.project.layers.get(self.active_layer_idx).and_then(|layer|{
+                        if layer.background.is_some()||layer.effect!=crate::project::LayerEffectPreset::None{return None;}
+                        let frame=self.project.evaluate_layer_at_frame(layer,self.current_frame);
+                        if !frame.media_items.is_empty()||!frame.text_items.is_empty()||!frame.symbol_instances.is_empty(){return None;}
+                        custom_brush::wet_mix_preview(&previews[0],&frame.strokes,self.project.width,self.project.height)
+                    })
+                }else{None};
+                if let Some((mut pix,origin))=wet_preview{
+                    let size=(pix.width(),pix.height());
+                    let visible=self.pixel_selection.as_ref().is_none_or(|mask|
+                        mask.clip_brush_crop(pix.data_mut(),origin,size));
+                    if visible{raster_patch::preview_pixmap(&painter,&pix,origin,8,&to_screen);}
+                }else{
+                for (slot,preview) in previews.into_iter().enumerate() {
                     if let Some(mask)=self.pixel_selection.as_ref() {
                         raster_patch::preview_clipped(&painter,&preview,self.project.width,self.project.height,mask,slot,&to_screen);
                         continue;
@@ -13035,6 +13054,7 @@ impl eframe::App for StickApp {
                     } else {
                         draw_stroke_pro(&painter, &preview, None, 1.0, scale, 0.0, 0.0, &to_screen);
                     }
+                }
                 }
             }
             if let (Some(p0), Some(p1)) = (self.shape_drag_start, self.shape_drag_current) {

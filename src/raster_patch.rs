@@ -12,6 +12,19 @@ pub fn is_patch(s:&Stroke)->bool {
     s.brush_texture_id.as_deref().is_some_and(|id|id.starts_with(PREFIX))
 }
 
+/// Inspect the embedded PNG header only, without decoding the full image.
+pub(crate) fn preview_patch_pixels(s:&Stroke)->Option<u64>{
+    let data=s.brush_texture_id.as_deref()?.strip_prefix(PREFIX)?;
+    // 24 PNG bytes = 32 base64 characters, aligned on a quantum boundary.
+    if data.len()>1024*1024{return None;}
+    let prefix=data.get(..32)?;
+    let bytes=STANDARD.decode(prefix).ok()?;
+    if bytes.len()!=24||&bytes[..8]!=b"\x89PNG\r\n\x1a\n"||&bytes[12..16]!=b"IHDR"{return None;}
+    let w=u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+    let h=u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+    let pixels=u64::from(w)*u64::from(h);
+    (pixels>0&&pixels<=MAX_PIXELS).then_some(pixels)
+}
 fn decode(s:&Stroke)->Option<Pixmap> {
     let data=s.brush_texture_id.as_deref()?.strip_prefix(PREFIX)?;
     if data.len()>MAX_ENCODED {return None;}
@@ -90,9 +103,18 @@ pub fn preview_clipped<F:Fn(egui::Pos2)->egui::Pos2>(
     let Some((mut pix,origin))=rasterize(s,w,h) else {return;};
     let size=(pix.width(),pix.height());
     if !mask.clip_brush_crop(pix.data_mut(),origin,size) {return;}
+    preview_pixmap(painter,&pix,origin,slot,to_screen);
+}
+
+/// Reuse one texture per transient slot rather than encoding a new PNG or
+/// accumulating a texture keyed by every intermediate stroke.
+pub fn preview_pixmap<F:Fn(egui::Pos2)->egui::Pos2>(
+    painter:&egui::Painter,pix:&Pixmap,origin:(u32,u32),slot:usize,to_screen:&F
+){
+    let size=(pix.width(),pix.height());
     let ctx=painter.ctx();
     let key=egui::Id::new(("stick_clipped_live_preview",slot));
-    let color_image=pixmap_preview_image(&pix);
+    let color_image=pixmap_preview_image(pix);
     let old=ctx.data(|d|d.get_temp::<egui::TextureHandle>(key));
     let tex=if let Some(mut tex)=old {
         tex.set(color_image,egui::TextureOptions::LINEAR);tex
