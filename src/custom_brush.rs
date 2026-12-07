@@ -4918,12 +4918,31 @@ struct WetPreviewEntry{
     // Unmodified history crop is needed to prove overlap parity when a
     // larger crop is replayed. All three surfaces obey the preview cap.
     baseline:Pixmap, back:Pixmap, overlay:Pixmap, reservoir:WetReservoir,
+    checkpoints:Vec<WetCheckpoint>,
+}
+const MAX_WET_CHECKPOINTS:usize=2;
+struct WetCheckpoint{
+    count:usize,back:Pixmap,overlay:Pixmap,reservoir:WetReservoir,
+}
+fn common_stamp_prefix(old:&[Stamp],new:&[Stamp])->usize{
+    old.iter().zip(new).take_while(|(a,b)|a==b).count()
+}
+fn checkpoint_targets(count:usize)->[usize;2]{
+    [count.saturating_sub(32),count.saturating_sub(1)]
+}
+fn remember_wet_checkpoint(checkpoints:&mut Vec<WetCheckpoint>,count:usize,
+    back:&Pixmap,overlay:&Pixmap,reservoir:WetReservoir){
+    if count==0||checkpoints.iter().any(|c|c.count==count){return;}
+    // Keep at most two snapshots, in increasing ordinal order.
+    if checkpoints.len()>=MAX_WET_CHECKPOINTS{checkpoints.remove(0);}
+    checkpoints.push(WetCheckpoint{count,back:back.clone(),overlay:overlay.clone(),reservoir});
 }
 #[derive(Clone,PartialEq)]
 struct WetRenderKey{
     canvas:(u32,u32),crop:(u32,u32,u32,u32),brush_id:String,
     paint:[f32;3],amount:f32,alpha:f32,seed:u32,
 }
+#[cfg(test)]
 fn reusable_prefix(old:&[Stamp],new:&[Stamp])->Option<usize>{
     new.starts_with(old).then_some(old.len())
 }
@@ -5054,38 +5073,61 @@ fn render_wet_stamps(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBud
     let candidate=cache.as_mut().and_then(|(cache,generation)|{
         let entry=cache.entry.take()?;
         if entry.generation!=*generation||!entry.key.can_expand_to(&key)||entry.history!=previous{return None;}
-        let start=reusable_prefix(&entry.stamps,&stamps)?;
+        let common=common_stamp_prefix(&entry.stamps,&stamps);
+        let start=if common==entry.stamps.len(){common}else{
+            entry.checkpoints.iter().rev().find(|c|c.count<=common)?.count
+        };
         Some((entry,start))
     });
     // Replay the enlarged background once, compare its overlap to the
     // original baseline, and copy only verified previous wet work. If the
     // renderer produced different overlap pixels, discard the checkpoint.
     let mut fresh_baseline=None;
-    let cached=if let Some((entry,start))=candidate{
+    let cached=if let Some((mut entry,start))=candidate{
+        // The final state is also a checkpoint. If a tail changed,
+        // take the newest saved state at or before the common prefix.
+        let (saved_back,saved_overlay,saved_reservoir)=if start==entry.stamps.len(){
+            (entry.back,entry.overlay,entry.reservoir)
+        }else{
+            let i=entry.checkpoints.iter().position(|c|c.count==start)
+                .ok_or("Missing wet rollback checkpoint")?;
+            let checkpoint=entry.checkpoints.remove(i);
+            (checkpoint.back,checkpoint.overlay,checkpoint.reservoir)
+        };
+        entry.checkpoints.retain(|c|c.count<start);
         if entry.key.crop==key.crop{
-            Some((entry.back,entry.overlay,entry.reservoir,start,entry.history,Some(entry.baseline)))
+            Some((saved_back,saved_overlay,saved_reservoir,start,entry.history,
+                Some(entry.baseline),entry.checkpoints))
         }else{
             let baseline=replay_wet_history(previous,key.crop)?;
             if pixmap_prefix_equal(&entry.baseline,&baseline){
                 let mut back=baseline.clone();
                 let mut overlay=Pixmap::new(cw,ch).ok_or("Could not allocate wet overlay")?;
-                if !copy_pixmap_prefix(&entry.back,&mut back)||!copy_pixmap_prefix(&entry.overlay,&mut overlay){
+                if !copy_pixmap_prefix(&saved_back,&mut back)||!copy_pixmap_prefix(&saved_overlay,&mut overlay){
                     return Err("Invalid wet checkpoint dimensions".into());
                 }
-                Some((back,overlay,entry.reservoir,start,entry.history,Some(baseline)))
+                // Old snapshots have smaller surfaces; discard them rather
+                // than multiplying the memory/replay cost on crop growth.
+                Some((back,overlay,saved_reservoir,start,entry.history,Some(baseline),Vec::new()))
             }else{
                 fresh_baseline=Some(baseline);None
             }
         }
     }else{None};
-    let (mut back,mut overlay,mut reservoir,start,history,baseline)=if let Some(cached)=cached{cached}else{
+    let (mut back,mut overlay,mut reservoir,start,history,baseline,mut checkpoints)=if let Some(cached)=cached{cached}else{
         let back=match fresh_baseline{Some(p)=>p,None=>replay_wet_history(previous,key.crop)?};
         let overlay=Pixmap::new(cw,ch).ok_or("Could not allocate wet overlay")?;
         let baseline=cache.is_some().then(||back.clone());
         (back,overlay,WetReservoir::new(paint,amount),0,
-            if cache.is_some(){previous.to_vec()}else{Vec::new()},baseline)
+            if cache.is_some(){previous.to_vec()}else{Vec::new()},baseline,Vec::new())
     };
+    let targets=checkpoint_targets(stamps.len());
     for (ordinal,stamp) in stamps.iter().copied().enumerate().skip(start){
+        // Snapshots are taken BEFORE the dab; count is precisely the
+        // number already rendered, including the reservoir state.
+        if cache.is_some()&&targets.contains(&ordinal){
+            remember_wet_checkpoint(&mut checkpoints,ordinal,&back,&overlay,reservoir);
+        }
         let depth=grain_stamp_depth(brush.fixed_grain.as_ref(),stamp.pressure,seed,ordinal as u32);
         let cx=stamp.center[0]-x0 as f32;let cy=stamp.center[1]-y0 as f32;
         let rgb=reservoir.dab(pickup_color(&back,cx,cy));
@@ -5115,7 +5157,7 @@ fn render_wet_stamps(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBud
     if let Some((cache,generation))=cache{
         let baseline=baseline.ok_or("Missing wet checkpoint baseline")?;
         cache.entry=Some(WetPreviewEntry{generation,history,key,stamps,baseline,back,
-            overlay:overlay.clone(),reservoir});
+            overlay:overlay.clone(),reservoir,checkpoints});
         #[cfg(test)]
         {cache.reused_dabs=start;}
     }
@@ -5168,10 +5210,39 @@ mod wet_mix_tests{
         let a=wet_test_stamp(12.,12.);let b=wet_test_stamp(16.,14.);
         let c=wet_test_stamp(24.,18.);let left=wet_test_stamp(6.,18.);
         assert_wet_pixel_parity(&mut cache,&stroke,&brush,&history,&[a,b],1,0);
-        assert_wet_pixel_parity(&mut cache,&stroke,&brush,&history,&[a,c],1,0);
+        assert_wet_pixel_parity(&mut cache,&stroke,&brush,&history,&[a,c],1,1);
         assert_wet_pixel_parity(&mut cache,&stroke,&brush,&history,&[a,c,left],1,0);
         assert_wet_pixel_parity(&mut cache,&stroke,&brush,&[],&[a,c,left],1,0);
         assert_wet_pixel_parity(&mut cache,&stroke,&brush,&[],&[a,c,left],2,0);
+    }
+    #[test]
+    fn wet_rollback_reuses_nearest_valid_checkpoint_and_matches_pixels(){
+        let (stroke,brush,history)=wet_fixture();
+        let mut cache=WetPreviewCache::default();
+        // Fixed bounding dabs keep the crop identical even as the tail changes.
+        let mut stamps=vec![wet_test_stamp(6.,6.),wet_test_stamp(40.,40.)];
+        stamps.extend((0..38).map(|i|wet_test_stamp(12.+(i%7) as f32,18.+(i%5) as f32)));
+        assert_wet_pixel_parity(&mut cache,&stroke,&brush,&history,&stamps,1,0);
+        assert_eq!(cache.entry.as_ref().unwrap().checkpoints.iter().map(|c|c.count).collect::<Vec<_>>(),vec![8,39]);
+        stamps[39].flow=0.3;
+        assert_wet_pixel_parity(&mut cache,&stroke,&brush,&history,&stamps,1,39);
+        stamps[20].pressure=0.4;
+        assert_wet_pixel_parity(&mut cache,&stroke,&brush,&history,&stamps,1,8);
+        stamps[2].flow=0.2;
+        assert_wet_pixel_parity(&mut cache,&stroke,&brush,&history,&stamps,1,0);
+        assert!(cache.entry.as_ref().unwrap().checkpoints.len()<=MAX_WET_CHECKPOINTS);
+    }
+    #[test]
+    fn wet_rollback_expands_crop_and_rejects_shorter_origin_shift(){
+        let (stroke,brush,history)=wet_fixture();
+        let mut cache=WetPreviewCache::default();
+        let a=wet_test_stamp(12.,12.);let b=wet_test_stamp(16.,14.);
+        let c=wet_test_stamp(24.,18.);let d=wet_test_stamp(30.,22.);
+        assert_wet_pixel_parity(&mut cache,&stroke,&brush,&history,&[a,b,c],1,0);
+        assert_wet_pixel_parity(&mut cache,&stroke,&brush,&history,&[a,b,d],1,2);
+        assert_wet_pixel_parity(&mut cache,&stroke,&brush,&history,&[a,b],1,0);
+        cache.clear();
+        assert!(cache.entry.is_none());
     }
     #[test]
     fn wet_crop_overlap_rejects_different_baseline_and_copies_rows(){
