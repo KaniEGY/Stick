@@ -5065,17 +5065,38 @@ impl WetReservoir{
         (rgb,strength)
     }
 }
+use crate::raster_tiles::RgbaTiles;
+
+// Share the exact alpha-aware pickup math with dense reference tests.
+trait WetPixels{
+    fn width(&self)->u32;
+    fn height(&self)->u32;
+    fn pixel(&self,i:usize)->[u8;4];
+}
+impl WetPixels for RgbaTiles{
+    fn width(&self)->u32{RgbaTiles::width(self)}
+    fn height(&self)->u32{RgbaTiles::height(self)}
+    fn pixel(&self,i:usize)->[u8;4]{RgbaTiles::pixel(self,i).unwrap_or([0;4])}
+}
+#[cfg(test)]
+impl WetPixels for Pixmap{
+    fn width(&self)->u32{Pixmap::width(self)}
+    fn height(&self)->u32{Pixmap::height(self)}
+    fn pixel(&self,i:usize)->[u8;4]{
+        let p=&self.data()[i*4..i*4+4];[p[0],p[1],p[2],p[3]]
+    }
+}
 #[cfg(test)]
 fn pickup_color(back:&Pixmap,x:f32,y:f32)->Option<[f32;3]>{
     pickup_sample(back,x,y).map(|s|s.0)
 }
-fn pickup_sample(back:&Pixmap,x:f32,y:f32)->Option<([f32;3],f32)>{
+fn pickup_sample(back:&impl WetPixels,x:f32,y:f32)->Option<([f32;3],f32)>{
     let mut accum=[0.0f32;3];let mut weight=0.0;
     for dy in -1..=1{for dx in -1..=1{
         let px=x.floor() as i32+dx;let py=y.floor() as i32+dy;
         if px<0||py<0||px>=back.width() as i32||py>=back.height() as i32{continue;}
-        let i=(py as usize*back.width() as usize+px as usize)*4;
-        let p=&back.data()[i..i+4];
+        let i=py as usize*back.width() as usize+px as usize;
+        let p=back.pixel(i);
         for k in 0..3{accum[k]+=p[k] as f32;}
         weight+=p[3] as f32;
     }}
@@ -5116,7 +5137,7 @@ impl WetnessField{
         self.cells.replace_linear(i,cell)?;
         Ok(())
     }
-    fn pickup(&self,back:&Pixmap,x:f32,y:f32,ordinal:u32)->Option<([f32;3],f32)>{
+    fn pickup(&self,back:&impl WetPixels,x:f32,y:f32,ordinal:u32)->Option<([f32;3],f32)>{
         let mut rgb=[0.0f32;3];let mut weight=0.0;
         for dy in -1..=1{for dx in -1..=1{
             let px=x.floor() as i32+dx;let py=y.floor() as i32+dy;
@@ -5124,7 +5145,7 @@ impl WetnessField{
             let i=py as usize*back.width() as usize+px as usize;
             let wet=self.moisture(i,ordinal);
             let available=self.settings.rewet+(1.-self.settings.rewet)*wet;
-            let p=&back.data()[i*4..i*4+4];
+            let p=back.pixel(i);
             for k in 0..3{rgb[k]+=p[k] as f32*available;}
             weight+=p[3] as f32*available;
         }}
@@ -5133,7 +5154,7 @@ impl WetnessField{
     }
 }
 const FOOTPRINT_SAMPLES:u64=25;
-fn pickup_footprint(back:&Pixmap,cx:f32,cy:f32,stamp:&Stamp,tip:&TipMask)->Option<([f32;3],f32)>{
+fn pickup_footprint(back:&impl WetPixels,cx:f32,cy:f32,stamp:&Stamp,tip:&TipMask)->Option<([f32;3],f32)>{
     let mut rgb=[0.0f32;3];let mut alpha=0.0f32;let mut total=0.0f32;
     for iy in -2..=2{for ix in -2..=2{
         let u=ix as f32*0.4;let v=iy as f32*0.4;
@@ -5144,8 +5165,8 @@ fn pickup_footprint(back:&Pixmap,cx:f32,cy:f32,stamp:&Stamp,tip:&TipMask)->Optio
         let x=(cx+u*stamp.along[0]+v*stamp.across[0]).floor();
         let y=(cy+u*stamp.along[1]+v*stamp.across[1]).floor();
         if !x.is_finite()||!y.is_finite()||x<0.0||y<0.0||x>=back.width() as f32||y>=back.height() as f32{continue;}
-        let i=(y as usize*back.width() as usize+x as usize)*4;
-        let p=&back.data()[i..i+4];
+        let i=y as usize*back.width() as usize+x as usize;
+        let p=back.pixel(i);
         for k in 0..3{rgb[k]+=p[k] as f32*weight;}
         alpha+=p[3] as f32*weight;
     }}
@@ -5205,6 +5226,12 @@ fn over_pixel(pixel:&mut [u8],rgb:[f32;3],alpha:f32){
     let keep=1.0-alpha;
     for i in 0..3{pixel[i]=(rgb[i]*255.0*alpha+pixel[i] as f32*keep).round().clamp(0.0,255.0) as u8;}
     pixel[3]=(255.0*alpha+pixel[3] as f32*keep).round().clamp(0.0,255.0) as u8;
+}
+fn over_tile_pixel(tiles:&mut RgbaTiles,i:usize,rgb:[f32;3],alpha:f32)->Result<(),String>{
+    let mut p=tiles.pixel(i).ok_or("Wet tile coordinate out of bounds")?;
+    over_pixel(&mut p,rgb,alpha);
+    tiles.replace(i,p)?;
+    Ok(())
 }
 pub fn wet_mix_patch(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32)->Result<Option<Stroke>,String>{
     let (overlay,origin)=wet_mix_render(stroke,previous,w,h,WET_COMMIT)?;
@@ -5343,13 +5370,13 @@ struct WetPreviewEntry{
     input:Stroke,
     // Unmodified history crop is needed to prove overlap parity when a
     // larger crop is replayed. All three surfaces obey the preview cap.
-    baseline:Pixmap, back:Pixmap, overlay:Pixmap, reservoir:WetReservoir,
+    baseline:Pixmap, back:RgbaTiles, overlay:RgbaTiles, reservoir:WetReservoir,
     moisture:Option<WetnessField>,
     checkpoints:Vec<WetCheckpoint>,
 }
 const MAX_WET_CHECKPOINTS:usize=2;
 struct WetCheckpoint{
-    count:usize,back:Pixmap,overlay:Pixmap,reservoir:WetReservoir,moisture:Option<WetnessField>,
+    count:usize,back:RgbaTiles,overlay:RgbaTiles,reservoir:WetReservoir,moisture:Option<WetnessField>,
 }
 fn common_stamp_prefix(old:&[Stamp],new:&[Stamp])->usize{
     old.iter().zip(new).take_while(|(a,b)|a==b).count()
@@ -5358,7 +5385,7 @@ fn checkpoint_targets(count:usize)->[usize;2]{
     [count.saturating_sub(32),count.saturating_sub(1)]
 }
 fn remember_wet_checkpoint(checkpoints:&mut Vec<WetCheckpoint>,count:usize,
-    back:&Pixmap,overlay:&Pixmap,reservoir:WetReservoir,moisture:Option<&WetnessField>){
+    back:&RgbaTiles,overlay:&RgbaTiles,reservoir:WetReservoir,moisture:Option<&WetnessField>){
     if count==0||checkpoints.iter().any(|c|c.count==count){return;}
     // Keep at most two snapshots, in increasing ordinal order.
     if checkpoints.len()>=MAX_WET_CHECKPOINTS{checkpoints.remove(0);}
@@ -5598,9 +5625,14 @@ fn render_wet_stamps(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBud
             if pixmap_region_equal(&entry.baseline,&baseline,offset){
                 let mut back=baseline.clone();
                 let mut overlay=Pixmap::new(cw,ch).ok_or("Could not allocate wet overlay")?;
-                if !copy_pixmap_region(&saved_back,&mut back,offset)||!copy_pixmap_region(&saved_overlay,&mut overlay,offset){
+                // Dense transfer is retained only for crop rebasing. It
+                // copies transparent pixels too, not just source-over color.
+                if !copy_pixmap_region(&saved_back.to_pixmap()?,&mut back,offset)||
+                    !copy_pixmap_region(&saved_overlay.to_pixmap()?,&mut overlay,offset){
                     return Err("Invalid wet checkpoint dimensions".into());
                 }
+                let back=RgbaTiles::from_pixmap(&back)?;
+                let overlay=RgbaTiles::from_pixmap(&overlay)?;
                 // Old snapshots have smaller surfaces; discard them rather
                 // than multiplying the memory/replay cost on crop growth.
                 Some((back,overlay,saved_reservoir,None,start,entry.history,Some(baseline),Vec::new()))
@@ -5610,9 +5642,10 @@ fn render_wet_stamps(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBud
         }
     }else{None};
     let (mut back,mut overlay,mut reservoir,mut moisture,start,history,baseline,mut checkpoints)=if let Some(cached)=cached{cached}else{
-        let back=match fresh_baseline{Some(p)=>p,None=>replay_wet_history(previous,key.crop)?};
-        let overlay=Pixmap::new(cw,ch).ok_or("Could not allocate wet overlay")?;
-        let baseline=cache.is_some().then(||back.clone());
+        let dense=match fresh_baseline{Some(p)=>p,None=>replay_wet_history(previous,key.crop)?};
+        let back=RgbaTiles::from_pixmap(&dense)?;
+        let overlay=RgbaTiles::new(cw,ch)?;
+        let baseline=cache.is_some().then_some(dense);
         let moisture=wetness.map(|settings|WetnessField::new(cw,ch,settings)).transpose()?;
         (back,overlay,WetReservoir{wet_color_model,..WetReservoir::with_smudge(paint,amount,smudge).with_media(media)},moisture,0,
             if cache.is_some(){previous.to_vec()}else{Vec::new()},baseline,Vec::new())
@@ -5659,20 +5692,21 @@ fn render_wet_stamps(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBud
                 [x0 as f32+x as f32+0.5,y0 as f32+y as f32+0.5],[u,v],depth,cov);
             let a=(alpha*stamp.flow*coverage*deposit).clamp(0.0,1.0);
             if a<=0.0{continue;}
-            let i=(y as usize*cw as usize+x as usize)*4;
-            over_pixel(&mut back.data_mut()[i..i+4],rgb,a);
-            over_pixel(&mut overlay.data_mut()[i..i+4],rgb,a);
-            if let Some(field)=moisture.as_mut(){field.deposit(i/4,ordinal as u32,a)?;}
+            let i=y as usize*cw as usize+x as usize;
+            over_tile_pixel(&mut back,i,rgb,a)?;
+            over_tile_pixel(&mut overlay,i,rgb,a)?;
+            if let Some(field)=moisture.as_mut(){field.deposit(i,ordinal as u32,a)?;}
         }}
     }
+    let output=overlay.to_pixmap()?;
     if let Some((cache,generation))=cache{
         let baseline=baseline.ok_or("Missing wet checkpoint baseline")?;
         cache.entry=Some(WetPreviewEntry{generation,history,key,stamps,input:stroke.clone(),baseline,back,
-            overlay:overlay.clone(),reservoir,moisture,checkpoints});
+            overlay,reservoir,moisture,checkpoints});
         #[cfg(test)]
         {cache.reused_dabs=start;}
     }
-    Ok((overlay,(x0,y0)))
+    Ok((output,(x0,y0)))
 }
 #[cfg(test)]
 mod wet_mix_tests{
@@ -6178,6 +6212,26 @@ mod wet_mix_tests{
         let c=pickup_color(&p,1.0,1.0).unwrap();
         assert_eq!(c,[0.,0.,1.]);
         assert_eq!(mix_rgb([1.,0.,0.],c,0.5),[0.5,0.,0.5]);
+    }
+    #[test]
+    fn tiled_rgba_blending_and_pickup_match_dense_reference(){
+        let mut dense=Pixmap::new(257,132).unwrap();
+        dense.fill(tiny_skia::Color::from_rgba8(20,100,180,190));
+        let mut tiled=RgbaTiles::from_pixmap(&dense).unwrap();
+        let stamp=wet_test_stamp(128.,128.);
+        let tip=round_tip(16,0.8);
+        for (x,y,rgb,a) in [(127,127,[1.,0.,0.],0.5),(128,128,[0.,1.,0.],0.4),
+            (128,127,[0.,0.,1.],0.8),(256,131,[0.3,0.4,0.5],1.)]{
+            let i=y*257+x;
+            over_pixel(&mut dense.data_mut()[i*4..i*4+4],rgb,a);
+            over_tile_pixel(&mut tiled,i,rgb,a).unwrap();
+            assert_eq!(pickup_sample(&dense,128.,128.),pickup_sample(&tiled,128.,128.));
+            assert_eq!(pickup_footprint(&dense,128.,128.,&stamp,&tip),pickup_footprint(&tiled,128.,128.,&stamp,&tip));
+        }
+        assert_eq!(tiled.to_pixmap().unwrap().data(),dense.data());
+        let mut field=WetnessField::new(257,132,WetnessSettings::default()).unwrap();
+        field.deposit(128*257+128,0,0.8).unwrap();
+        assert_eq!(field.pickup(&dense,128.,128.,1),field.pickup(&tiled,128.,128.,1));
     }
     #[test]
     fn source_over_overlay_matches_sequential_composite(){

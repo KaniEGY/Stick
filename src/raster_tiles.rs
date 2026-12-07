@@ -90,9 +90,109 @@ impl<T:Copy+PartialEq> TilePlane<T>{
     }
 }
 
+/// Premultiplied RGBA crop storage. Import history in tile-sized batches;
+/// export only dirty rectangles into a zeroed Pixmap. The legacy PNG and
+/// texture paths continue to receive the exact same dense byte layout.
+#[derive(Clone)]
+pub(crate) struct RgbaTiles{
+    plane:TilePlane<[u8;4]>,
+}
+impl RgbaTiles{
+    pub(crate) fn new(w:u32,h:u32)->Result<Self,&'static str>{
+        Ok(Self{plane:TilePlane::new(w,h,[0;4],u64::from(w)*u64::from(h))?})
+    }
+    pub(crate) fn width(&self)->u32{self.plane.width}
+    pub(crate) fn height(&self)->u32{self.plane.height}
+    pub(crate) fn pixel(&self,i:usize)->Option<[u8;4]>{self.plane.get_linear(i)}
+    pub(crate) fn replace(&mut self,i:usize,value:[u8;4])->Result<bool,&'static str>{
+        self.plane.replace_linear(i,value)
+    }
+    pub(crate) fn from_pixmap(p:&tiny_skia::Pixmap)->Result<Self,&'static str>{
+        let mut out=Self::new(p.width(),p.height())?;
+        let stride=p.width() as usize*4;
+        for ty in 0..p.height().div_ceil(TILE){for tx in 0..p.width().div_ceil(TILE){
+            let (tw,th)=out.plane.tile_size(tx,ty);
+            let (x,y)=(tx*TILE,ty*TILE);
+            // Skip fully zero tiles without allocating a payload.
+            let nonzero=(0..th).any(|row|{
+                let start=(y+row) as usize*stride+x as usize*4;
+                p.data()[start..start+tw as usize*4].iter().any(|&v|v!=0)
+            });
+            if !nonzero{continue;}
+            let count=(tw*th) as usize;
+            let mut data=Vec::new();
+            data.try_reserve_exact(count).map_err(|_|"Could not import RGBA tile")?;
+            for row in 0..th{
+                let start=(y+row) as usize*stride+x as usize*4;
+                for px in p.data()[start..start+tw as usize*4].chunks_exact(4){
+                    data.push([px[0],px[1],px[2],px[3]]);
+                }
+            }
+            out.plane.tiles.insert((tx,ty),Tile{data:Arc::new(data),
+                dirty:DirtyRect{left:0,top:0,right:tw,bottom:th}});
+            out.plane.allocated_cells+=count as u64;
+        }}
+        Ok(out)
+    }
+    /// Copy accumulated dirty rectangles, including zero-valued pixels.
+    /// A zeroed destination reconstructs the full plane; a nonzero
+    /// destination must be a matching baseline for incremental use.
+    pub(crate) fn write_dirty(&self,dst:&mut tiny_skia::Pixmap)->Result<(),&'static str>{
+        if (dst.width(),dst.height())!=(self.width(),self.height()){
+            return Err("RGBA tile export dimensions differ");
+        }
+        let stride=self.width() as usize*4;
+        for (&(tx,ty),tile) in &self.plane.tiles{
+            let (tw,_)=self.plane.tile_size(tx,ty);
+            let r=tile.dirty;
+            for row in r.top..r.bottom{
+                let start=(row*tw+r.left) as usize;
+                let end=(row*tw+r.right) as usize;
+                let at=(ty*TILE+row) as usize*stride+(tx*TILE+r.left) as usize*4;
+                let dst=&mut dst.data_mut()[at..at+(end-start)*4];
+                for (to,from) in dst.chunks_exact_mut(4).zip(&tile.data[start..end]){
+                    to.copy_from_slice(from);
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn to_pixmap(&self)->Result<tiny_skia::Pixmap,&'static str>{
+        let mut p=tiny_skia::Pixmap::new(self.width(),self.height()).ok_or("Could not allocate RGBA crop output")?;
+        self.write_dirty(&mut p)?;
+        Ok(p)
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn rgba_import_and_dirty_export_preserve_cross_tile_pixels(){
+        let mut dense=tiny_skia::Pixmap::new(257,129).unwrap();
+        for (x,y,rgba) in [(127,127,[20,40,80,128]),(128,128,[0,0,200,255]),(256,128,[20,0,0,20])]{
+            let i=(y*257+x)*4;
+            dense.data_mut()[i..i+4].copy_from_slice(&rgba);
+        }
+        let mut tiled=RgbaTiles::from_pixmap(&dense).unwrap();
+        assert_eq!(tiled.plane.tiles.len(),3);
+        assert_eq!(tiled.to_pixmap().unwrap().data(),dense.data());
+        let snapshot=tiled.clone();
+        tiled.replace(128*257+128,[0;4]).unwrap();
+        let mut expected=dense.clone();
+        expected.data_mut()[(128*257+128)*4..(128*257+129)*4].fill(0);
+        assert_eq!(tiled.to_pixmap().unwrap().data(),expected.data());
+        assert_eq!(snapshot.to_pixmap().unwrap().data(),dense.data());
+        tiled.write_dirty(&mut dense).unwrap();
+        assert_eq!(dense.data(),expected.data());
+        assert!(tiled.write_dirty(&mut tiny_skia::Pixmap::new(1,1).unwrap()).is_err());
+    }
+    #[test]
+    fn empty_rgba_plane_exports_without_allocated_tiles(){
+        let tiled=RgbaTiles::new(513,129).unwrap();
+        assert!(tiled.plane.tiles.is_empty());
+        assert!(tiled.to_pixmap().unwrap().data().iter().all(|&v|v==0));
+    }
     #[test]
     fn sparse_edge_tiles_and_budget_fail_closed(){
         let mut p=TilePlane::new(257,129,0u32,129).unwrap();
