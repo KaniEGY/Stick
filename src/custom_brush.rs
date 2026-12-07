@@ -600,9 +600,11 @@ pub struct SmudgeSettings{
     pub footprint:bool,
     #[serde(default)]
     pub pressure_pickup:bool,
+    #[serde(default)]
+    pub displacement:bool,
 }
 impl Default for SmudgeSettings{
-    fn default()->Self{Self{pickup:0.65,retention:0.95,mix:1.0,footprint:false,pressure_pickup:false}}
+    fn default()->Self{Self{pickup:0.65,retention:0.95,mix:1.0,footprint:false,pressure_pickup:false,displacement:false}}
 }
 impl SmudgeSettings{
     fn normalized(self)->Self{
@@ -4966,6 +4968,13 @@ pub fn wet_mix_for_stroke(stroke:&Stroke)->bool{
     let Some(id)=stroke_custom_id(stroke) else{return false;};
     runtime().read().ok().and_then(|m|m.get(id).map(|b|wet_enabled(&b.meta))).unwrap_or(false)
 }
+pub(crate) fn displacement_for_stroke(stroke:&Stroke)->Option<SmudgeSettings>{
+    let id=stroke_custom_id(stroke)?;
+    let brushes=runtime().read().ok()?;
+    let meta=&brushes.get(id)?.meta;
+    if meta.media.is_some(){return None;}
+    meta.smudge.filter(|s|s.displacement).map(SmudgeSettings::normalized)
+}
 pub fn pure_smudge_for_stroke(stroke:&Stroke)->bool{
     let Some(id)=stroke_custom_id(stroke) else{return false;};
     runtime().read().ok().and_then(|m|m.get(id).map(|b|
@@ -4973,7 +4982,7 @@ pub fn pure_smudge_for_stroke(stroke:&Stroke)->bool{
 }
 fn wet_enabled(meta:&CustomBrushMeta)->bool{
     if meta.media.is_some(){return true;}
-    if let Some(s)=meta.smudge.map(SmudgeSettings::normalized){s.mix>0.0}
+    if let Some(s)=meta.smudge.map(SmudgeSettings::normalized){s.displacement||s.mix>0.0}
     else{meta.wet_mix.is_finite()&&meta.wet_mix>0.01}
 }
 const MAX_WET_PIXELS:u64=4*1024*1024;
@@ -6019,7 +6028,7 @@ mod wet_mix_tests{
     #[test]
     fn smudge_pixels_match_full_replay_and_blank_layer_stays_blank(){
         let (mut stroke,mut brush,history)=wet_fixture();
-        brush.meta.wet_mix=0.;brush.meta.smudge=Some(SmudgeSettings{pickup:1.,retention:0.8,mix:1.,footprint:true,pressure_pickup:true});
+        brush.meta.wet_mix=0.;brush.meta.smudge=Some(SmudgeSettings{pickup:1.,retention:0.8,mix:1.,footprint:true,pressure_pickup:true,displacement:false});
         stroke.base_width=6.;
         let (blank,_)=render_wet_dabs(&stroke,&[],96,64,WET_COMMIT,&brush,None).unwrap();
         assert!(blank.data().iter().all(|v|*v==0));
@@ -6738,7 +6747,13 @@ pub fn studio_freehand(meta:&CustomBrushMeta,resources:&StudioResources,paths:&[
         let stroke=Stroke{points:points.clone(),color:[rgb[0],rgb[1],rgb[2],255],fill_color:None,base_width:meta.default_size.clamp(1.0,64.0),
             is_vector:false,brush_preset:crate::project::KritaBrushPreset::GPenInk,opacity:meta.opacity,
             brush_texture_id:Some(format!("custom:{}:studio-sample-{i}",meta.id)),tip_shape:crate::project::BrushTipShape::Round};
-        if wet{
+        if let Some(settings)=meta.smudge.filter(|s|s.displacement&&meta.media.is_none()).map(SmudgeSettings::normalized){
+            if let Some(result)=crate::raster_patch::displace_composited_strokes(&history,&[stroke],360,168,None,settings)?{
+                history=result;
+                canvas.fill(tiny_skia::Color::from_rgba8(250,250,250,255));
+                for patch in &history{crate::raster_patch::render(&mut canvas,patch,Transform::identity());}
+            }
+        }else if wet{
             // Four short strokes; cap work more tightly than final canvas commit.
             let budget=WetBudget{pixels:128*1024,work:2*1024*1024,points:96,previous:5,previous_points:64};
             let (pix,origin)=render_wet_dabs(&stroke,&history,360,168,budget,&brush,None)?;

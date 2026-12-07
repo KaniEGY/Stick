@@ -4520,7 +4520,7 @@ impl StickApp {
             }
         }
         let lang = self.config.lang;
-        let smart_shape=if self.config.smart_shape_enabled {
+        let smart_shape=if self.config.smart_shape_enabled && custom_brush::displacement_for_stroke(&stroke).is_none() {
             drawing_power::recognize_smart_shape(&stroke.points)
         } else {None};
         if let Some(recognized)=smart_shape {
@@ -4558,8 +4558,47 @@ impl StickApp {
                 return;
             }
         }
+        let displacement=custom_brush::displacement_for_stroke(&stroke);
         let wet=custom_brush::wet_mix_for_stroke(&stroke);
         let mut strokes_to_add=self.symmetry_strokes(stroke);
+        if let Some(settings)=displacement{
+            let result=(||->Result<Option<Vec<Stroke>>,String>{
+                if self.is_active_layer_locked(){return Err("Layer is locked".into());}
+                let layer=self.project.layers.get(self.active_layer_idx).ok_or("No active layer")?;
+                let frame=layer.keyframes.get(&self.current_frame).ok_or("Displacement requires an authored raster keyframe")?;
+                if layer.is_guide||layer.background.is_some()||layer.effect!=LayerEffectPreset::None||
+                    !frame.media_items.is_empty()||!frame.text_items.is_empty()||!frame.symbol_instances.is_empty()||
+                    frame.motion_tween||frame.tween_mode!=crate::project::TweenMode::None{
+                    return Err("Displacement requires a raster-only keyframe without effects or tweening".into());
+                }
+                if self.pixel_selection.is_some()&&self.pixel_selection_context!=Some(self.selection_context()){
+                    return Err("Pixel selection is stale".into());
+                }
+                raster_patch::displace_composited_strokes(&frame.strokes,&strokes_to_add,self.project.width,
+                    self.project.height,self.pixel_selection.as_ref(),settings)
+            })();
+            match result{
+                Ok(Some(replacement))=>{
+                    if let Some(frame)=self.project.layers.get_mut(self.active_layer_idx)
+                        .and_then(|l|l.keyframes.get_mut(&self.current_frame)){
+                        frame.strokes=replacement;
+                        frame.timeline_marker=FrameMarkerKind::Legacy;
+                        self.has_unsaved_changes=true;
+                    }
+                    self.selected_stroke_indices.clear();
+                    self.selected_vector_nodes.clear();
+                    self.selected_vector_node=None;
+                    self.layer_preview_cache.clear();
+                    self.wet_preview_cache.clear();
+                    self.record_frame_drawn_activity(now_time);
+                    self.status_message=tr(self.config.lang,"Displacement applied; undo restores original raster patches.",
+                        "تم تطبيق إزاحة البكسلات؛ التراجع يعيد ضربات الراستر الأصلية.");
+                }
+                Ok(None)=>{self.undo_stack.pop();}
+                Err(e)=>{self.status_message=e;self.undo_stack.pop();}
+            }
+            return;
+        }
         if wet {
             let result=(||->Result<Vec<Stroke>,String>{
                 let layer=self.project.layers.get(self.active_layer_idx).ok_or("No active layer")?;
@@ -13072,7 +13111,7 @@ impl eframe::App for StickApp {
                 // single ordinary layer stroke. Symmetry continues to use
                 // the dry preview until sequential wet replay is supported.
                 let wet_preview=if previews.len()==1&&stroke.points.len()<=256&&
-                    self.editing_symbol_name.is_none()&&custom_brush::wet_mix_for_stroke(stroke){
+                    self.editing_symbol_name.is_none()&&custom_brush::wet_mix_for_stroke(stroke)&&custom_brush::displacement_for_stroke(stroke).is_none(){
                     self.project.layers.get(self.active_layer_idx).and_then(|layer|{
                         if layer.background.is_some()||layer.effect!=crate::project::LayerEffectPreset::None{return None;}
                         let frame=self.project.evaluate_layer_at_frame(layer,self.current_frame);
@@ -13089,7 +13128,7 @@ impl eframe::App for StickApp {
                 self.wet_preview_cache.clear();
                 // A dry foreground preview would falsely show paint for
                 // pure smudge when the wet preview budget is exceeded.
-                if !custom_brush::pure_smudge_for_stroke(stroke){
+                if !custom_brush::pure_smudge_for_stroke(stroke)&&custom_brush::displacement_for_stroke(stroke).is_none(){
                 for (slot,preview) in previews.into_iter().enumerate() {
                     if let Some(mask)=self.pixel_selection.as_ref() {
                         raster_patch::preview_clipped(&painter,&preview,self.project.width,self.project.height,mask,slot,&to_screen);

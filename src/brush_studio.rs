@@ -301,7 +301,13 @@ impl BrushStudio{
                             slider(ui,&mut s.mix,0.0..=1.0,tr(lang,"Smudge mix","نسبة اللون المسحوب"));
                             ui.checkbox(&mut s.footprint,tr(lang,"Sample the rotated brush footprint","التقاط اللون من مساحة رأس الفرشة"));
                             ui.checkbox(&mut s.pressure_pickup,tr(lang,"Pressure controls pickup","ضغط القلم يتحكم في التقاط اللون"));
-                            ui.small(tr(lang,"100% mix carries sampled color only; no foreground paint on a blank layer.","عند 100% يتم نقل اللون الملتقط فقط دون إضافة لون الفرشة إلى طبقة فارغة."));
+                            ui.checkbox(&mut s.displacement,tr(lang,"Pixel displacement (bake raster frame)","إزاحة البكسلات (دمج فريم الراستر)"));
+                            if s.displacement{
+                                ui.small(tr(lang,"Moves premultiplied color and alpha using a round tip. Pickup and mix control strength; optional pressure. Other wet controls are inactive. Canvas applies on release, raster-only keyframes up to 4 Mi-pixels. Undo restores original patches.",
+                                    "ينقل اللون والشفافية برأس دائري. الالتقاط والمزج يحددان القوة والضغط اختياري. باقي إعدادات الرطوبة غير نشطة. النتيجة عند رفع القلم لفريم راستر فقط حتى 4 ميبي بكسل. التراجع يعيد الضربات الأصلية."));
+                            }else{
+                                ui.small(tr(lang,"100% mix carries sampled color only; no foreground paint on a blank layer.","عند 100% يتم نقل اللون الملتقط فقط دون إضافة لون الفرشة إلى طبقة فارغة."));
+                            }
                         }else{
                             slider(ui,&mut self.edited.wet_mix,0.0..=1.0,tr(lang,"Legacy wet pickup","التقاط اللون بالنظام القديم"));
                         }

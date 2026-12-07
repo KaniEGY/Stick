@@ -184,10 +184,25 @@ fn render_decoded(p:&mut Pixmap,s:&Stroke,ts:Transform,img:&Pixmap){
 /// None means unchanged; Some(empty) means a successful transparent frame.
 pub(crate) fn clear_composited_selection(strokes:&[Stroke],w:u32,h:u32,
     mask:&crate::pixel_selection::PixelSelection)->Result<Option<Vec<Stroke>>,String>{
+    if strokes.is_empty()||mask.count()==0{return Ok(None);}
+    let mut dense=replacement_baseline(strokes,w,h)?;
+    let mut tiled=crate::raster_tiles::RgbaTiles::from_pixmap(&dense)?;
+    tiled.acknowledge();
+    let mut changed=false;
+    for (i,p) in dense.data().chunks_exact(4).enumerate(){
+        if p[3]>0&&mask.contains((i%w as usize) as u32,(i/w as usize) as u32){
+            changed|=tiled.replace(i,[0;4])?;
+        }
+    }
+    if !changed{return Ok(None);}
+    tiled.sync_pending(&mut dense)?;
+    Ok(Some(encode_replacement(&dense)?))
+}
+
+fn replacement_baseline(strokes:&[Stroke],w:u32,h:u32)->Result<Pixmap,String>{
     if w==0||h==0||u64::from(w)*u64::from(h)>MAX_PIXELS{
         return Err("Raster frame exceeds replacement pixel budget".into());
     }
-    if strokes.is_empty()||mask.count()==0{return Ok(None);}
     if strokes.len()>2048{return Err("Raster frame exceeds replacement history budget".into());}
     let mut dense=Pixmap::new(w,h).ok_or("Could not allocate raster replacement")?;
     let mut replay_pixels=0u64;
@@ -211,20 +226,112 @@ pub(crate) fn clear_composited_selection(strokes:&[Stroke],w:u32,h:u32,
         if replay_pixels>MAX_PIXELS*4{return Err("Raster frame exceeds replacement replay budget".into());}
         render_decoded(&mut dense,s,Transform::identity(),&img);
     }
-    let mut tiled=crate::raster_tiles::RgbaTiles::from_pixmap(&dense)?;
-    tiled.acknowledge();
+    Ok(dense)
+}
+fn encode_replacement(dense:&Pixmap)->Result<Vec<Stroke>,String>{
+    if dense.data().chunks_exact(4).all(|p|p[3]==0){return Ok(Vec::new());}
+    let patch=from_pixmap_tiled(dense,(0,0)).filter(is_tiled)
+        .ok_or("Could not encode exact replacement; original frame preserved")?;
+    Ok(vec![patch])
+}
+
+const DISPLACE_WORK:u64=8*1024*1024;
+const DISPLACE_PIXELS:u64=4*1024*1024;
+type SelectionMask=crate::pixel_selection::PixelSelection;
+type TileImage=crate::raster_tiles::RgbaTiles;
+
+// Sample the premultiplied field at pixel-center coordinates. With a
+// selection, do not read any contributing neighbor outside that mask.
+fn displaced_sample(image:&TileImage,x:f32,y:f32,mask:Option<&SelectionMask>)->Option<[f32;4]>{
+    let (fx,fy)=(x-0.5,y-0.5);
+    let (ix,iy)=(fx.floor() as i32,fy.floor() as i32);
+    let (u,v)=(fx-ix as f32,fy-iy as f32);
+    let mut rgba=[0.;4];
+    for (dx,dy,weight) in [(0,0,(1.-u)*(1.-v)),(1,0,u*(1.-v)),(0,1,(1.-u)*v),(1,1,u*v)]{
+        if weight<=0.{continue;}
+        let (sx,sy)=(ix+dx,iy+dy);
+        let inside=sx>=0&&sy>=0&&sx<image.width() as i32&&sy<image.height() as i32;
+        if mask.is_some_and(|m|!inside||!m.contains(sx as u32,sy as u32)){return None;}
+        if !inside{continue;}
+        let pixel=image.pixel(sy as usize*image.width() as usize+sx as usize)?;
+        for k in 0..4{rgba[k]+=pixel[k] as f32*weight;}
+    }
+    Some(rgba)
+}
+// Backward advection with a radial falloff. Stage every write before
+// applying any, so a dab never reads its own already-modified pixels.
+fn displace_dab(image:&mut TileImage,center:(f32,f32),delta:(f32,f32),radius:f32,strength:f32,
+    mask:Option<&SelectionMask>,work:&mut u64)->Result<bool,String>{
+    let (w,h)=(image.width(),image.height());
+    let (cx,cy)=center;
+    let l=(cx-radius).floor().clamp(0.,w as f32) as u32;
+    let r=(cx+radius).ceil().clamp(0.,w as f32) as u32;
+    let t=(cy-radius).floor().clamp(0.,h as f32) as u32;
+    let b=(cy+radius).ceil().clamp(0.,h as f32) as u32;
+    let count=u64::from(r-l)*u64::from(b-t);
+    *work=work.saturating_add(count);
+    if *work>DISPLACE_WORK{return Err("Displacement exceeds pixel work budget".into());}
+    let mut updates=Vec::new();
+    updates.try_reserve_exact(count as usize).map_err(|_|"Could not allocate displacement dab")?;
+    for y in t..b{for x in l..r{
+        if mask.is_some_and(|m|!m.contains(x,y)){continue;}
+        let (px,py)=(x as f32+0.5,y as f32+0.5);
+        let distance=(px-cx).hypot(py-cy)/radius;
+        if distance>=1.{continue;}
+        let blend=(1.-distance)*strength;
+        let i=y as usize*w as usize+x as usize;
+        let old=image.pixel(i).ok_or("Invalid displacement pixel")?;
+        let Some(sample)=displaced_sample(image,px-delta.0,py-delta.1,mask) else{continue;};
+        let mut value:[u8;4]=std::array::from_fn(|k|
+            (old[k] as f32*(1.-blend)+sample[k]*blend).round().clamp(0.,255.) as u8);
+        for k in 0..3{value[k]=value[k].min(value[3]);}
+        if value!=old{updates.push((i,value));}
+    }}
+    let changed=!updates.is_empty();
+    for (i,p) in updates{image.replace(i,p)?;}
+    Ok(changed)
+}
+
+/// Bounded, opt-in destructive smudge for raster-only frames. An entire
+/// gesture is prepared off-document, then committed as a single bake.
+pub(crate) fn displace_composited_strokes(strokes:&[Stroke],gestures:&[Stroke],w:u32,h:u32,
+    mask:Option<&SelectionMask>,settings:crate::custom_brush::SmudgeSettings)->Result<Option<Vec<Stroke>>,String>{
+    if u64::from(w)*u64::from(h)>DISPLACE_PIXELS{return Err("Displacement canvas exceeds 4 Mi-pixel budget".into());}
+    if gestures.len()>16{return Err("Too many symmetry gestures for displacement".into());}
+    if strokes.is_empty(){return Ok(None);}
+    let mut dense=replacement_baseline(strokes,w,h)?;
+    let mut image=TileImage::from_pixmap(&dense)?;
+    image.acknowledge();
+    let mut work=0u64;
     let mut changed=false;
-    for (i,p) in dense.data().chunks_exact(4).enumerate(){
-        if p[3]>0&&mask.contains((i%w as usize) as u32,(i/w as usize) as u32){
-            changed|=tiled.replace(i,[0;4])?;
+    for stroke in gestures{
+        if stroke.is_vector||!stroke.base_width.is_finite()||!stroke.opacity.is_finite()||
+            stroke.points.len()>20_000||stroke.points.iter().any(|p|!p.x.is_finite()||!p.y.is_finite()||
+                !p.pressure.is_finite()||p.x<0.||p.y<0.||p.x>w as f32||p.y>h as f32){
+            return Err("Invalid displacement gesture".into());
+        }
+        let radius=(stroke.base_width.abs()*0.5).clamp(1.,64.);
+        let spacing=(radius*0.5).clamp(0.5,4.);
+        let strength=(settings.pickup*settings.mix*stroke.opacity.clamp(0.,1.)).clamp(0.,1.);
+        if strength<=0.{continue;}
+        for pair in stroke.points.windows(2){
+            let (a,b)=(&pair[0],&pair[1]);
+            let (dx,dy)=(b.x-a.x,b.y-a.y);
+            let dist=dx.hypot(dy);
+            if dist<=0.0001{continue;}
+            let steps=(dist/spacing).ceil() as u32;
+            if steps>8192{return Err("Displacement segment exceeds sample budget".into());}
+            let delta=(dx/steps as f32,dy/steps as f32);
+            for j in 1..=steps{
+                let f=j as f32/steps as f32;
+                let pressure=if settings.pressure_pickup{(a.pressure+(b.pressure-a.pressure)*f).clamp(0.,1.)}else{1.};
+                changed|=displace_dab(&mut image,(a.x+dx*f,a.y+dy*f),delta,radius,strength*pressure,mask,&mut work)?;
+            }
         }
     }
     if !changed{return Ok(None);}
-    tiled.sync_pending(&mut dense)?;
-    if dense.data().chunks_exact(4).all(|p|p[3]==0){return Ok(Some(Vec::new()));}
-    let patch=from_pixmap_tiled(&dense,(0,0)).filter(is_tiled)
-        .ok_or("Could not encode exact replacement; original frame preserved")?;
-    Ok(Some(vec![patch]))
+    image.sync_pending(&mut dense)?;
+    Ok(Some(encode_replacement(&dense)?))
 }
 
 pub fn preview<F:Fn(egui::Pos2)->egui::Pos2>(painter:&egui::Painter,s:&Stroke,opacity:f32,ox:f32,oy:f32,to_screen:&F) {
@@ -399,6 +506,49 @@ pub fn clipped(s:&Stroke,w:u32,h:u32,mask:&crate::pixel_selection::PixelSelectio
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn displacement_moves_premultiplied_color_and_alpha_across_tile_boundary(){
+        let mut img=TileImage::new(260,3).unwrap();
+        let source=260+127;
+        img.replace(source,[100,20,0,128]).unwrap();
+        let mut work=0;
+        assert!(displace_dab(&mut img,(127.5,1.5),(1.,0.),1.,1.,None,&mut work).unwrap());
+        assert_eq!(img.pixel(source),Some([0;4]));
+        img.replace(source,[100,20,0,128]).unwrap();
+        assert!(displace_dab(&mut img,(128.5,1.5),(1.,0.),1.,1.,None,&mut work).unwrap());
+        assert_eq!(img.pixel(source+1),Some([100,20,0,128]));
+        let mut selector=Pixmap::new(260,3).unwrap();
+        selector.data_mut()[(source+1)*4..(source+2)*4].copy_from_slice(&[0,255,0,255]);
+        let mut mask=SelectionMask::empty(260,3).unwrap();
+        assert!(mask.select_connected_color(selector.data(),(128,1),0));
+        let before=img.to_pixmap().unwrap();
+        assert!(!displace_dab(&mut img,(128.5,1.5),(1.,0.),1.,1.,Some(&mask),&mut work).unwrap());
+        assert_eq!(img.to_pixmap().unwrap().data(),before.data());
+        let mut work=DISPLACE_WORK;
+        assert!(displace_dab(&mut img,(128.5,1.5),(1.,0.),1.,1.,None,&mut work).is_err());
+    }
+    #[test]
+    fn displacement_transaction_preserves_original_and_replays_exactly(){
+        let mut src=Pixmap::new(16,4).unwrap();
+        src.data_mut()[(16+5)*4..(16+6)*4].copy_from_slice(&[100,30,0,128]);
+        src.data_mut()[(16+14)*4..(16+15)*4].copy_from_slice(&[20,30,40,255]);
+        let history=vec![from_pixmap_tiled(&src,(0,0)).unwrap()];
+        let mut gesture=history[0].clone();
+        gesture.base_width=4.;
+        gesture.points=vec![StrokePoint{pen:None,x:5.5,y:1.5,pressure:1.},StrokePoint{pen:None,x:6.5,y:1.5,pressure:1.}];
+        let settings=crate::custom_brush::SmudgeSettings{pickup:1.,mix:1.,..Default::default()};
+        let result=displace_composited_strokes(&history,&[gesture.clone()],16,4,None,settings).unwrap().unwrap();
+        let again=displace_composited_strokes(&history,&[gesture],16,4,None,settings).unwrap().unwrap();
+        assert_eq!(result,again);
+        let mut dst=Pixmap::new(16,4).unwrap();
+        for s in &result{render(&mut dst,s,Transform::identity());}
+        assert_eq!(&dst.data()[(16+6)*4..(16+7)*4],&[100,30,0,128]);
+        assert!(dst.data()[(16+5)*4+3]<128);
+        assert_eq!(&dst.data()[(16+14)*4..(16+15)*4],&[20,30,40,255]);
+        let mut original=Pixmap::new(16,4).unwrap();
+        render(&mut original,&history[0],Transform::identity());
+        assert_eq!(original.data(),src.data());
+    }
     #[test]
     fn composite_replacement_clears_overlapping_paint_and_keeps_other_pixels(){
         let mut bottom=Pixmap::new(130,1).unwrap();
