@@ -185,6 +185,7 @@ pub struct WinTabTest{
     session:Option<wintab_probe::Session>,
     pub state:WinTabTestState,
     pub latest:Option<wintab_probe::Packet>,
+    pub normalized:Option<wintab_probe::NormalizedPacket>,
     pub packets:u64,
 }
 #[cfg(windows)]
@@ -192,7 +193,7 @@ impl WinTabTest{
     pub fn start(&mut self,frame:&eframe::Frame){
         use raw_window_handle::{HasWindowHandle,RawWindowHandle};
         if self.session.is_some(){return;}
-        self.latest=None;self.packets=0;
+        self.latest=None;self.normalized=None;self.packets=0;
         let hwnd=frame.window_handle().ok().and_then(|h|match h.as_raw(){
             RawWindowHandle::Win32(win)=>Some(win.hwnd.get() as usize),_=>None,
         });
@@ -208,9 +209,12 @@ impl WinTabTest{
             self.stop();return;
         }
         match session.poll(){
-            Ok((count,packet))=>{
+            Ok((count,packet,normalized))=>{
                 self.packets=self.packets.saturating_add(count as u64);
-                if let Some(packet)=packet{self.latest=Some(packet);}
+                if let Some(packet)=packet{
+                    self.latest=Some(packet);
+                    self.normalized=normalized;
+                }
                 ctx.request_repaint_after(Duration::from_millis(16));
             }
             Err(())=>{
@@ -376,6 +380,39 @@ mod wintab_probe {
         pub x:i32,pub y:i32,pub pressure:u32,
     }
     const _:()=assert!(std::mem::size_of::<Packet>()==24);
+
+    /// Coordinates are in the effective context's output space, not window
+    /// pixels. Negative extents preserve the driver's reversed-axis mapping.
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    struct Mapping{
+        device:u32, origin:[i32;2], extent:[i32;2], pressure:Option<WinTabAxis>,
+    }
+    #[derive(Clone,Copy,Debug,PartialEq)]
+    pub struct NormalizedPacket{
+        pub x:Option<f32>,pub y:Option<f32>,pub pressure:Option<f32>,
+    }
+    fn unit_axis(value:i64,origin:i64,extent:i64)->Option<f32>{
+        if extent==0{return None;}
+        let value=(value-origin) as f64/extent as f64;
+        if !(0.0..=1.0).contains(&value){return None;}
+        Some(value as f32)
+    }
+    impl Mapping{
+        fn from_context(lc:&LogContext,pressure:Option<WinTabAxis>)->Self{
+            Self{device:lc.device,origin:[lc.out_origin[0],lc.out_origin[1]],
+                extent:[lc.out_extent[0],lc.out_extent[1]],pressure}
+        }
+        fn normalize(&self,p:Packet)->NormalizedPacket{
+            let coordinate=|v:i32,i:usize|unit_axis(i64::from(v),i64::from(self.origin[i]),i64::from(self.extent[i]));
+            NormalizedPacket{x:coordinate(p.x,0),y:coordinate(p.y,1),
+                pressure:self.pressure.and_then(|a|{
+                    let extent=i64::from(a.max)-i64::from(a.min);
+                    if a.min<0||extent<=0{return None;}
+                    unit_axis(i64::from(p.pressure),i64::from(a.min),extent)
+                })}
+        }
+    }
+
     type ContextHandle=*mut c_void;
     type Open=unsafe extern "system" fn(HWND,*mut LogContext,i32)->ContextHandle;
     type Close=unsafe extern "system" fn(ContextHandle)->i32;
@@ -403,6 +440,7 @@ mod wintab_probe {
         close:Close,
         get:Get,
         packets:Packets,
+        mapping:Mapping,
         started:std::time::Instant,
         _module:Module,
     }
@@ -437,38 +475,65 @@ mod wintab_probe {
             if lc.device>=MAX_DEVICES{return None;}
             let supported=u32_value(read_info(query,category,DVC_PKTDATA,4))?;
             if supported&PACKET_MASK!=PACKET_MASK{return None;}
+            let pressure=read_info(query,category,DVC_NPRESSURE,16).as_deref().and_then(axis)
+                .filter(|a|a.min>=0);
+            let requested_device=lc.device;
             lc=configure_context(lc);
             let handle=unsafe{open(hwnd as HWND,&mut lc,0)};
             if handle.is_null(){return None;}
             // Install RAII before further calls so all failure paths close it.
-            let session=Self{handle,hwnd,close,get,packets,started:std::time::Instant::now(),_module:module};
-            if !session.check_layout()||unsafe{enable(handle,1)}==0{return None;}
+            let mut session=Self{handle,hwnd,close,get,packets,mapping:Mapping::from_context(&lc,pressure),
+                started:std::time::Instant::now(),_module:module};
+            let effective=session.effective_context()?;
+            if effective.device!=requested_device{return None;}
+            session.mapping=Mapping::from_context(&effective,pressure);
+            if unsafe{enable(handle,1)}==0{return None;}
             Some(session)
         }
-        fn check_layout(&self)->bool{
+        fn effective_context(&self)->Option<LogContext>{
             // Zero is a valid initial bit pattern for this integer-only struct.
             let mut lc:LogContext=unsafe{std::mem::zeroed()};
-            (unsafe{(self.get)(self.handle,&mut lc)!=0})&&layout_matches(&lc)
+            ((unsafe{(self.get)(self.handle,&mut lc)!=0})&&layout_matches(&lc)).then_some(lc)
         }
         pub(super) fn is_current(&self)->bool{
             self.started.elapsed()<std::time::Duration::from_secs(15)&&
                 unsafe{GetForegroundWindow()} as usize==self.hwnd
         }
-        pub(super) fn poll(&self)->Result<(usize,Option<Packet>),()>{
-            // Verify the effective layout before polling; a changed context
-            // must not be decoded using the original packet structure.
-            if !self.check_layout(){return Err(());}
+        pub(super) fn poll(&self)->Result<(usize,Option<Packet>,Option<NormalizedPacket>),()>{
+            // Never normalize queued packets with a different coordinate
+            // mapping or pressure calibration after a driver context change.
+            let lc=self.effective_context().ok_or(())?;
+            if Mapping::from_context(&lc,self.mapping.pressure)!=self.mapping{return Err(());}
             let mut buffer=[Packet::default();MAX_PACKETS];
             let n=unsafe{(self.packets)(self.handle,MAX_PACKETS as i32,buffer.as_mut_ptr().cast())};
             let n=usize::try_from(n).map_err(|_|())?;
             if n>MAX_PACKETS{return Err(());}
-            Ok((n,n.checked_sub(1).map(|index|buffer[index])))
+            let last=n.checked_sub(1).map(|index|buffer[index]);
+            Ok((n,last,last.map(|packet|self.mapping.normalize(packet))))
         }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn normalize_context_coordinates_and_pressure_without_guessing(){
+            let mapping=Mapping{device:0,origin:[100,500],extent:[1000,-400],
+                pressure:Some(WinTabAxis{min:100,max:8100})};
+            let p=Packet{x:600,y:400,pressure:4100,..Default::default()};
+            assert_eq!(mapping.normalize(p),NormalizedPacket{x:Some(0.5),y:Some(0.25),pressure:Some(0.5)});
+            let invalid=Packet{x:99,y:501,pressure:8101,..p};
+            assert_eq!(mapping.normalize(invalid),NormalizedPacket{x:None,y:None,pressure:None});
+            let unknown=Mapping{extent:[0,0],pressure:None,..mapping};
+            assert_eq!(unknown.normalize(p),NormalizedPacket{x:None,y:None,pressure:None});
+        }
+        #[test]
+        fn normalization_respects_extreme_ranges_and_zero_pressure(){
+            assert_eq!(unit_axis(i64::from(i32::MAX),i64::from(i32::MIN),i64::from(u32::MAX)),Some(1.0));
+            assert_eq!(unit_axis(0,0,8191),Some(0.0));
+            assert_eq!(unit_axis(8191,0,8191),Some(1.0));
+            assert_eq!(unit_axis(10,10,0),None);
+        }
         #[test]
         fn context_packet_layout_is_explicit_and_keeps_system_cursor(){
             let mut lc:LogContext=unsafe{std::mem::zeroed()};

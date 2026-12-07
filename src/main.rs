@@ -9336,6 +9336,13 @@ impl eframe::App for StickApp {
                         ui.small(format!("X: {} · Y: {} · {}: {}",p.x,p.y,tr(lang,"Raw pressure","الضغط الخام"),p.pressure));
                         ui.small(format!("Time: {} · Cursor: {} · Buttons: 0x{:X}",p.time,p.cursor,p.buttons));
                     }
+                    if let Some(p)=self.native_pen.wintab_test.normalized{
+                        let unit=|v:Option<f32>|v.map(|v|format!("{:.1}%",v*100.0)).unwrap_or_else(||"—".into());
+                        ui.small(format!("{}: X {} · Y {} · {} {}",tr(lang,"Normalized context","قيم السياق الموحدة"),
+                            unit(p.x),unit(p.y),tr(lang,"Pressure","الضغط"),unit(p.pressure)));
+                        ui.small(tr(lang,"Context coordinates are not canvas or screen pixels.",
+                            "إحداثيات السياق ليست بكسلات اللوحة أو الشاشة."));
+                    }
                     ui.small(tr(lang,"Experimental diagnostic only; packets are not used for drawing. The test closes on focus loss or after 15 seconds.",
                         "اختبار تجريبي فقط؛ الحزم لا تستخدم للرسم. ينتهي عند فقدان التركيز أو بعد 15 ثانية."));
                 }
