@@ -195,6 +195,8 @@ pub struct WinTabTest{
     last_candidate:Option<(u32,f32,egui::Pos2,Instant)>,
     pub matched_batches:u64,
     pub unmatched_batches:u64,
+    pub rejected_timing_batches:u64,
+    pub packet_age_ms:Option<u32>,
     pub packets:u64,
 }
 #[cfg(windows)]
@@ -208,7 +210,8 @@ impl WinTabTest{
         self.arbitration=Default::default();
         self.live_pressure=None;self.last_candidate=None;
         self.live=live;
-        self.matched_batches=0;self.unmatched_batches=0;self.packets=0;
+        self.matched_batches=0;self.unmatched_batches=0;self.rejected_timing_batches=0;
+        self.packet_age_ms=None;self.packets=0;
         let hwnd=frame.window_handle().ok().and_then(|h|match h.as_raw(){
             RawWindowHandle::Win32(win)=>Some(win.hwnd.get() as usize),_=>None,
         });
@@ -219,6 +222,7 @@ impl WinTabTest{
     pub fn stop(&mut self){
         if self.session.take().is_some(){self.state=WinTabTestState::Finished;}
         self.position=None;self.tip_down=None;self.live=false;self.last_candidate=None;
+        self.packet_age_ms=None;
     }
     pub fn update(&mut self,ctx:&egui::Context){
         let Some(session)=self.session.as_mut() else{return;};
@@ -226,7 +230,12 @@ impl WinTabTest{
             self.stop();return;
         }
         match session.poll(){
-            Ok((count,packet,normalized))=>{
+            Ok(batch)=>{
+                let (count,packet,normalized)=(batch.count,batch.last,batch.normalized);
+                self.packet_age_ms=batch.age_ms;
+                if count>0&&!batch.timing_ok{
+                    self.rejected_timing_batches=self.rejected_timing_batches.saturating_add(1);
+                }
                 self.packets=self.packets.saturating_add(count as u64);
                 self.position=None;self.tip_down=None;
                 if let Some(packet)=packet{
@@ -237,11 +246,14 @@ impl WinTabTest{
                     self.tip_down=session.tip_down(packet);
                     // A saturated batch may still have a queued backlog.
                     // Exclude it from live selection, even if its final point matches.
-                    if count<64&&self.tip_down==Some(true){
+                    if count<64&&batch.timing_ok&&self.tip_down==Some(true){
                         if let Some((p,position))=normalized.and_then(|n|n.pressure).zip(self.position){
                             if p>0.001&&position.matches_cursor{
-                                self.last_candidate=Some((packet.cursor,p,
-                                    egui::pos2(position.client_points[0],position.client_points[1]),Instant::now()));
+                                // The hold budget includes time already spent in the driver queue.
+                                if let Some(when)=batch.age_ms.and_then(|age|Instant::now().checked_sub(Duration::from_millis(u64::from(age)))){
+                                    self.last_candidate=Some((packet.cursor,p,
+                                        egui::pos2(position.client_points[0],position.client_points[1]),when));
+                                }
                             }
                         }
                     }
@@ -256,6 +268,7 @@ impl WinTabTest{
             Err(())=>{
                 self.session=None;
                 self.position=None;self.tip_down=None;self.live=false;self.last_candidate=None;
+                self.packet_age_ms=None;
                 self.state=WinTabTestState::Failed;
             }
         }
@@ -321,8 +334,8 @@ impl WinTabTest{
         let active=self.state==WinTabTestState::Running;
         let live=active&&self.live&&allow_live&&unambiguous;
         let fresh=if active&&self.tip_down==Some(true)&&self.position.is_some(){
-            self.last_candidate.zip(pointer).and_then(|((id,p,pos,_),pointer)|
-                (pos.distance(pointer)<=16.0).then_some((id,p)))
+            self.last_candidate.zip(pointer).and_then(|((id,p,pos,when),pointer)|
+                (when.elapsed()<=Duration::from_millis(120)&&pos.distance(pointer)<=16.0).then_some((id,p)))
         }else{None};
         let held=if active&&self.position.is_none()&&self.tip_down.is_none(){
             self.last_candidate.zip(pointer).and_then(|((id,p,pos,when),pointer)|
@@ -340,7 +353,8 @@ mod wintab_probe {
     use windows_sys::Win32::{
         Foundation::{FreeLibrary, HMODULE, HWND, POINT, RECT},
         Graphics::Gdi::ScreenToClient,
-        System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+        System::{LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+            SystemInformation::GetTickCount},
         UI::WindowsAndMessaging::{GetForegroundWindow,GetCursorPos,GetClientRect},
     };
 
@@ -480,7 +494,7 @@ mod wintab_probe {
     const _:()=assert!(std::mem::size_of::<LogContext>()==172);
     // Absolute packet fields in ascending PK bit order. No pointers or
     // variable-size extension fields are requested.
-    const PACKET_MASK:u32=0x0002|0x0004|0x0020|0x0040|0x0080|0x0100|0x0400;
+    const PACKET_MASK:u32=0x0002|0x0004|0x0010|0x0020|0x0040|0x0080|0x0100|0x0400;
     const CXO_SYSTEM:u32=0x0001;
     const CXO_MESSAGES:u32=0x0004;
     const WTI_DEFSYSCTX:u32=4;
@@ -488,10 +502,50 @@ mod wintab_probe {
     #[repr(C)]
     #[derive(Clone,Copy,Debug,Default)]
     pub struct Packet{
-        pub status:u32,pub time:u32,pub cursor:u32,pub buttons:u32,
+        pub status:u32,pub time:u32,pub serial:u32,pub cursor:u32,pub buttons:u32,
         pub x:i32,pub y:i32,pub pressure:u32,
     }
-    const _:()=assert!(std::mem::size_of::<Packet>()==28);
+    const _:()=assert!(std::mem::size_of::<Packet>()==32);
+
+    // Some drivers use a different time base. Reject such samples from the
+    // experimental live path; diagnostics still expose the raw packet.
+    const MAX_PACKET_AGE_MS:u32=120;
+    const CLOCK_LEAD_TOLERANCE_MS:u32=32;
+    fn packet_age(now:u32,then:u32)->Option<u32>{
+        let age=now.wrapping_sub(then);
+        if age<=MAX_PACKET_AGE_MS{return Some(age);}
+        let lead=then.wrapping_sub(now);
+        if lead<=CLOCK_LEAD_TOLERANCE_MS{return Some(0);}
+        None
+    }
+    #[derive(Default)]
+    struct PacketSequence{last:Option<(u32,u32)>}
+    impl PacketSequence{
+        fn observe(&mut self,p:Packet)->bool{
+            let Some((serial,time))=self.last else{
+                self.last=Some((p.serial,p.time));return true;
+            };
+            let step=p.serial.wrapping_sub(serial);
+            // Serial may wrap at 2^32. Repeated/backward serials cannot
+            // move the baseline; equal timestamps on distinct packets are valid.
+            if step==0||step>=0x8000_0000{return false;}
+            let forward_time=p.time.wrapping_sub(time)<0x8000_0000;
+            self.last=Some((p.serial,p.time));
+            step==1&&forward_time
+        }
+        fn validate(&mut self,packets:&[Packet],now:u32)->(bool,Option<u32>){
+            let mut ok=true;
+            for &p in packets{
+                let ordered=self.observe(p);
+                ok &= ordered&&packet_age(now,p.time).is_some()&&p.status&INVALID_PACKET_STATUS==0;
+            }
+            (ok,packets.last().and_then(|p|packet_age(now,p.time)))
+        }
+    }
+    pub(super) struct PolledBatch{
+        pub count:usize,pub last:Option<Packet>,pub normalized:Option<NormalizedPacket>,
+        pub timing_ok:bool,pub age_ms:Option<u32>,
+    }
     const WTI_CURSORS:u32=200;
     const CSR_PKTDATA:u32=3;
     const CSR_BUTTONMAP:u32=7;
@@ -615,6 +669,7 @@ mod wintab_probe {
         packets:Packets,
         mapping:Mapping,
         tip_masks:Vec<(u32,u32)>,
+        sequence:PacketSequence,
         started:std::time::Instant,
         _module:Module,
     }
@@ -658,7 +713,7 @@ mod wintab_probe {
             if handle.is_null(){return None;}
             // Install RAII before further calls so all failure paths close it.
             let mut session=Self{handle,hwnd,close,get,packets,mapping:Mapping::from_context(&lc,pressure),
-                tip_masks,started:std::time::Instant::now(),_module:module};
+                tip_masks,sequence:Default::default(),started:std::time::Instant::now(),_module:module};
             let effective=session.effective_context()?;
             if effective.device!=requested_device{return None;}
             session.mapping=Mapping::from_context(&effective,pressure);
@@ -694,7 +749,7 @@ mod wintab_probe {
             compare_client([point.x,point.y],[cursor.x,cursor.y],
                 [rect.right.checked_sub(rect.left)?,rect.bottom.checked_sub(rect.top)?],scale)
         }
-        pub(super) fn poll(&self)->Result<(usize,Option<Packet>,Option<NormalizedPacket>),()>{
+        pub(super) fn poll(&mut self)->Result<PolledBatch,()>{
             // Never normalize queued packets with a different coordinate
             // mapping or pressure calibration after a driver context change.
             let lc=self.effective_context().ok_or(())?;
@@ -703,14 +758,48 @@ mod wintab_probe {
             let n=unsafe{(self.packets)(self.handle,MAX_PACKETS as i32,buffer.as_mut_ptr().cast())};
             let n=usize::try_from(n).map_err(|_|())?;
             if n>MAX_PACKETS{return Err(());}
+            let (timing_ok,age_ms)=self.sequence.validate(&buffer[..n],unsafe{GetTickCount()});
             let last=n.checked_sub(1).map(|index|buffer[index]);
-            Ok((n,last,last.map(|packet|self.mapping.normalize(packet))))
+            Ok(PolledBatch{count:n,last,normalized:last.map(|packet|self.mapping.normalize(packet)),
+                timing_ok,age_ms})
         }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn packet_age_rejects_stale_and_incompatible_clocks_and_handles_wrap(){
+            assert_eq!(packet_age(1000,900),Some(100));
+            assert_eq!(packet_age(1000,879),None);
+            assert_eq!(packet_age(1000,1032),Some(0));
+            assert_eq!(packet_age(1000,1033),None);
+            assert_eq!(packet_age(10,u32::MAX-4),Some(15));
+            assert_eq!(packet_age(u32::MAX-4,10),Some(0));
+        }
+        #[test]
+        fn sequence_checks_duplicates_gaps_and_timestamp_order(){
+            let mut seq=PacketSequence::default();
+            let p=|serial,time|Packet{serial,time,..Default::default()};
+            assert!(seq.observe(p(u32::MAX,100)));
+            assert!(seq.observe(p(0,100)));
+            assert!(!seq.observe(p(0,100)));
+            assert!(!seq.observe(p(u32::MAX,99)));
+            assert!(seq.observe(p(1,101)));
+            assert!(!seq.observe(p(3,102)));
+            assert!(seq.observe(p(4,103)));
+            assert!(!seq.observe(p(5,102)));
+        }
+        #[test]
+        fn batch_validation_rejects_hidden_stale_or_invalid_packets(){
+            let mut seq=PacketSequence::default();
+            let p=|serial,time,status|Packet{serial,time,status,..Default::default()};
+            assert_eq!(seq.validate(&[p(1,100,0),p(2,101,0)],110),(true,Some(9)));
+            assert_eq!(seq.validate(&[p(3,102,2),p(4,103,0)],110),(false,Some(7)));
+            assert_eq!(seq.validate(&[p(5,104,0),p(6,299,0)],300),(false,Some(1)));
+            assert_eq!(seq.validate(&[],300),(true,None));
+            assert_eq!(seq.validate(&[p(7,301,0)],301),(true,Some(0)));
+        }
         #[test]
         fn output_and_system_scaling_respects_reversed_axes(){
             assert_eq!(screen_axis(250,0,1000,-1920,1920),Some(-1440));
@@ -821,9 +910,10 @@ mod wintab_probe {
         }
         #[test]
         fn packet_layout_is_fixed_width_in_native_field_order(){
-            assert_eq!(std::mem::size_of::<Packet>(),28);
-            assert_eq!(std::mem::offset_of!(Packet,pressure),24);
-            assert_eq!(std::mem::offset_of!(Packet,x),16);
+            assert_eq!(std::mem::size_of::<Packet>(),32);
+            assert_eq!(std::mem::offset_of!(Packet,serial),8);
+            assert_eq!(std::mem::offset_of!(Packet,pressure),28);
+            assert_eq!(std::mem::offset_of!(Packet,x),20);
             assert_eq!(std::mem::offset_of!(LogContext,packet_data),64);
         }
         #[test]

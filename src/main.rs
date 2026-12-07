@@ -9354,7 +9354,7 @@ impl eframe::App for StickApp {
                     ui.small(format!("{}: {}",tr(lang,"Packets received","الحزم المستلمة"),self.native_pen.wintab_test.packets));
                     if let Some(p)=self.native_pen.wintab_test.latest{
                         ui.small(format!("X: {} · Y: {} · {}: {}",p.x,p.y,tr(lang,"Raw pressure","الضغط الخام"),p.pressure));
-                        ui.small(format!("Time: {} · Cursor: {} · Buttons: 0x{:X}",p.time,p.cursor,p.buttons));
+                        ui.small(format!("Time: {} · Serial: {} · Cursor: {} · Buttons: 0x{:X}",p.time,p.serial,p.cursor,p.buttons));
                     }
                     if let Some(p)=self.native_pen.wintab_test.normalized{
                         let unit=|v:Option<f32>|v.map(|v|format!("{:.1}%",v*100.0)).unwrap_or_else(||"—".into());
@@ -9371,6 +9371,9 @@ impl eframe::App for StickApp {
                     }
                     ui.small(format!("{}: {} / {}",tr(lang,"Matched / unmatched batches","الدفعات المتطابقة / غير المتطابقة"),
                         self.native_pen.wintab_test.matched_batches,self.native_pen.wintab_test.unmatched_batches));
+                    ui.small(format!("{}: {} · {}: {}",tr(lang,"Timing/status rejected batches","الدفعات المرفوضة بالتوقيت أو الحالة"),
+                        self.native_pen.wintab_test.rejected_timing_batches,tr(lang,"Last packet age (ms)","عمر آخر حزمة (مللي ثانية)"),
+                        self.native_pen.wintab_test.packet_age_ms.map(|age|age.to_string()).unwrap_or_else(||"—".into())));
                     let tip=match self.native_pen.wintab_test.tip_down{
                         Some(true)=>tr(lang,"Down","ملامس"),Some(false)=>tr(lang,"Up","مرفوع"),
                         None=>tr(lang,"Unknown","غير معروف"),
