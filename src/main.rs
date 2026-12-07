@@ -7257,7 +7257,9 @@ impl eframe::App for StickApp {
             self.native_pen.wintab_test.maintain(_frame,
                 self.config.wintab_persistent_enabled&&self.config.tablet_pressure_enabled,
                 focused,!pointer_down&&!pointer_pressed&&!pointer_released,probe_busy);
-            self.native_pen.wintab_test.update(ctx);
+            let tablet_interaction=pointer_down||pointer_pressed||pointer_released||
+                ctx.input(|i|i.events.iter().any(|event|matches!(event,egui::Event::PointerMoved(_)|egui::Event::Touch{..})));
+            self.native_pen.wintab_test.update(ctx,tablet_interaction);
         }
         let native_sample=self.native_pen.update(_frame,self.config.native_tablet_enabled);
         let pixels_per_point=ctx.pixels_per_point();
@@ -9397,6 +9399,15 @@ impl eframe::App for StickApp {
                     ui.small(format!("{}: {} · {}: {}",tr(lang,"Timing/status rejected batches","الدفعات المرفوضة بالتوقيت أو الحالة"),
                         self.native_pen.wintab_test.rejected_timing_batches,tr(lang,"Last packet age (ms)","عمر آخر حزمة (مللي ثانية)"),
                         self.native_pen.wintab_test.packet_age_ms.map(|age|age.to_string()).unwrap_or_else(||"—".into())));
+                    if self.native_pen.wintab_test.state==WinTabTestState::Running{
+                        ui.small(if self.native_pen.wintab_test.orientation_fallback{
+                            tr(lang,"Pressure-only fallback: extended context rejected","الرجوع للضغط فقط: التعريف رفض السياق الممتد")
+                        }else if self.native_pen.wintab_test.orientation_enabled{
+                            tr(lang,"Orientation packet layout enabled","حزم الميل والدوران مفعّلة")
+                        }else{
+                            tr(lang,"Pressure-only packet layout","حزم الضغط فقط")
+                        });
+                    }
                     if let Some(p)=self.native_pen.wintab_test.orientation{
                         let angle=|v:Option<f32>|v.map(|v|format!("{v:.1}°")).unwrap_or_else(||"—".into());
                         ui.small(format!("WinTab Tilt X/Y: {} / {} · Twist: {}",angle(p.tilt_x),angle(p.tilt_y),angle(p.rotation)));

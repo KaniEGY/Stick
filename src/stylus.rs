@@ -195,6 +195,10 @@ pub struct WinTabTest{
     persistent_requested:bool,
     pub live_pressure:Option<f32>,
     pub orientation:Option<crate::project::PenPose>,
+    pub orientation_enabled:bool,
+    pub orientation_fallback:bool,
+    idle_polls:u32,
+    next_poll:Option<Instant>,
     // Hold a recent pressure only while the pointer stays stationary.
     last_candidate:Option<(u32,f32,egui::Pos2,Instant)>,
     pub matched_batches:u64,
@@ -214,13 +218,18 @@ impl WinTabTest{
         if self.session.is_some()||self.arbitration.live_selected{return;}
         self.latest=None;self.normalized=None;self.position=None;self.tip_down=None;
         self.persistent_session=persistent;
-        self.orientation=None;
+        self.orientation=None;self.orientation_enabled=false;self.orientation_fallback=false;
+        self.idle_polls=0;self.next_poll=None;
         self.arbitration=Default::default();
         self.live_pressure=None;self.last_candidate=None;
         self.live=live;
         self.matched_batches=0;self.unmatched_batches=0;self.rejected_timing_batches=0;
         self.packet_age_ms=None;self.packets=0;
         self.session=window_handle(frame).and_then(wintab_probe::Session::open);
+        if let Some(session)=&self.session{
+            self.orientation_enabled=session.orientation_enabled();
+            self.orientation_fallback=session.orientation_fallback();
+        }
         self.state=if self.session.is_some(){WinTabTestState::Running}else{WinTabTestState::Failed};
         if self.session.is_none(){
             self.live=false;self.persistent_session=false;
@@ -252,13 +261,22 @@ impl WinTabTest{
         if self.session.take().is_some(){self.state=WinTabTestState::Finished;}
         self.position=None;self.tip_down=None;self.live=false;self.last_candidate=None;
         self.persistent_session=false;
-        self.orientation=None;
+        self.orientation=None;self.orientation_enabled=false;self.orientation_fallback=false;
+        self.idle_polls=0;self.next_poll=None;
         self.packet_age_ms=None;
     }
-    pub fn update(&mut self,ctx:&egui::Context){
+    pub fn update(&mut self,ctx:&egui::Context,interaction:bool){
         let Some(session)=self.session.as_mut() else{return;};
         if !session.is_current(self.persistent_session){
             self.stop();return;
+        }
+        // Even a skipped poll must not present a previous packet as fresh.
+        self.position=None;self.tip_down=None;self.orientation=None;self.packet_age_ms=None;
+        let now=Instant::now();
+        if !interaction{
+            if let Some(wait)=self.next_poll.and_then(|due|due.checked_duration_since(now)).filter(|d|!d.is_zero()){
+                ctx.request_repaint_after(wait);return;
+            }
         }
         match session.poll(){
             Ok(batch)=>{
@@ -298,7 +316,10 @@ impl WinTabTest{
                         self.unmatched_batches=self.unmatched_batches.saturating_add(1);
                     }
                 }
-                ctx.request_repaint_after(Duration::from_millis(16));
+                self.idle_polls=if interaction||count>0{0}else{self.idle_polls.saturating_add(1)};
+                let delay=poll_delay(self.idle_polls);
+                self.next_poll=Instant::now().checked_add(delay);
+                ctx.request_repaint_after(delay);
             }
             Err(())=>{
                 self.session=None;
@@ -306,10 +327,16 @@ impl WinTabTest{
                 self.persistent_session=false;
                 self.position=None;self.tip_down=None;self.live=false;self.last_candidate=None;
                 self.packet_age_ms=None;self.orientation=None;
+                self.orientation_enabled=false;self.orientation_fallback=false;
+                self.idle_polls=0;self.next_poll=None;
                 self.state=WinTabTestState::Failed;
             }
         }
     }
+}
+#[cfg(windows)]
+fn poll_delay(idle_polls:u32)->Duration{
+    Duration::from_millis(match idle_polls{0..=3=>16,4..=15=>32,_=>64})
 }
 #[cfg(windows)]
 fn window_handle(frame:&eframe::Frame)->Option<usize>{
@@ -785,6 +812,7 @@ mod wintab_probe {
         tip_masks:Vec<(u32,u32,bool)>,
         orientation_axes:OrientationAxes,
         packet_mask:u32,
+        orientation_fallback:bool,
         sequence:PacketSequence,
         started:std::time::Instant,
         _module:Module,
@@ -795,8 +823,23 @@ mod wintab_probe {
     pub(super) fn is_foreground(hwnd:usize)->bool{
         hwnd!=0&&unsafe{GetForegroundWindow()} as usize==hwnd
     }
+    // Retry the baseline at most once and only if an extended context
+    // was actually attempted. A failed attempt drops its context and DLL
+    // before the next attempt starts.
+    fn open_with_fallback<T>(mut attempt:impl FnMut(bool,&mut bool)->Option<T>)->Option<(T,bool)>{
+        let mut extended=false;
+        if let Some(session)=attempt(true,&mut extended){return Some((session,false));}
+        if !extended{return None;}
+        let mut ignored=false;
+        attempt(false,&mut ignored).map(|session|(session,true))
+    }
     impl Session{
         pub(super) fn open(hwnd:usize)->Option<Self>{
+            let (mut session,fallback)=open_with_fallback(|allow,extended|Self::open_mode(hwnd,allow,extended))?;
+            session.orientation_fallback=fallback;
+            Some(session)
+        }
+        fn open_mode(hwnd:usize,allow_orientation:bool,extended:&mut bool)->Option<Self>{
             if !is_foreground(hwnd){return None;}
             let name:Vec<u16>="Wintab32.dll".encode_utf16().chain(Some(0)).collect();
             let handle=unsafe{LoadLibraryExW(name.as_ptr(),std::ptr::null_mut(),LOAD_LIBRARY_SEARCH_SYSTEM32)};
@@ -830,8 +873,9 @@ mod wintab_probe {
             let orientation_axes=read_info(query,category,DVC_ORIENTATION,48)
                 .as_deref().map(OrientationAxes::parse).unwrap_or_default();
             let mut packet_mask=PACKET_MASK;
-            if supported&PK_ORIENTATION!=0&&orientation_axes.available()&&tip_masks.iter().any(|v|v.2){
+            if allow_orientation&&supported&PK_ORIENTATION!=0&&orientation_axes.available()&&tip_masks.iter().any(|v|v.2){
                 packet_mask|=PK_ORIENTATION;
+                *extended=true;
             }
             lc=configure_context(lc);
             lc.packet_data=packet_mask;lc.move_mask=packet_mask;
@@ -839,7 +883,8 @@ mod wintab_probe {
             if handle.is_null(){return None;}
             // Install RAII before further calls so all failure paths close it.
             let mut session=Self{handle,hwnd,close,get,packets,mapping:Mapping::from_context(&lc,pressure),
-                tip_masks,orientation_axes,packet_mask,sequence:Default::default(),started:std::time::Instant::now(),_module:module};
+                tip_masks,orientation_axes,packet_mask,orientation_fallback:false,
+                sequence:Default::default(),started:std::time::Instant::now(),_module:module};
             let effective=session.effective_context()?;
             if effective.device!=requested_device{return None;}
             session.mapping=Mapping::from_context(&effective,pressure);
@@ -851,6 +896,8 @@ mod wintab_probe {
             let mut lc:LogContext=unsafe{std::mem::zeroed()};
             ((unsafe{(self.get)(self.handle,&mut lc)!=0})&&layout_matches_mask(&lc,self.packet_mask)).then_some(lc)
         }
+        pub(super) fn orientation_enabled(&self)->bool{self.packet_mask&PK_ORIENTATION!=0}
+        pub(super) fn orientation_fallback(&self)->bool{self.orientation_fallback}
         pub(super) fn window(&self)->usize{self.hwnd}
         pub(super) fn is_current(&self,persistent:bool)->bool{
             (persistent||self.started.elapsed()<std::time::Duration::from_secs(15))&&
@@ -906,6 +953,39 @@ mod wintab_probe {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn orientation_open_fallback_is_single_and_only_after_extended_attempt(){
+            let mut calls=Vec::new();
+            let result=open_with_fallback(|allow,extended|{
+                calls.push(allow);
+                *extended=allow;
+                (!allow).then_some(42)
+            });
+            assert_eq!(result,Some((42,true)));
+            assert_eq!(calls,vec![true,false]);
+            calls.clear();
+            let result=open_with_fallback(|allow,_|{calls.push(allow);None::<i32>});
+            assert_eq!(result,None);
+            assert_eq!(calls,vec![true]);
+            calls.clear();
+            let result=open_with_fallback(|allow,extended|{calls.push(allow);*extended=true;Some(7)});
+            assert_eq!(result,Some((7,false)));
+            assert_eq!(calls,vec![true]);
+            calls.clear();
+            let result=open_with_fallback(|allow,extended|{calls.push(allow);*extended=allow;None::<i32>});
+            assert_eq!(result,None);
+            assert_eq!(calls,vec![true,false]);
+        }
+        #[test]
+        fn idle_poll_delay_is_bounded_and_resets_on_activity(){
+            use super::super::poll_delay;
+            assert_eq!(poll_delay(0).as_millis(),16);
+            assert_eq!(poll_delay(3).as_millis(),16);
+            assert_eq!(poll_delay(4).as_millis(),32);
+            assert_eq!(poll_delay(15).as_millis(),32);
+            assert_eq!(poll_delay(16).as_millis(),64);
+            assert_eq!(poll_delay(u32::MAX).as_millis(),64);
+        }
         #[test]
         fn optional_orientation_layout_decodes_without_changing_base_stride(){
             let base=[1,2,3,4,5,6,7,8];
