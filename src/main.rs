@@ -3574,6 +3574,9 @@ impl StickApp {
     fn raster_bucket_fill(&mut self,seed:egui::Pos2) {
         let (w,h)=(self.project.width,self.project.height);
         if seed.x<0. || seed.y<0. || seed.x>=w as f32 || seed.y>=h as f32 {return;}
+        if !pixel_selection::PixelSelection::supports_dense(w,h){
+            self.status_message=tr(self.config.lang,"Canvas too large for dense raster fill; use manual selection","الكانفا كبيرة على التعبئة الراستر الكثيفة؛ استخدم التحديد اليدوي");return;
+        }
         let Some(mut region)=pixel_selection::PixelSelection::empty(w,h) else {
             self.status_message=tr(self.config.lang,"Canvas too large for raster fill","الكانفا كبيرة على التعبئة الراستر");return;
         };
@@ -12573,7 +12576,10 @@ impl eframe::App for StickApp {
                             let (w,h)=(self.project.width,self.project.height);
                             if stage_pos.x>=0.0 && stage_pos.y>=0.0
                                 && stage_pos.x<w as f32 && stage_pos.y<h as f32 {
-                                if let Some(mut mask)=pixel_selection::PixelSelection::empty(w,h) {
+                                if !pixel_selection::PixelSelection::supports_dense(w,h){
+                                    self.status_message=tr(self.config.lang,"Smart color selection exceeds dense canvas limit; use manual selection",
+                                        "التحديد الذكي يتجاوز حد اللوحة الكثيفة؛ استخدم التحديد اليدوي");
+                                }else if let Some(mut mask)=pixel_selection::PixelSelection::empty(w,h) {
                                     let pix=exporter::render_frame_pixmap(&self.project,self.current_frame,
                                         self.project.background_transparent,self.project.background_color);
                                     let seed=(stage_pos.x.floor() as u32,stage_pos.y.floor() as u32);

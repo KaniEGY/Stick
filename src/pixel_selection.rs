@@ -3,7 +3,67 @@
 //! Independent of egui and the project schema, so the selection logic can be
 //! tested without a window or mutating existing documents.
 
-const MAX_PIXELS: usize = 16 * 1024 * 1024;
+const MAX_DENSE_PIXELS: usize = 16 * 1024 * 1024;
+const MAX_MASK_SIDE:u32=8192;
+const MAX_MASK_PIXELS:usize=64*1024*1024;
+
+/// Exact binary selection, one bit per canvas pixel. Word range edits
+/// avoid per-pixel work for long scanline spans. Tail bits stay zero.
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct PackedMask{len:usize,words:Vec<u64>}
+impl PackedMask{
+    fn new(len:usize)->Option<Self>{
+        let count=len.div_ceil(64);
+        let mut words=Vec::new();
+        words.try_reserve_exact(count).ok()?;
+        words.resize(count,0);
+        Some(Self{len,words})
+    }
+    fn len(&self)->usize{self.len}
+    fn get(&self,i:usize)->bool{
+        i<self.len&&(self.words[i/64]&(1u64<<(i%64)))!=0
+    }
+    fn set(&mut self,i:usize,value:bool){
+        debug_assert!(i<self.len);
+        let bit=1u64<<(i%64);
+        if value{self.words[i/64]|=bit;}else{self.words[i/64]&=!bit;}
+    }
+    fn clear(&mut self){self.words.fill(0);}
+    fn count(&self)->usize{self.words.iter().map(|w|w.count_ones() as usize).sum()}
+    fn range_mask(start:usize,end:usize)->u64{
+        let low=u64::MAX<<(start%64);
+        let high=if end%64==0{u64::MAX}else{(1u64<<(end%64))-1};
+        low&high
+    }
+    fn set_range(&mut self,start:usize,end:usize,value:bool){
+        if start>=end{return;}
+        debug_assert!(end<=self.len);
+        let first=start/64;let last=(end-1)/64;
+        for i in first..=last{
+            let l=start.max(i*64);let r=end.min((i+1)*64);
+            let mask=Self::range_mask(l,r);
+            if value{self.words[i]|=mask;}else{self.words[i]&=!mask;}
+        }
+    }
+    fn any_range(&self,start:usize,end:usize)->bool{
+        if start>=end{return false;}
+        debug_assert!(end<=self.len);
+        (start/64..=(end-1)/64).any(|i|{
+            let mask=Self::range_mask(start.max(i*64),end.min((i+1)*64));
+            self.words[i]&mask!=0
+        })
+    }
+    fn ones(&self)->impl Iterator<Item=usize>+'_{
+        self.words.iter().copied().enumerate().flat_map(|(i,mut bits)|{
+            std::iter::from_fn(move ||{
+                if bits==0{return None;}
+                let bit=bits.trailing_zeros() as usize;
+                bits&=bits-1;
+                Some(i*64+bit)
+            })
+        })
+    }
+}
 const MAX_POLYGON_POINTS: usize = 4096;
 const MAX_SMART_EDGES: usize = 1_048_576;
 
@@ -30,15 +90,21 @@ pub enum EditMode {
 pub struct PixelSelection {
     width: u32,
     height: u32,
-    selected: Vec<bool>,
+    selected: PackedMask,
     smart_edges: Vec<SmartEdge>,
 }
 
 impl PixelSelection {
     pub fn empty(width: u32, height: u32) -> Option<Self> {
         let count = (width as usize).checked_mul(height as usize)?;
-        if count == 0 || count > MAX_PIXELS { return None; }
-        Some(Self { width, height, selected: vec![false; count], smart_edges: Vec::new() })
+        if count==0||count>MAX_MASK_PIXELS||width>MAX_MASK_SIDE||height>MAX_MASK_SIDE{return None;}
+        Some(Self { width, height, selected: PackedMask::new(count)?, smart_edges: Vec::new() })
+    }
+
+    // Dense color/flood/paint callers retain the old allocation ceiling.
+    pub(crate) fn supports_dense(width:u32,height:u32)->bool{
+        let count=u64::from(width)*u64::from(height);
+        count>0&&count<=MAX_DENSE_PIXELS as u64&&width<=MAX_MASK_SIDE&&height<=MAX_MASK_SIDE
     }
 
     fn index(&self, x: u32, y: u32) -> Option<usize> {
@@ -47,19 +113,19 @@ impl PixelSelection {
     }
 
     fn valid_pixels(&self, rgba: &[u8]) -> bool {
-        rgba.len() == self.selected.len() * 4
+        Self::supports_dense(self.width,self.height)&&rgba.len() == self.selected.len() * 4
     }
 
     pub fn contains(&self, x: u32, y: u32) -> bool {
-        self.index(x, y).is_some_and(|i| self.selected[i])
+        self.index(x, y).is_some_and(|i| self.selected.get(i))
     }
 
     pub fn count(&self) -> usize {
-        self.selected.iter().filter(|&&s| s).count()
+        self.selected.count()
     }
 
     pub fn clear(&mut self) {
-        self.selected.fill(false);
+        self.selected.clear();
         self.smart_edges.clear();
     }
 
@@ -75,8 +141,10 @@ impl PixelSelection {
             for x in 0..width {
                 let sx = x*step;
                 let sy = y*step;
-                let any = (sy..(sy+step).min(self.height)).any(|yy|
-                    (sx..(sx+step).min(self.width)).any(|xx| self.contains(xx,yy)));
+                let any = (sy..(sy+step).min(self.height)).any(|yy|{
+                    let row=yy as usize*self.width as usize;
+                    self.selected.any_range(row+sx as usize,row+(sx+step).min(self.width) as usize)
+                });
                 if !any { continue; }
                 let edge = sx == 0 || sy == 0 || sx+step >= self.width || sy+step >= self.height
                     || !self.contains(sx.saturating_sub(1),sy)
@@ -99,7 +167,7 @@ impl PixelSelection {
         let Some(index) = self.index(seed.0, seed.1) else { return false; };
         let reference = straight_rgba(&rgba[index*4..index*4+4]);
         self.smart_edges.clear();
-        for (selected, pixel) in self.selected.iter_mut().zip(rgba.chunks_exact(4)) {
+        for (i,pixel) in rgba.chunks_exact(4).enumerate() {
             let matches = if reference[3] == 0 {
                 pixel[3] == 0
             } else if pixel[3] == 0 {
@@ -108,11 +176,12 @@ impl PixelSelection {
                 let candidate = straight_rgba(pixel);
                 candidate.iter().zip(reference).all(|(&a,b)| a.abs_diff(b) <= tolerance)
             };
-            *selected = match mode {
+            let old=self.selected.get(i);
+            self.selected.set(i,match mode {
                 EditMode::Replace => matches,
-                EditMode::Add => *selected || matches,
-                EditMode::Subtract => *selected && !matches,
-            };
+                EditMode::Add => old || matches,
+                EditMode::Subtract => old && !matches,
+            });
         }
         true
     }
@@ -133,11 +202,11 @@ impl PixelSelection {
         // Inspect one native-pixel band, including diagonal neighbors.
         // This bounds the refinement and prevents gradient chaining.
         for i in 0..core.len() {
-            if core[i] {continue;}
+            if core.get(i) {continue;}
             let x=i%w; let y=i/w;
             let x0=x.saturating_sub(1); let x1=(x+1).min(w-1);
             let y0=y.saturating_sub(1); let y1=(y+1).min(h-1);
-            if !(y0..=y1).any(|yy|(x0..=x1).any(|xx|core[yy*w+xx])) {continue;}
+            if !(y0..=y1).any(|yy|(x0..=x1).any(|xx|core.get(yy*w+xx))) {continue;}
             let original=straight_rgba(&rgba[i*4..i*4+4]);
             let mut best=None::<(f32,u8)>;
             if reference[3]==255 && original[3]==255 {
@@ -147,7 +216,7 @@ impl PixelSelection {
                 for yy in y0..=y1 {
                     for xx in x0..=x1 {
                         let j=yy*w+xx;
-                        if j==i || core[j] {continue;}
+                        if j==i || core.get(j) {continue;}
                         let outside=straight_rgba(&rgba[j*4..j*4+4]);
                         if outside[3]!=255 {continue;}
                         if let Some((coverage,contrast,error))=mixed_color(reference,original,outside) {
@@ -169,7 +238,7 @@ impl PixelSelection {
                     correct_composite:correct_composite && original[3]==255 && reference[3]==255});
             }
         }
-        for edge in &edges {self.selected[edge.index]=true;}
+        for edge in &edges {self.selected.set(edge.index,true);}
         self.smart_edges=edges;
         true
     }
@@ -179,11 +248,11 @@ impl PixelSelection {
         if !self.valid_pixels(rgba) {return false;}
         let Some(start)=self.index(seed.0,seed.1) else {return false;};
         let reference=straight_rgba(&rgba[start*4..start*4+4]);
+        let Some(mut visited)=PackedMask::new(self.selected.len()) else{return false;};
         self.clear();
-        let mut visited=vec![false;self.selected.len()];
         let mut queue=std::collections::VecDeque::new();
         queue.push_back(start);
-        visited[start]=true;
+        visited.set(start,true);
         let w=self.width as usize; let h=self.height as usize;
         while let Some(i)=queue.pop_front() {
             let candidate=straight_rgba(&rgba[i*4..i*4+4]);
@@ -192,10 +261,10 @@ impl PixelSelection {
             } else if candidate[3]==0 || !candidate.iter().zip(reference).all(|(&a,b)|a.abs_diff(b)<=tolerance) {
                 continue;
             }
-            self.selected[i]=true;
+            self.selected.set(i,true);
             let x=i%w; let y=i/w;
             for next in [(x>0).then(||i-1),(x+1<w).then(||i+1),(y>0).then(||i-w),(y+1<h).then(||i+w)].into_iter().flatten() {
-                if !visited[next] {visited[next]=true;queue.push_back(next);}
+                if !visited.get(next) {visited.set(next,true);queue.push_back(next);}
             }
         }
         true
@@ -203,10 +272,10 @@ impl PixelSelection {
 
     pub fn intersect(&mut self, other:&Self) -> bool {
         if self.width!=other.width || self.height!=other.height {return false;}
-        for (a,&b) in self.selected.iter_mut().zip(&other.selected) {*a &= b;}
-        self.smart_edges.retain(|e|self.selected[e.index]);
+        for (a,&b) in self.selected.words.iter_mut().zip(&other.selected.words) {*a &= b;}
+        self.smart_edges.retain(|e|self.selected.get(e.index));
         if self.smart_edges.is_empty() {
-            self.smart_edges.extend(other.smart_edges.iter().copied().filter(|e|self.selected[e.index]));
+            self.smart_edges.extend(other.smart_edges.iter().copied().filter(|e|self.selected.get(e.index)));
         }
         true
     }
@@ -243,10 +312,10 @@ impl PixelSelection {
                 let start = (pair[0]-0.5).ceil().clamp(0.0,self.width as f64) as usize;
                 let end = (pair[1]-0.5).ceil().clamp(0.0,self.width as f64) as usize;
                 let row = y as usize * self.width as usize;
-                self.selected[row+start..row+end].fill(mode != EditMode::Subtract);
+                self.selected.set_range(row+start,row+end,mode != EditMode::Subtract);
             }
         }
-        self.smart_edges.retain(|e|self.selected[e.index]);
+        self.smart_edges.retain(|e|self.selected.get(e.index));
         true
     }
 
@@ -278,13 +347,12 @@ impl PixelSelection {
 
     pub fn translate_mask(&mut self, dx:i32, dy:i32) {
         if dx==0 && dy==0 {return;}
-        let mut next=vec![false;self.selected.len()];
-        for (i,&selected) in self.selected.iter().enumerate() {
-            if !selected {continue;}
+        let Some(mut next)=PackedMask::new(self.selected.len()) else{return;};
+        for i in self.selected.ones() {
             let x=(i%self.width as usize) as i64+i64::from(dx);
             let y=(i/self.width as usize) as i64+i64::from(dy);
             if x>=0 && y>=0 && x<i64::from(self.width) && y<i64::from(self.height) {
-                next[y as usize*self.width as usize+x as usize]=true;
+                next.set(y as usize*self.width as usize+x as usize,true);
             }
         }
         self.selected=next;
@@ -296,8 +364,8 @@ impl PixelSelection {
     /// render buffer, not for the existing layer's original artwork.
     pub fn clip_paint(&self, rgba: &mut [u8]) -> bool {
         if !self.valid_pixels(rgba) { return false; }
-        for (&selected, pixel) in self.selected.iter().zip(rgba.chunks_exact_mut(4)) {
-            if !selected { pixel.fill(0); }
+        for (i,pixel) in rgba.chunks_exact_mut(4).enumerate() {
+            if !self.selected.get(i) { pixel.fill(0); }
         }
         true
     }
@@ -311,8 +379,8 @@ impl PixelSelection {
             mul_alpha(color[0], a), mul_alpha(color[1], a), mul_alpha(color[2], a), a
         ];
         let mut edges=self.smart_edges.iter().peekable();
-        for (i,(&selected, pixel)) in self.selected.iter().zip(rgba.chunks_exact_mut(4)).enumerate() {
-            if !selected {continue;}
+        for i in self.selected.ones(){
+            let pixel=&mut rgba[i*4..i*4+4];
             let mut paint=premultiplied;
             if edges.peek().is_some_and(|e|e.index==i) {
                 if let Some(edge)=edges.next() {refine_paint_pixel(&mut paint,edge);}
@@ -328,13 +396,10 @@ impl PixelSelection {
     pub fn translate(&mut self, rgba: &mut [u8], dx: i32, dy: i32) -> bool {
         if !self.valid_pixels(rgba) { return false; }
         if dx == 0 && dy == 0 { return true; }
+        let Some(mut next)=PackedMask::new(self.selected.len()) else{return false;};
         let old = rgba.to_vec();
-        for (&selected, pixel) in self.selected.iter().zip(rgba.chunks_exact_mut(4)) {
-            if selected { pixel.fill(0); }
-        }
-        let mut next = vec![false; self.selected.len()];
-        for (i, &selected) in self.selected.iter().enumerate() {
-            if !selected { continue; }
+        for i in self.selected.ones(){rgba[i*4..i*4+4].fill(0);}
+        for i in self.selected.ones(){
             let x = (i % self.width as usize) as i64 + i64::from(dx);
             let y = (i / self.width as usize) as i64 + i64::from(dy);
             if x < 0 || y < 0 || x >= i64::from(self.width) || y >= i64::from(self.height) {
@@ -342,7 +407,7 @@ impl PixelSelection {
             }
             let j = y as usize * self.width as usize + x as usize;
             source_over(&mut rgba[j*4..j*4+4], &old[i*4..i*4+4]);
-            next[j] = true;
+            next.set(j,true);
         }
         self.selected = next;
         self.smart_edges.clear();
@@ -409,6 +474,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn packed_ranges_match_boolean_reference_across_words_and_tail(){
+        let mut p=PackedMask::new(197).unwrap();
+        let mut reference=vec![false;197];
+        for (start,end,value) in [(0,197,true),(63,65,false),(64,128,true),(127,193,false),
+            (0,1,false),(196,197,false),(130,131,true),(0,0,true),(64,64,false)]{
+            p.set_range(start,end,value);
+            reference[start..end].fill(value);
+            assert_eq!(p.count(),reference.iter().filter(|&&v|v).count());
+            assert_eq!(p.ones().collect::<Vec<_>>(),reference.iter().enumerate().filter_map(|(i,&v)|v.then_some(i)).collect::<Vec<_>>());
+            for l in (0..197).step_by(7){
+                for r in (l..=197).step_by(11){
+                    assert_eq!(p.any_range(l,r),reference[l..r].iter().any(|&v|v));
+                }
+            }
+        }
+        assert!(!p.get(197));
+        p.clear();assert_eq!(p.count(),0);
+    }
+    #[test]
+    fn large_manual_mask_exact_lasso_clip_intersection_and_translation(){
+        let (w,h)=(7680,4320);
+        let mut mask=PixelSelection::empty(w,h).unwrap();
+        assert_eq!(mask.selected.words.len()*8,4_147_200);
+        assert!(!PixelSelection::supports_dense(w,h));
+        assert!(PixelSelection::empty(8192,8192).is_some());
+        assert!(PixelSelection::empty(8193,1).is_none());
+        assert!(mask.edit_polygon(&[(126.,127.),(131.,127.),(131.,130.),(126.,130.)],EditMode::Replace));
+        assert!(mask.edit_polygon(&[(7678.,4318.),(7680.,4318.),(7680.,4320.),(7678.,4320.)],EditMode::Add));
+        assert_eq!(mask.count(),19);
+        assert!(mask.edit_polygon(&[(127.,128.),(129.,128.),(129.,129.),(127.,129.)],EditMode::Subtract));
+        assert_eq!(mask.count(),17);
+        let mut crop=[255u8;20];
+        assert!(mask.clip_crop(&mut crop,(126,128),(5,1),false));
+        assert_eq!(crop,[255,255,255,255,0,0,0,0,0,0,0,0,255,255,255,255,255,255,255,255]);
+        let before=mask.clone();
+        assert!(!mask.select_connected_color(&[0;4],(0,0),0));
+        assert_eq!(mask,before);
+        let (pw,ph,rgba)=mask.preview_rgba([255,0,0]);
+        assert_eq!((pw,ph),(1920,1080));
+        assert!(rgba[(1079*pw+1919)*4+3]>0);
+        mask.translate_mask(1,1);
+        assert_eq!(mask.count(),14);
+        assert!(mask.contains(127,128)&&mask.contains(7679,4319));
+        assert!(!mask.contains(126,127));
+        let mut other=PixelSelection::empty(w,h).unwrap();
+        other.edit_polygon(&[(127.,128.),(132.,128.),(132.,131.),(127.,131.)],EditMode::Replace);
+        assert!(mask.intersect(&other));assert_eq!(mask.count(),13);
+    }
+    #[test]
     fn same_color_selects_disconnected_islands_and_not_other_colors() {
         let rgba = [255,0,0,255, 0,0,255,255, 255,0,0,255, 0,0,0,0];
         let mut s = PixelSelection::empty(4,1).unwrap();
@@ -457,7 +571,7 @@ mod tests {
         for (i,p) in source.data().chunks_exact(4).enumerate() {
             let q=&result[i*4..i*4+4];
             if p[0]==0 { assert_eq!(q,p,"solid blue contour must stay unchanged"); }
-            if p[0]>0 && p[2]>0 && !old.selected[i] && smart.selected[i] {
+            if p[0]>0 && p[2]>0 && !old.selected.get(i) && smart.selected.get(i) {
                 assert!(q[0]<=2,"recovered edge must not retain red");
                 assert!(q[1].abs_diff(p[0])<=2);
                 assert!(q[2].abs_diff(p[2])<=2);

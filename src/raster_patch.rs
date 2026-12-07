@@ -827,6 +827,31 @@ mod tests {
         assert_eq!(sparse_result.data(),dense_result.data());
     }
     #[test]
+    fn sparse_8k_manual_selection_clear_and_displacement_keep_unselected_content(){
+        let (w,h)=(7680,4320);
+        let mut dot=Pixmap::new(1,1).unwrap();
+        dot.data_mut().copy_from_slice(&[100,30,0,128]);
+        let history=vec![from_pixmap_tiled(&dot,(127,130)).unwrap(),from_pixmap_tiled(&dot,(7679,4319)).unwrap()];
+        let mut mask=SelectionMask::empty(w,h).unwrap();
+        mask.edit_polygon(&[(126.,129.),(129.,129.),(129.,132.),(126.,132.)],crate::pixel_selection::EditMode::Replace);
+        let mut gesture=history[0].clone();
+        gesture.base_width=4.;
+        gesture.points=vec![StrokePoint{pen:None,x:127.5,y:130.5,pressure:1.},
+            StrokePoint{pen:None,x:128.5,y:130.5,pressure:1.}];
+        let settings=crate::custom_brush::SmudgeSettings{pickup:1.,mix:1.,..Default::default()};
+        let displaced=displace_composited_strokes(&history,&[gesture],w,h,Some(&mask),settings).unwrap().unwrap();
+        let image=sparse_replacement_baseline(&displaced,w,h).unwrap();
+        assert_eq!(image.pixel_xy(128,130),Some([100,30,0,128]));
+        assert_eq!(image.pixel_xy(129,130),Some([0;4]));
+        assert_eq!(image.pixel_xy(7679,4319),Some([100,30,0,128]));
+        let cleared=clear_composited_selection(&displaced,w,h,&mask).unwrap().unwrap();
+        let image=sparse_replacement_baseline(&cleared,w,h).unwrap();
+        assert_eq!(image.pixel_xy(127,130),Some([0;4]));
+        assert_eq!(image.pixel_xy(128,130),Some([0;4]));
+        assert_eq!(image.pixel_xy(7679,4319),Some([100,30,0,128]));
+        assert!(clear_composited_selection(&cleared,w,h,&mask).unwrap().is_none());
+    }
+    #[test]
     fn sparse_8k_displacement_keeps_distant_content_and_payload_bounded(){
         let mut dot=Pixmap::new(1,1).unwrap();
         dot.data_mut().copy_from_slice(&[100,30,0,128]);
