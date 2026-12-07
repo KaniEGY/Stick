@@ -610,6 +610,21 @@ impl SmudgeSettings{
         Self{pickup:clean(self.pickup),retention:clean(self.retention),mix:clean(self.mix),..self}
     }
 }
+/// Color mixing model for destination-aware wet brushes, independent of
+/// opacity/compositing. RybArtistic is an artistic approximation, not
+/// measured spectral reflectance or a physical pigment simulation.
+#[derive(Serialize,Deserialize,Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub enum WetColorModel{
+    #[default]
+    Rgb,
+    RybArtistic,
+}
+impl WetColorModel{
+    fn is_rgb(&self)->bool{*self==Self::Rgb}
+    fn mix(self,a:[f32;3],b:[f32;3],t:f32)->[f32;3]{
+        match self{Self::Rgb=>mix_rgb(a,b,t),Self::RybArtistic=>mix_ryb_artistic(a,b,t)}
+    }
+}
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct CustomBrushMeta {
     #[serde(default)]
@@ -624,6 +639,8 @@ pub struct CustomBrushMeta {
     pub wet_mix:f32,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub smudge:Option<SmudgeSettings>,
+    #[serde(default,skip_serializing_if="WetColorModel::is_rgb")]
+    pub wet_color_model:WetColorModel,
     #[serde(default)]
     pub dual:Option<DualMeta>,
     #[serde(default)]
@@ -665,6 +682,7 @@ pub struct ImportedBrushDraft {
     pub color_dynamics:ColorDynamics,
     pub wet_mix:f32,
     pub smudge:Option<SmudgeSettings>,
+    pub wet_color_model:WetColorModel,
     pub dual:Option<DualDraft>,
     pub grain:Option<GrainDraft>,
     pub pressure_curves: PressureCurves,
@@ -862,6 +880,7 @@ fn rebuild_saved_brush(meta:&mut CustomBrushMeta)->Result<bool,String>{
     meta.dual=save_dual(draft.dual.as_ref(),&dir)?;
     meta.wet_mix=draft.wet_mix.clamp(0.0,1.0);
     meta.smudge=draft.smudge.map(SmudgeSettings::normalized);
+    meta.wet_color_model=draft.wet_color_model;
     meta.primary_dynamics=draft.primary_dynamics.clone().normalized();
     meta.color_dynamics=draft.color_dynamics.clone().normalized();
     meta.tip_paths=tip_paths;
@@ -1025,7 +1044,7 @@ pub fn install_draft(
         favorite:false,
         primary_dynamics:draft.primary_dynamics.clone().normalized(),
         color_dynamics:draft.color_dynamics.clone().normalized(),
-        wet_mix:draft.wet_mix.clamp(0.0,1.0),smudge:draft.smudge.map(SmudgeSettings::normalized),
+        wet_mix:draft.wet_mix.clamp(0.0,1.0),smudge:draft.smudge.map(SmudgeSettings::normalized),wet_color_model:draft.wet_color_model,
         dual:save_dual(draft.dual.as_ref(),&dir)?,
         grain:save_grain(draft.grain.as_ref(),&dir)?,
         pressure_curves:draft.pressure_curves.clone().normalized(),
@@ -1892,7 +1911,7 @@ fn import_embedded_png_pack(path:&Path,label:&str)->Result<Vec<ImportedBrushDraf
         out.push(ImportedBrushDraft{
         primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
-        wet_mix:0.0,smudge:None,
+        wet_mix:0.0,smudge:None,wet_color_model:WetColorModel::Rgb,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -1915,7 +1934,7 @@ fn import_image(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
     Ok(vec![ImportedBrushDraft{
         primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
-        wet_mix:0.0,smudge:None,
+        wet_mix:0.0,smudge:None,wet_color_model:WetColorModel::Rgb,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -1970,7 +1989,7 @@ fn parse_vbr_text(text:&str,path:&Path)->Result<ImportedBrushDraft,String>{
     Ok(ImportedBrushDraft{
         primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
-        wet_mix:0.0,smudge:None,
+        wet_mix:0.0,smudge:None,wet_color_model:WetColorModel::Rgb,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -2055,7 +2074,7 @@ fn import_zip_brush_pack(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
                 out.push(ImportedBrushDraft{
         primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
-        wet_mix:0.0,smudge:None,
+        wet_mix:0.0,smudge:None,wet_color_model:WetColorModel::Rgb,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -2102,7 +2121,7 @@ fn import_zip_brush_pack(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
                 out.push(ImportedBrushDraft{
         primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
-        wet_mix:0.0,smudge:None,
+        wet_mix:0.0,smudge:None,wet_color_model:WetColorModel::Rgb,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -2290,7 +2309,7 @@ fn keyed_draft<R:Read+std::io::Seek>(zip:&mut zip::ZipArchive<R>,prefix:&str,sou
             dab:[p.number("dynamicsJitterHue").unwrap_or(0.0),p.number("dynamicsJitterSaturation").unwrap_or(0.0),
                 p.number("dynamicsJitterLightness").unwrap_or(0.0).max(p.number("dynamicsJitterDarkness").unwrap_or(0.0))],
         }.normalized(),
-        wet_mix:p.number("dynamicsMix").unwrap_or(0.0).clamp(0.0,1.0),smudge:None,
+        wet_mix:p.number("dynamicsMix").unwrap_or(0.0).clamp(0.0,1.0),smudge:None,wet_color_model:WetColorModel::Rgb,
         dual,
         grain,
         pressure_curves:PressureCurves{overall:p.curve("dynamicsPressureOverall"),size:p.curve("dynamicsPressureSizeCurve"),opacity:p.curve("dynamicsPressureOpacityCurve")},
@@ -2415,7 +2434,7 @@ fn parse_abr_preview_fallback(bytes:&[u8],path:&Path)->Result<Vec<ImportedBrushD
             out.push(ImportedBrushDraft{
         primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
-        wet_mix:0.0,smudge:None,
+        wet_mix:0.0,smudge:None,wet_color_model:WetColorModel::Rgb,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -2563,7 +2582,7 @@ fn map_abr_preset(brush:crate::procraft_abr::AbrBrush,path:&Path)->Option<Import
     Some(ImportedBrushDraft{
         primary_dynamics,
         color_dynamics,
-        wet_mix:0.0,smudge:None,
+        wet_mix:0.0,smudge:None,wet_color_model:WetColorModel::Rgb,
         dual,
         grain,
         pressure_curves:PressureCurves::default(),
@@ -2604,7 +2623,7 @@ fn import_gbr_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
     Ok(vec![ImportedBrushDraft{
         primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
-        wet_mix:0.0,smudge:None,
+        wet_mix:0.0,smudge:None,wet_color_model:WetColorModel::Rgb,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -2645,7 +2664,7 @@ fn parse_gih_bytes(data:&[u8],path:&Path)->Result<Vec<ImportedBrushDraft>,String
     Ok(vec![ImportedBrushDraft{
         primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
-        wet_mix:0.0,smudge:None,
+        wet_mix:0.0,smudge:None,wet_color_model:WetColorModel::Rgb,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -2970,7 +2989,7 @@ Stick refused the old round-tip fallback because it changes the brush."
     Ok(ImportedBrushDraft{
         primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
-        wet_mix:0.0,smudge:None,
+        wet_mix:0.0,smudge:None,wet_color_model:WetColorModel::Rgb,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -3079,7 +3098,7 @@ fn parse_myb_bytes(bytes:&[u8],path:&Path)->Result<Vec<ImportedBrushDraft>,Strin
     Ok(vec![ImportedBrushDraft{
         primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
-        wet_mix:if base("eraser",0.0)>0.01 || base("lock_alpha",0.0)>0.01 {0.0}else{base("smudge",0.0).clamp(0.0,1.0)},smudge:None,
+        wet_mix:if base("eraser",0.0)>0.01 || base("lock_alpha",0.0)>0.01 {0.0}else{base("smudge",0.0).clamp(0.0,1.0)},smudge:None,wet_color_model:WetColorModel::Rgb,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -3189,7 +3208,7 @@ fn import_sut_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
     Ok(vec![ImportedBrushDraft{
         primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
-        wet_mix:0.0,smudge:None,
+        wet_mix:0.0,smudge:None,wet_color_model:WetColorModel::Rgb,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -3511,7 +3530,7 @@ fn import_blend_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
             out.push(ImportedBrushDraft{
         primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
-        wet_mix:0.0,smudge:None,
+        wet_mix:0.0,smudge:None,wet_color_model:WetColorModel::Rgb,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -4071,7 +4090,7 @@ mod tests {
         group:String::new(),favorite:false,
         primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
-        wet_mix:0.0,smudge:None,
+        wet_mix:0.0,smudge:None,wet_color_model:WetColorModel::Rgb,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -4137,7 +4156,7 @@ mod tests {
         group:String::new(),favorite:false,
         primary_dynamics:PrimaryDynamics::default(),
         color_dynamics:ColorDynamics::default(),
-        wet_mix:0.0,smudge:None,
+        wet_mix:0.0,smudge:None,wet_color_model:WetColorModel::Rgb,
         dual:None,
         grain:None,
         pressure_curves:PressureCurves::default(),
@@ -4458,7 +4477,7 @@ mod dual_tests{
     pub(super) fn dual_test_meta(spacing:f32)->CustomBrushMeta{
         CustomBrushMeta{group:String::new(),favorite:false,
         primary_dynamics:PrimaryDynamics::default(),
-        color_dynamics:ColorDynamics::default(),wet_mix:0.0,smudge:None,
+        color_dynamics:ColorDynamics::default(),wet_mix:0.0,smudge:None,wet_color_model:WetColorModel::Rgb,
             dual:Some(DualMeta{independent:true,spacing,scatter:0.4,scatter_count:1,count_jitter:0.0,
                 scatter_both_axes:false,scatter_pressure:false,count_pressure:false,size_jitter:0.0,flip_x:false,flip_y:false,
                 follow_stroke:true,angle_jitter:20.0,path:"dual.png".into(),scale:0.5,angle_deg:15.0,
@@ -4919,16 +4938,16 @@ impl WetBudget{
 #[derive(Clone,Copy)]
 struct WetReservoir{
     paint:[f32;3],loaded:[f32;3],amount:f32,
-    smudge:Option<SmudgeSettings>,load:f32,
+    smudge:Option<SmudgeSettings>,load:f32,wet_color_model:WetColorModel,
 }
 impl WetReservoir{
-    fn new(paint:[f32;3],amount:f32)->Self{Self{paint,loaded:paint,amount,smudge:None,load:0.0}}
+    fn new(paint:[f32;3],amount:f32)->Self{Self{paint,loaded:paint,amount,smudge:None,wet_color_model:WetColorModel::Rgb,load:0.0}}
     fn with_smudge(paint:[f32;3],amount:f32,smudge:Option<SmudgeSettings>)->Self{
         Self{smudge:smudge.map(SmudgeSettings::normalized),..Self::new(paint,amount)}
     }
     fn dab(&mut self,sample:Option<[f32;3]>)->[f32;3]{
-        if let Some(sample)=sample{self.loaded=mix_rgb(self.loaded,sample,self.amount);}
-        mix_rgb(self.paint,self.loaded,self.amount)
+        if let Some(sample)=sample{self.loaded=self.wet_color_model.mix(self.loaded,sample,self.amount);}
+        self.wet_color_model.mix(self.paint,self.loaded,self.amount)
     }
     // Load represents the amount of sampled paint carried by this tip.
     // Retention is per dab, not wall-clock drying. Pure smudge starts
@@ -4944,14 +4963,14 @@ impl WetReservoir{
             let retained=self.load*(1.0-pickup);
             let total=retained+pickup;
             if total>0.0{
-                self.loaded=mix_rgb(self.loaded,rgb,pickup/total);
+                self.loaded=self.wet_color_model.mix(self.loaded,rgb,pickup/total);
                 self.load=total;
             }
         }
         let foreground=1.0-settings.mix;
         let carried=settings.mix*self.load;
         let strength=(foreground+carried).clamp(0.0,1.0);
-        let rgb=if strength>0.0{mix_rgb(self.paint,self.loaded,carried/strength)}else{self.paint};
+        let rgb=if strength>0.0{self.wet_color_model.mix(self.paint,self.loaded,carried/strength)}else{self.paint};
         (rgb,strength)
     }
 }
@@ -4997,6 +5016,52 @@ fn pickup_footprint(back:&Pixmap,cx:f32,cy:f32,stamp:&Stamp,tip:&TipMask)->Optio
 }
 fn mix_rgb(a:[f32;3],b:[f32;3],amount:f32)->[f32;3]{
     std::array::from_fn(|i|a[i]+(b[i]-a[i])*amount)
+}
+// Stick-owned artistic hue remapping. RGB yellow (60°) maps to 120°
+// on a traditional RYB wheel; green (120°) maps to 180°. Red, blue
+// and violet keep their anchors. The inverse is piecewise linear.
+const RGB_HUE_ANCHORS:[f32;6]=[0.,60.,120.,240.,300.,360.];
+const RYB_HUE_ANCHORS:[f32;6]=[0.,120.,180.,240.,300.,360.];
+fn remap_hue(h:f32,from:&[f32;6],to:&[f32;6])->f32{
+    let h=h.rem_euclid(360.0);
+    for i in 0..5{
+        if h<from[i+1]{
+            return to[i]+(to[i+1]-to[i])*(h-from[i])/(from[i+1]-from[i]);
+        }
+    }
+    0.0
+}
+fn artistic_color_encode(rgb:[f32;3])->[f32;3]{
+    let [r,g,b]=rgb;
+    let value=r.max(g).max(b);
+    let chroma=value-r.min(g).min(b);
+    if chroma<=1e-7{return [0.,0.,value];}
+    let h=if value==r{60.0*((g-b)/chroma).rem_euclid(6.0)}
+        else if value==g{60.0*((b-r)/chroma+2.0)}
+        else{60.0*((r-g)/chroma+4.0)};
+    let angle=remap_hue(h,&RGB_HUE_ANCHORS,&RYB_HUE_ANCHORS).to_radians();
+    let (sin,cos)=angle.sin_cos();
+    [chroma*cos,chroma*sin,value]
+}
+fn artistic_color_decode([x,y,value]:[f32;3])->[f32;3]{
+    let value=value.clamp(0.0,1.0);
+    let c=x.hypot(y).clamp(0.0,value);
+    if c<=1e-7{return [value;3];}
+    let h=remap_hue(y.atan2(x).to_degrees(),&RYB_HUE_ANCHORS,&RGB_HUE_ANCHORS)/60.0;
+    let z=c*(1.0-(h.rem_euclid(2.0)-1.0).abs());
+    let rgb=match h.floor() as i32{0=>[c,z,0.],1=>[z,c,0.],2=>[0.,c,z],
+        3=>[0.,z,c],4=>[z,0.,c],_=>[c,0.,z]};
+    rgb.map(|v|(v+value-c).clamp(0.0,1.0))
+}
+fn mix_ryb_artistic(a:[f32;3],b:[f32;3],amount:f32)->[f32;3]{
+    let clean=|rgb:[f32;3]|rgb.map(|v|if v.is_finite(){v.clamp(0.,1.)}else{0.});
+    let (a,b)=(clean(a),clean(b));
+    let t=if amount.is_finite(){amount.clamp(0.,1.)}else{0.};
+    // Preserve endpoints and identical inputs exactly; neutral colors
+    // have zero chroma, so their hue is not invented during mixing.
+    if t==0.0||a==b{return a;}
+    if t==1.0{return b;}
+    artistic_color_decode(mix_rgb(artistic_color_encode(a),artistic_color_encode(b),t))
 }
 fn over_pixel(pixel:&mut [u8],rgb:[f32;3],alpha:f32){
     let keep=1.0-alpha;
@@ -5163,7 +5228,7 @@ fn remember_wet_checkpoint(checkpoints:&mut Vec<WetCheckpoint>,count:usize,
 #[derive(Clone,PartialEq)]
 struct WetRenderKey{
     canvas:(u32,u32),crop:(u32,u32,u32,u32),brush_id:String,
-    paint:[f32;3],amount:f32,alpha:f32,seed:u32,smudge:Option<SmudgeSettings>,
+    paint:[f32;3],amount:f32,alpha:f32,seed:u32,smudge:Option<SmudgeSettings>,wet_color_model:WetColorModel,
 }
 #[cfg(test)]
 fn reusable_prefix(old:&[Stamp],new:&[Stamp])->Option<usize>{
@@ -5172,7 +5237,8 @@ fn reusable_prefix(old:&[Stamp],new:&[Stamp])->Option<usize>{
 impl WetRenderKey{
     fn same_inputs(&self,other:&Self)->bool{
         self.canvas==other.canvas&&self.brush_id==other.brush_id&&self.paint==other.paint&&
-            self.amount==other.amount&&self.alpha==other.alpha&&self.seed==other.seed&&self.smudge==other.smudge
+            self.amount==other.amount&&self.alpha==other.alpha&&self.seed==other.seed&&self.smudge==other.smudge&&
+            self.wet_color_model==other.wet_color_model
     }
     fn can_expand_to(&self,new:&Self)->bool{
         // Shrinking would remove some of the earlier pickup history.
@@ -5333,6 +5399,12 @@ fn render_wet_stamps(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBud
     if smudge.is_some_and(|s|s.footprint){
         work=work.saturating_add((stamps.len() as u64).saturating_mul(FOOTPRINT_SAMPLES));
     }
+    // Charge a fixed conservative allowance for at most two color-space
+    // conversions per dab. Existing RGB budgets are unchanged.
+    let wet_color_model=brush.meta.wet_color_model;
+    if wet_color_model==WetColorModel::RybArtistic{
+        work=work.saturating_add((stamps.len() as u64).saturating_mul(64));
+    }
     if work>budget.work{return Err("Wet stroke exceeds pixel work budget".into());}
     let x0=(min_x-2.0).floor().clamp(0.0,w as f32) as u32;
     let y0=(min_y-2.0).floor().clamp(0.0,h as f32) as u32;
@@ -5343,7 +5415,7 @@ fn render_wet_stamps(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBud
     let paint=[stroke.color[0],stroke.color[1],stroke.color[2]].map(|v|v as f32/255.0);
     let alpha=stroke.color[3] as f32/255.0*stroke.opacity.clamp(0.0,1.0);
     let seed=hash_id(&stroke_cache_token(stroke));
-    let key=WetRenderKey{canvas:(w,h),crop:(x0,y0,cw,ch),brush_id:brush.meta.id.clone(),paint,amount,alpha,seed,smudge};
+    let key=WetRenderKey{canvas:(w,h),crop:(x0,y0,cw,ch),brush_id:brush.meta.id.clone(),paint,amount,alpha,seed,smudge,wet_color_model};
     let candidate=cache.as_mut().and_then(|(cache,generation)|{
         let entry=cache.entry.take()?;
         if entry.generation!=*generation||!entry.key.can_expand_to(&key)||entry.history!=previous{return None;}
@@ -5397,7 +5469,7 @@ fn render_wet_stamps(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBud
         let back=match fresh_baseline{Some(p)=>p,None=>replay_wet_history(previous,key.crop)?};
         let overlay=Pixmap::new(cw,ch).ok_or("Could not allocate wet overlay")?;
         let baseline=cache.is_some().then(||back.clone());
-        (back,overlay,WetReservoir::with_smudge(paint,amount,smudge),0,
+        (back,overlay,WetReservoir{wet_color_model,..WetReservoir::with_smudge(paint,amount,smudge)},0,
             if cache.is_some(){previous.to_vec()}else{Vec::new()},baseline,Vec::new())
     };
     let mut targets=checkpoint_targets(stamps.len());
@@ -5780,6 +5852,66 @@ mod wet_mix_tests{
         }
     }
     #[test]
+    fn artistic_pigment_mixes_primaries_and_preserves_endpoints(){
+        let (r,y,b)=([1.,0.,0.],[1.,1.,0.],[0.,0.,1.]);
+        let green=mix_ryb_artistic(y,b,0.5);
+        assert!(green[1]>green[0]+0.2&&green[1]>green[2]+0.2);
+        let orange=mix_ryb_artistic(r,y,0.5);
+        assert!(orange[0]>orange[1]&&orange[1]>orange[2]);
+        let purple=mix_ryb_artistic(b,r,0.5);
+        assert!(purple[0]>purple[1]&&purple[2]>purple[1]);
+        assert_eq!(mix_ryb_artistic(y,b,0.),y);
+        assert_eq!(mix_ryb_artistic(y,b,1.),b);
+        assert_eq!(mix_ryb_artistic(y,y,0.5),y);
+        assert_eq!(mix_ryb_artistic([0.;3],[1.;3],0.5),[0.5;3]);
+        for (a,b) in mix_ryb_artistic(y,b,0.5).into_iter().zip(mix_ryb_artistic(b,y,0.5)){
+            assert!((a-b).abs()<1e-6);
+        }
+        for a in [r,y,b,[0.2,0.6,0.8],[0.;3],[1.;3]]{
+            for b in [r,y,b,[0.6,0.1,0.3],[0.;3],[1.;3]]{
+                for t in [0.,0.01,0.25,0.5,0.75,0.99,1.]{
+                    assert!(mix_ryb_artistic(a,b,t).iter().all(|v|v.is_finite()&&(0.0..=1.0).contains(v)));
+                }
+            }
+        }
+    }
+    #[test]
+    fn pigment_model_defaults_and_round_trips_in_brush_metadata(){
+        let mut meta=super::dual_tests::dual_test_meta(1.);
+        let old=serde_json::to_string(&meta).unwrap();
+        assert!(!old.contains("wet_color_model"));
+        assert_eq!(serde_json::from_str::<CustomBrushMeta>(&old).unwrap().wet_color_model,WetColorModel::Rgb);
+        meta.wet_color_model=WetColorModel::RybArtistic;
+        assert_eq!(serde_json::from_str::<CustomBrushMeta>(&serde_json::to_string(&meta).unwrap()).unwrap(),meta);
+    }
+    #[test]
+    fn pigment_wet_and_smudge_use_same_color_model_and_invalidate_old_checkpoint(){
+        let (mut stroke,mut brush,_)=wet_fixture();
+        stroke.color=[0,0,255,255];stroke.base_width=6.;
+        let mut yellow=Pixmap::new(64,64).unwrap();
+        yellow.fill(tiny_skia::Color::from_rgba8(255,255,0,255));
+        let history=vec![crate::raster_patch::from_pixmap(&yellow,(0,0)).unwrap()];
+        let mut cache=WetPreviewCache::default();
+        stroke.points.truncate(1);
+        stroke.points[0].x=20.;stroke.points[0].y=20.;
+        let (legacy,_)=render_wet_dabs(&stroke,&history,64,64,WET_PREVIEW,&brush,Some((&mut cache,1))).unwrap();
+        brush.meta.wet_color_model=WetColorModel::RybArtistic;
+        let (pigment,_)=render_wet_dabs(&stroke,&history,64,64,WET_PREVIEW,&brush,Some((&mut cache,1))).unwrap();
+        assert_ne!(legacy.data(),pigment.data());assert_eq!(cache.reused_dabs,0);
+        assert!(pigment.data().chunks_exact(4).any(|p|p[3]>0&&p[1]>p[0]));
+        for explicit in [false,true]{
+            if explicit{brush.meta.smudge=Some(SmudgeSettings{pickup:0.75,retention:0.9,mix:0.65,..Default::default()});}
+            cache.clear();
+            stroke.points.truncate(1);
+            for (x,y) in [(25.,20.),(32.,24.),(40.,28.)]{
+                stroke.points.push(crate::project::StrokePoint{pen:None,x,y,pressure:0.8});
+                let (a,ao)=render_wet_dabs(&stroke,&history,64,64,WET_PREVIEW,&brush,Some((&mut cache,1))).unwrap();
+                let (b,bo)=render_wet_dabs(&stroke,&history,64,64,WET_COMMIT,&brush,None).unwrap();
+                assert_eq!(ao,bo);assert_eq!(a.data(),b.data());
+            }
+        }
+    }
+    #[test]
     fn wet_reservoir_keeps_legacy_pickup_and_retention(){
         let mut r=WetReservoir::new([1.,0.,0.],0.5);
         assert_eq!(r.dab(None),[1.,0.,0.]);
@@ -5964,7 +6096,7 @@ fn studio_draft(meta:&CustomBrushMeta,resources:&StudioResources)->Result<Import
     }else{None};
     Ok(ImportedBrushDraft{
         primary_dynamics:meta.primary_dynamics.clone().normalized(),
-        color_dynamics:meta.color_dynamics.clone().normalized(),wet_mix:meta.wet_mix.clamp(0.0,1.0),smudge:meta.smudge.map(SmudgeSettings::normalized),
+        color_dynamics:meta.color_dynamics.clone().normalized(),wet_mix:meta.wet_mix.clamp(0.0,1.0),smudge:meta.smudge.map(SmudgeSettings::normalized),wet_color_model:meta.wet_color_model,
         dual,grain,pressure_curves:meta.pressure_curves.clone().normalized(),
         suggested_name:meta.name.clone(),source_format:format!("{} / Studio copy",meta.source_format),
         source_path:PathBuf::from(&meta.source_path),tips,icon:load_icon(Path::new(&meta.icon_path)),
@@ -6292,7 +6424,9 @@ pub fn studio_freehand(meta:&CustomBrushMeta,resources:&StudioResources,paths:&[
         // The test path crosses two swatches and then transparent space.
         let mut swatches=Pixmap::new(360,168).ok_or("Preview allocation failed")?;
         for y in 32usize..136{for x in 40usize..240{
-            let color=if x<140{[220,73,40,255]}else{[40,115,205,255]};
+            let color=if x<140{
+                if meta.wet_color_model==WetColorModel::RybArtistic{[245,220,30,255]}else{[220,73,40,255]}
+            }else{[40,115,205,255]};
             let j=(y*360+x)*4;swatches.data_mut()[j..j+4].copy_from_slice(&color);
         }}
         history.push(crate::raster_patch::from_pixmap(&swatches,(0,0)).ok_or("Could not encode test swatches")?);

@@ -251,6 +251,15 @@ impl BrushStudio{
                         }
                     });
                     ui.collapsing(tr(lang,"Wet paint / smudge","الخلط الرطب وسحب الألوان"),|ui|{
+                        use custom_brush::WetColorModel as M;
+                        ui.horizontal_wrapped(|ui|{
+                            ui.label(tr(lang,"Color mixing","نموذج خلط الألوان"));
+                            ui.selectable_value(&mut self.edited.wet_color_model,M::Rgb,tr(lang,"Legacy RGB","RGB القديم"));
+                            ui.selectable_value(&mut self.edited.wet_color_model,M::RybArtistic,tr(lang,"Artistic pigment (RYB)","أصباغ فنية (RYB)"));
+                        });
+                        if self.edited.wet_color_model==M::RybArtistic{
+                            ui.small(tr(lang,"Approximate artist's color wheel, not physical spectral pigments. Applies only to wet strokes.","تقريب فني لدائرة الألوان وليس محاكاة طيفية فيزيائية. يعمل مع الفرش الرطبة فقط."));
+                        }
                         let mut explicit=self.edited.smudge.is_some();
                         if ui.checkbox(&mut explicit,tr(lang,"Independent smudge controls","إعدادات مستقلة لسحب الألوان")).changed(){
                             self.edited.smudge=explicit.then(custom_brush::SmudgeSettings::default);
