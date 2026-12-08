@@ -291,6 +291,26 @@ impl BrushStudio{
                                         "انتشار موضعي لكل ختم يزداد مع رطوبة الجيران. الأختام الكبيرة قد تتجاوز ميزانية المعاينة أو الحفظ الآمنة."));
                                 }
                             }
+                            if matches!(m.kind,K::Watercolor|K::Ink){
+                                let mut paper=m.paper.is_some();
+                                if ui.checkbox(&mut paper,tr(lang,"Paper response and pigment buildup","استجابة الورق وتراكم الصبغة")).changed(){
+                                    m.paper=paper.then(||{
+                                        let mut settings=custom_brush::PaperSettings::default();
+                                        if m.kind==K::Watercolor{settings.ink_bleed=0.;}
+                                        settings
+                                    });
+                                }
+                                if let Some(p)=m.paper.as_mut(){
+                                    slider(ui,&mut p.absorption,0.0..=1.0,tr(lang,"Paper absorption","امتصاص الورق"));
+                                    slider(ui,&mut p.grain,0.0..=1.0,tr(lang,"Paper tooth","ملمس الورق"));
+                                    slider(ui,&mut p.pigment_buildup,0.0..=1.0,tr(lang,"Pigment buildup","تراكم الصبغة"));
+                                    if m.kind==K::Ink{
+                                        slider(ui,&mut p.ink_bleed,0.0..=1.0,tr(lang,"Ink bleeding","انتشار الحبر"));
+                                    }
+                                    ui.small(tr(lang,"Fixed paper texture in document coordinates. Absorption reduces retained surface water when local moisture is enabled; buildup responds to existing paint coverage.",
+                                        "ملمس ورق ثابت بإحداثيات المستند. الامتصاص يقلل الماء المحتفظ به عند تفعيل الرطوبة الموضعية، والتراكم يستجيب لتغطية الطلاء الموجود."));
+                                }
+                            }
                             let mut wetness=m.wetness.is_some();
                             if ui.checkbox(&mut wetness,tr(lang,"Local moisture and drying","الرطوبة والجفاف الموضعي")).changed(){
                                 m.wetness=wetness.then(custom_brush::WetnessSettings::default);
@@ -303,7 +323,7 @@ impl BrushStudio{
                                 ui.small(tr(lang,"Optional carryover on one authored layer/frame with no selection or symmetry. Undo/redo restores retained moisture snapshots within an 8 MiB history budget. Other edits and frame/layer changes reset moisture. Optional Project menu saving can retain one eligible wet raster keyframe across reopening. Drying follows dab order, not real time.",
                                     "احتفاظ اختياري بالرطوبة في فريم أصلي واحد دون تحديد أو تناظر. التراجع والإعادة يسترجعان الرطوبة المحفوظة ضمن ميزانية 8 ميبي بايت للتاريخ. التعديلات الأخرى وتغيير الفريم أو الطبقة تعيد الرطوبة للصفر. الحفظ الاختياري من قائمة المشروع يحفظ رطوبة فريم راستر واحد مؤهل عند إعادة الفتح. الجفاف حسب ترتيب الأختام وليس الوقت الحقيقي."));
                             }
-                            ui.small(tr(lang,"Artistic per-dab approximation; optional watercolor transport, no continuous fluid simulation or impasto geometry. Legacy smudge settings are preserved but inactive.","تقريب فني لكل ختم مع انتشار مائي اختياري، دون محاكاة مستمرة للسوائل أو تضاريس الألوان. إعدادات السحب القديمة محفوظة لكنها غير نشطة."));
+                            ui.small(tr(lang,"Artistic per-dab approximation; optional watercolor/ink transport and paper response, no continuous fluid simulation or impasto geometry. Legacy smudge settings are preserved but inactive.","تقريب فني لكل ختم مع انتشار مائي وحبر واستجابة ورق اختيارية، دون محاكاة مستمرة للسوائل أو تضاريس الألوان. إعدادات السحب القديمة محفوظة لكنها غير نشطة."));
                         }else{
                         let mut explicit=self.edited.smudge.is_some();
                         if ui.checkbox(&mut explicit,tr(lang,"Independent smudge controls","إعدادات مستقلة لسحب الألوان")).changed(){
