@@ -609,19 +609,45 @@ impl BandedColorReference{
             if before==(a,b){return Ok((a,b));}
         }
     }
-    pub(crate) fn render_rows(&mut self,top:u32,bottom:u32)->Result<Pixmap,String>{
+    // A valid 258-row padded request can cross two 256-row boundaries.
+    // Its aligned expanded span may be 513 rows even for a short vector.
+    // Subdivide only the requested output, never the vector geometry.
+    // Preflight every span before allocating pixels or charging work.
+    fn reference_render_plan(&self,top:u32,bottom:u32)->Result<Vec<(u32,u32,u32,u32)>,String>{
         if top>=bottom||bottom>self.h||bottom-top>258{return Err("Invalid reference strip".into());}
-        let (a,b)=self.reference_render_span(top,bottom)?;
-        if (a,b)==(top,bottom){return self.compose_rows(a,b);}
-        // Charge extra scratch coverage once in addition to normal
-        // replay/group/background accounting. Crop by byte copy, not
-        // another blend (which could round premultiplied values).
-        self.work=self.work.saturating_add(u64::from(self.w)*u64::from((b-a)-(bottom-top)));
+        let mut pending=vec![(top,bottom)];
+        let mut plan=Vec::new();
+        while let Some((lo,hi))=pending.pop(){
+            match self.reference_render_span(lo,hi){
+                Ok((a,b))=>plan.push((lo,hi,a,b)),
+                Err(e)=>{
+                    if hi-lo<=1{return Err(e);}
+                    // Prefer the midpoint to prevent pathological one-row
+                    // splits. Push right first for row-major traversal.
+                    let mid=lo+(hi-lo)/2;
+                    pending.push((mid,hi));pending.push((lo,mid));
+                }
+            }
+        }
+        Ok(plan)
+    }
+    pub(crate) fn render_rows(&mut self,top:u32,bottom:u32)->Result<Pixmap,String>{
+        let plan=self.reference_render_plan(top,bottom)?;
+        if plan.len()==1&&plan[0]==(top,bottom,top,bottom){return self.compose_rows(top,bottom);}
+        // Extra native rows are charged in addition to ordinary replay,
+        // group and background costs, including any repeated coverage.
+        let extra=plan.iter().fold(0u64,|n,&(lo,hi,a,b)|
+            n.saturating_add(u64::from(self.w)*u64::from((b-a)-(hi-lo))));
+        self.work=self.work.saturating_add(extra);
         if self.work>REFERENCE_RENDER_WORK{return Err("Expanded reference work budget exceeded".into());}
-        let composed=self.compose_rows(a,b)?;
         let mut cropped=Pixmap::new(self.w,bottom-top).ok_or("Could not allocate cropped reference strip")?;
         let stride=self.w as usize*4;
-        cropped.data_mut().copy_from_slice(&composed.data()[(top-a) as usize*stride..(bottom-a) as usize*stride]);
+        for (lo,hi,a,b) in plan{
+            let composed=self.compose_rows(a,b)?;
+            // Copy exact premultiplied bytes; no second source-over.
+            cropped.data_mut()[(lo-top) as usize*stride..(hi-top) as usize*stride]
+                .copy_from_slice(&composed.data()[(lo-a) as usize*stride..(hi-a) as usize*stride]);
+        }
         Ok(cropped)
     }
     fn compose_rows(&mut self,top:u32,bottom:u32)->Result<Pixmap,String>{
@@ -2028,6 +2054,17 @@ mod tests {
         full.draw_pixmap(0,0,layer.as_ref(),&PixmapPaint{opacity:0.6,..Default::default()},Transform::identity(),None);
         let mut reference=BandedColorReference::prepare([(strokes.as_slice(),0.6,None)],w,h,Some([40,50,60,255])).unwrap();
         assert!(reference.reference_render_span(256,512).unwrap().0<256);
+        // Previously rejected at 513 internal rows. Verify subdivision
+        // preserves the 512-row scratch ceiling and exact output coverage.
+        assert!(reference.reference_render_span(255,513).is_err());
+        let plan=reference.reference_render_plan(255,513).unwrap();
+        assert!(plan.len()>1);
+        let mut next=255;
+        for (lo,hi,a,b) in plan{
+            assert_eq!(lo,next);assert!(a<=lo&&b>=hi&&b-a<=REFERENCE_EXPANDED_ROWS);
+            next=hi;
+        }
+        assert_eq!(next,513);
         for (top,bottom) in [(0,256),(256,512),(512,h),(255,256),(255,513),(248,264)]{
             let band=reference.render_rows(top,bottom).unwrap();
             let expected=&full.data()[(top*w*4) as usize..(bottom*w*4) as usize];
@@ -2075,7 +2112,10 @@ mod tests {
         v.points[1].y=1000.;chain.push(v);
         let mut oversized=BandedColorReference::prepare([(chain.as_slice(),1.,None)],w,h,None).unwrap();
         assert!(oversized.render_rows(255,256).is_err());
+        assert!(oversized.reference_render_plan(200,458).is_err());
+        assert!(oversized.render_rows(200,458).is_err());
         assert_eq!(oversized.work,0);
+        assert!(oversized.reference_render_plan(0,259).is_err());
         assert_eq!(oversized.reference_render_span(1500,1756).unwrap(),(1500,1756));
     }
 
