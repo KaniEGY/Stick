@@ -13708,6 +13708,61 @@ mod tool_discovery_tests {
     use super::*;
 
     #[test]
+    fn raster_group_preview_reuses_append_and_invalidates_changed_context(){
+        let ctx=egui::Context::default();
+        let mut project=AniProject::default();
+        project.width=300;project.height=260;
+        let mut layer=project.layers[0].clone();layer.opacity=0.6;
+        let mut p=tiny_skia::Pixmap::new(8,8).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(120,50,200,180));
+        let first=raster_patch::from_pixmap_tiled(&p,(10,10)).unwrap();
+        let second=raster_patch::from_pixmap_tiled(&p,(140,140)).unwrap();
+        let mut fd=FrameData::default();fd.strokes.push(first.clone());
+        let mut cache=HashMap::new();
+        let original=composited_layer_preview(&mut cache,&project,&layer,0,1,&fd,&ctx).unwrap();
+        assert!(cache[&0].raster.is_some());
+        assert_eq!(composited_layer_preview(&mut cache,&project,&layer,0,1,&fd,&ctx).unwrap().id(),original.id());
+        fd.strokes.push(second.clone());
+        assert_eq!(composited_layer_preview(&mut cache,&project,&layer,0,1,&fd,&ctx).unwrap().id(),original.id());
+        assert_eq!(cache[&0].data,fd);
+        // Frame identity may change without requiring a redraw if the
+        // actual visible content is identical.
+        assert_eq!(composited_layer_preview(&mut cache,&project,&layer,0,2,&fd,&ctx).unwrap().id(),original.id());
+        fd.strokes.swap(0,1);
+        let reordered=composited_layer_preview(&mut cache,&project,&layer,0,2,&fd,&ctx).unwrap();
+        assert_ne!(reordered.id(),original.id());
+        fd.strokes.truncate(1);
+        let removed=composited_layer_preview(&mut cache,&project,&layer,0,2,&fd,&ctx).unwrap();
+        assert_ne!(removed.id(),reordered.id());
+        fd.strokes[0].opacity=0.3;
+        let edited=composited_layer_preview(&mut cache,&project,&layer,0,2,&fd,&ctx).unwrap();
+        assert_ne!(edited.id(),removed.id());
+        let other=composited_layer_preview(&mut cache,&project,&layer,1,2,&fd,&ctx).unwrap();
+        assert_ne!(other.id(),edited.id());
+        layer.background=Some([255,255,255,255]);
+        let background=composited_layer_preview(&mut cache,&project,&layer,0,2,&fd,&ctx).unwrap();
+        assert_ne!(background.id(),edited.id());
+        assert!(cache[&0].raster.is_none());
+        layer.background=None;layer.effect=LayerEffectPreset::Monochrome;
+        let effect=composited_layer_preview(&mut cache,&project,&layer,0,2,&fd,&ctx).unwrap();
+        assert_ne!(effect.id(),background.id());
+        assert!(cache[&0].raster.is_none());
+        layer.effect=LayerEffectPreset::None;
+        fd.strokes[0].points[0].x+=0.5;
+        let transformed=composited_layer_preview(&mut cache,&project,&layer,0,2,&fd,&ctx).unwrap();
+        assert_ne!(transformed.id(),effect.id());
+        assert!(cache[&0].raster.is_none());
+        fd.strokes=vec![first];
+        let restored=composited_layer_preview(&mut cache,&project,&layer,0,2,&fd,&ctx).unwrap();
+        assert!(cache[&0].raster.is_some());
+        project.width=320;
+        let resized=composited_layer_preview(&mut cache,&project,&layer,0,2,&fd,&ctx).unwrap();
+        assert_ne!(resized.id(),restored.id());
+        assert_eq!(cache[&0].size,[320,260]);
+    }
+
+
+    #[test]
     fn tool_cursor_hotspots_land_on_real_pointer() {
         let pointer=egui::pos2(300.0,200.0);
         let size=26.0;

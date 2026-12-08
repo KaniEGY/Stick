@@ -351,8 +351,25 @@ impl IncrementalRasterLayer{
         Ok(updates)
     }
     pub(crate) fn full_image(&self)->Result<egui::ColorImage,String>{
-        let p=self.image.to_pixmap()?;
-        Ok(pixmap_region_image(&p,(0,0,p.width(),p.height())))
+        // Allocate the final egui pixels once. Avoid a full premultiplied
+        // Pixmap plus full straight RGBA staging array on initial preview.
+        let (w,h)=(self.image.width() as usize,self.image.height() as usize);
+        let count=w.checked_mul(h).ok_or("Layer preview size overflow")?;
+        let mut pixels=Vec::new();
+        pixels.try_reserve_exact(count).map_err(|_|"Could not allocate layer preview")?;
+        pixels.resize(count,egui::Color32::TRANSPARENT);
+        self.image.visit_nonempty_tiles(|(x,y),tile|{
+            let tw=tile.width() as usize;
+            for (row,source) in tile.pixels().chunks_exact(tw).enumerate(){
+                let start=(y as usize+row)*w+x as usize;
+                for (dst,px) in pixels[start..start+tw].iter_mut().zip(source){
+                    let color=px.demultiply();
+                    *dst=egui::Color32::from_rgba_unmultiplied(color.red(),color.green(),color.blue(),color.alpha());
+                }
+            }
+            Ok(())
+        })?;
+        Ok(egui::ColorImage{size:[w,h],pixels})
     }
 }
 
@@ -891,6 +908,51 @@ mod tests {
             eprintln!("raster_perf displacement 1080p: first {:.3}ms append {:.3}ms commit {:.3}ms payload {} bytes upload {} bytes scratch {} bytes",
                 first.as_secs_f64()*1000.,append.as_secs_f64()*1000.,commit.as_secs_f64()*1000.,payload,upload,
                 entry.scratch.capacity()*std::mem::size_of::<(usize,[u8;4])>());
+        }
+    }
+    #[test]
+    #[ignore = "run explicitly with --release --ignored --nocapture"]
+    fn raster_perf_incremental_layer_preview(){
+        use std::{hint::black_box,time::Instant};
+        for (w,h) in [(1920,1080),(3840,2160)]{
+            let mut src=Pixmap::new(96,96).unwrap();
+            src.fill(tiny_skia::Color::from_rgba8(130,60,180,170));
+            let mut history=Vec::new();
+            // Overlapping localized dabs plus a distant append. Excludes
+            // texture submission, GPU timing, and unrelated UI work.
+            for i in 0..32u32{
+                let mut patch=from_pixmap_tiled(&src,(100+i*9,100+i*5)).unwrap();
+                patch.opacity=0.7;history.push(patch);
+            }
+            let prefix=history.len();
+            history.push(from_pixmap_tiled(&src,(w-120,h-120)).unwrap());
+            for _ in 0..3{
+                let t=Instant::now();
+                let mut cache=IncrementalRasterLayer::build(&history[..prefix],w,h).unwrap();
+                let mut display=cache.full_image().unwrap();
+                let first=t.elapsed();
+                let t=Instant::now();
+                let updates=cache.append(&history).unwrap();
+                let append=t.elapsed();
+                let upload=updates.iter().map(|(_,img)|img.pixels.len() as u64*4).sum::<u64>();
+                for ((x,y),img) in updates{
+                    for row in 0..img.size[1]{
+                        let dst=(y+row)*w as usize+x;
+                        let src=row*img.size[0];
+                        display.pixels[dst..dst+img.size[0]].copy_from_slice(&img.pixels[src..src+img.size[0]]);
+                    }
+                }
+                let t=Instant::now();
+                let dense=replacement_baseline(&history,w,h).unwrap();
+                let full=pixmap_region_image(&dense,(0,0,w,h));
+                let replay=t.elapsed();
+                assert_eq!(display.pixels,full.pixels);
+                assert!(upload<u64::from(w)*u64::from(h)*4);
+                black_box(&display);
+                eprintln!("raster_perf incremental layer {}x{}: first {:.3}ms append {:.3}ms full replay {:.3}ms resident {} bytes partial upload {} bytes full upload {} bytes",
+                    w,h,first.as_secs_f64()*1000.,append.as_secs_f64()*1000.,replay.as_secs_f64()*1000.,
+                    cache.image.logical_payload_bytes(),upload,u64::from(w)*u64::from(h)*4);
+            }
         }
     }
     #[test]
