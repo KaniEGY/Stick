@@ -2020,8 +2020,8 @@ fn raster_group_preview_eligible(layer:&Layer,data:&FrameData)->bool{
         !data.motion_tween&&data.tween_mode==TweenMode::None&&data.strokes.iter().all(raster_patch::is_patch)
 }
 
-// Separate bounded cache for large sparse layers. No canvas-sized
-// texture or resident CPU plane is retained by these entries.
+// Separate bounded cache for large sparse layers. Retain only the
+// sparse CPU plane, never a canvas-sized texture or dense CPU image.
 struct LargeLayerPreviewTile{
     core:(u32,u32,u32,u32),
     sample:(u32,u32,u32,u32),
@@ -2032,6 +2032,7 @@ struct LargeLayerPreviewEntry{
     data:FrameData,
     tiles:Vec<LargeLayerPreviewTile>,
     bytes:u64,
+    raster:raster_patch::LargeRasterPreviewCache,
 }
 const LARGE_LAYER_PREVIEW_BYTES:u64=32*1024*1024;
 fn large_layer_preview<'a>(
@@ -2042,15 +2043,35 @@ fn large_layer_preview<'a>(
     if unchanged{
         return cache.get(&layer_index).filter(|entry|entry.bytes<=budget);
     }
-    let chunks=raster_patch::large_raster_preview_chunks(&data.strokes,size[0],size[1],budget).ok()?;
-    let bytes=chunks.iter().map(|c|c.image.pixels.len() as u64*4).sum();
-    let mut tiles=Vec::with_capacity(chunks.len());
-    for chunk in chunks{
+    // Only exact history-prefix appends can reuse the old composite.
+    if let Some(entry)=cache.get_mut(&layer_index){
+        if entry.size==size&&data.strokes.starts_with(&entry.data.strokes){
+            if let Ok(update)=entry.raster.append(&data.strokes,budget){
+                entry.tiles.retain(|tile|!update.removed.contains(&tile.core));
+                for chunk in update.chunks{
+                    if let Some(tile)=entry.tiles.iter_mut().find(|tile|tile.core==chunk.core&&tile.sample==chunk.sample){
+                        tile.texture.set(chunk.image,egui::TextureOptions::LINEAR);
+                    }else{
+                        let texture=ctx.load_texture(format!("stick_large_layer_{layer_index}_{}_{}",chunk.core.0,chunk.core.1),
+                            chunk.image,egui::TextureOptions::LINEAR);
+                        entry.tiles.push(LargeLayerPreviewTile{core:chunk.core,sample:chunk.sample,texture});
+                    }
+                }
+                entry.tiles.sort_by_key(|tile|(tile.core.0,tile.core.1));
+                entry.bytes=update.bytes;entry.data=data.clone();
+                return cache.get(&layer_index);
+            }
+        }
+    }
+    let (raster,update)=raster_patch::LargeRasterPreviewCache::build(&data.strokes,size[0],size[1],budget).ok()?;
+    let bytes=update.bytes;
+    let mut tiles=Vec::with_capacity(update.chunks.len());
+    for chunk in update.chunks{
         let texture=ctx.load_texture(format!("stick_large_layer_{layer_index}_{}_{}",chunk.core.0,chunk.core.1),
             chunk.image,egui::TextureOptions::LINEAR);
         tiles.push(LargeLayerPreviewTile{core:chunk.core,sample:chunk.sample,texture});
     }
-    cache.insert(layer_index,LargeLayerPreviewEntry{size,data:data.clone(),tiles,bytes});
+    cache.insert(layer_index,LargeLayerPreviewEntry{size,data:data.clone(),tiles,bytes,raster});
     cache.get(&layer_index)
 }
 fn paint_large_layer_preview(entry:&LargeLayerPreviewEntry,painter:&egui::Painter,opacity:f32,
@@ -13800,12 +13821,21 @@ mod tool_discovery_tests {
         assert!(large_layer_preview(&mut cache,0,size,&data,&ctx,bytes-1).is_none());
         data.strokes.push(raster_patch::from_pixmap_tiled(&p,(7678,4318)).unwrap());
         let updated=large_layer_preview(&mut cache,0,size,&data,&ctx,LARGE_LAYER_PREVIEW_BYTES).unwrap();
-        assert_ne!(updated.tiles[0].texture.id(),first.id());
+        assert_eq!(updated.tiles[0].texture.id(),first.id());
         assert_eq!(updated.tiles.len(),5);
         let retained=updated.tiles[0].texture.clone();
+        assert!(updated.raster.resident_bytes()<=16*1024*1024);
+        data.strokes.push(raster_patch::from_pixmap_tiled(&p,(255,255)).unwrap());
+        let edge=large_layer_preview(&mut cache,0,size,&data,&ctx,LARGE_LAYER_PREVIEW_BYTES).unwrap();
+        assert_eq!(edge.tiles[0].texture.id(),retained.id());
         data.strokes[0].points[0].x+=0.5;
         assert!(large_layer_preview(&mut cache,0,size,&data,&ctx,LARGE_LAYER_PREVIEW_BYTES).is_none());
         assert_eq!(cache[&0].tiles[0].texture.id(),retained.id());
+        data.strokes[0].points[0].x-=0.5;
+        data.strokes.truncate(1);
+        let rebuilt=large_layer_preview(&mut cache,0,size,&data,&ctx,LARGE_LAYER_PREVIEW_BYTES).unwrap();
+        assert_ne!(rebuilt.tiles[0].texture.id(),retained.id());
+        assert_eq!(rebuilt.tiles.len(),4);
     }
 
 

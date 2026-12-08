@@ -282,6 +282,14 @@ impl RgbaTiles{
         }
         bounds
     }
+    /// Unmerged document-space rectangles for exact chunk invalidation.
+    pub(crate) fn pending_rects(&self)->Vec<(u32,u32,u32,u32)>{
+        self.plane.tiles.iter().filter_map(|(&(tx,ty),tile)|{
+            let r=tile.pending?;
+            let (x,y)=(tx*TILE,ty*TILE);
+            Some((x+r.left,y+r.top,x+r.right,y+r.bottom))
+        }).collect()
+    }
     /// Spatially group dirty rectangles instead of reverting to an entire
     /// canvas upload when the number of touched tiles exceeds the limit.
     /// Every returned rectangle covers its source edits, including clears.

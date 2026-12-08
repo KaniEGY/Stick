@@ -490,12 +490,9 @@ pub(crate) struct LargeRasterPreviewChunk{
     pub(crate) sample:(u32,u32,u32,u32),
     pub(crate) image:egui::ColorImage,
 }
-pub(crate) fn large_raster_preview_chunks(strokes:&[Stroke],w:u32,h:u32,byte_budget:u64)
-    ->Result<Vec<LargeRasterPreviewChunk>,String>{
-    if !IncrementalRasterLayer::accepts(strokes){
-        return Err("Large preview exceeds history budget".into());
-    }
-    let image=sparse_replacement_baseline(strokes,w,h)?;
+type PreviewChunkLayout=(DirtyBounds,DirtyBounds);
+fn large_preview_plan(image:&TileImage,byte_budget:u64)->Result<(Vec<PreviewChunkLayout>,u64),String>{
+    let (w,h)=(image.width(),image.height());
     let mut keys=std::collections::BTreeSet::new();
     image.visit_nonempty_tiles(|(ox,oy),tile|{
         let (tw,th)=(tile.width(),tile.height());
@@ -526,16 +523,72 @@ pub(crate) fn large_raster_preview_chunks(strokes:&[Stroke],w:u32,h:u32,byte_bud
         if bytes>byte_budget.min(LARGE_PREVIEW_LAYER_BYTES){return Err("Large preview exceeds texture budget".into());}
         plan.push(((l,t,r,b),sample));
     }
-    // All geometry and payload limits are checked before color images
-    // are produced; no GPU texture is created by this function.
-    let mut chunks=Vec::new();
-    chunks.try_reserve_exact(plan.len()).map_err(|_|"Could not allocate large preview chunks")?;
-    for (core,sample) in plan{
-        let pix=image.region_pixmap(sample)?;
-        let color=pixmap_region_image(&pix,(0,0,pix.width(),pix.height()));
-        chunks.push(LargeRasterPreviewChunk{core,sample,image:color});
+    Ok((plan,bytes))
+}
+fn preview_chunk(image:&TileImage,(core,sample):PreviewChunkLayout)->Result<LargeRasterPreviewChunk,String>{
+    let pix=image.region_pixmap(sample)?;
+    let color=pixmap_region_image(&pix,(0,0,pix.width(),pix.height()));
+    Ok(LargeRasterPreviewChunk{core,sample,image:color})
+}
+fn rects_intersect(a:DirtyBounds,b:DirtyBounds)->bool{
+    a.0<b.2&&b.0<a.2&&a.1<b.3&&b.1<a.3
+}
+pub(crate) struct LargeRasterPreviewUpdate{
+    pub(crate) chunks:Vec<LargeRasterPreviewChunk>,
+    pub(crate) removed:Vec<DirtyBounds>,
+    pub(crate) bytes:u64,
+}
+pub(crate) struct LargeRasterPreviewCache{
+    image:TileImage,
+    budget:SparseReplayBudget,
+    count:usize,
+    plan:Vec<PreviewChunkLayout>,
+}
+impl LargeRasterPreviewCache{
+    pub(crate) fn build(strokes:&[Stroke],w:u32,h:u32,byte_budget:u64)->Result<(Self,LargeRasterPreviewUpdate),String>{
+        if w==0||h==0||w>SPARSE_SIDE||h>SPARSE_SIDE||!IncrementalRasterLayer::accepts(strokes){
+            return Err("Large preview exceeds canvas or history budget".into());
+        }
+        let mut image=TileImage::with_cell_budget(w,h,DISPLACE_PIXELS)?;
+        let mut budget=SparseReplayBudget::default();
+        append_sparse_patches(&mut image,strokes,&mut budget)?;
+        let (plan,bytes)=large_preview_plan(&image,byte_budget)?;
+        let chunks=plan.iter().copied().map(|layout|preview_chunk(&image,layout)).collect::<Result<Vec<_>,_>>()?;
+        image.acknowledge();
+        Ok((Self{image,budget,count:strokes.len(),plan},LargeRasterPreviewUpdate{chunks,removed:Vec::new(),bytes}))
     }
-    Ok(chunks)
+    // The editor verifies the exact old FrameData stroke prefix. The
+    // candidate plane and replay counters remain private until all images
+    // are ready. Only samples overlapping dirty tiles are rebuilt.
+    pub(crate) fn append(&mut self,strokes:&[Stroke],byte_budget:u64)->Result<LargeRasterPreviewUpdate,String>{
+        if strokes.len()<self.count||!IncrementalRasterLayer::accepts(strokes){
+            return Err("Large preview history changed or exceeds bounds".into());
+        }
+        let mut image=self.image.clone();
+        let mut budget=self.budget;
+        append_sparse_patches(&mut image,&strokes[self.count..],&mut budget)?;
+        let (plan,bytes)=large_preview_plan(&image,byte_budget)?;
+        let dirty=image.pending_rects();
+        let old:std::collections::BTreeSet<_>=self.plan.iter().copied().collect();
+        let next:std::collections::BTreeSet<_>=plan.iter().copied().collect();
+        let removed=old.difference(&next).map(|(core,_)|*core).collect();
+        let mut chunks=Vec::new();
+        for &layout in &plan{
+            if !old.contains(&layout)||dirty.iter().any(|&r|rects_intersect(layout.1,r)){
+                chunks.push(preview_chunk(&image,layout)?);
+            }
+        }
+        image.acknowledge();
+        self.image=image;self.budget=budget;self.count=strokes.len();self.plan=plan;
+        Ok(LargeRasterPreviewUpdate{chunks,removed,bytes})
+    }
+    #[cfg(test)]
+    pub(crate) fn resident_bytes(&self)->u64{self.image.logical_payload_bytes()}
+}
+#[cfg(test)]
+fn large_raster_preview_chunks(strokes:&[Stroke],w:u32,h:u32,byte_budget:u64)
+    ->Result<Vec<LargeRasterPreviewChunk>,String>{
+    LargeRasterPreviewCache::build(strokes,w,h,byte_budget).map(|(_,update)|update.chunks)
 }
 
 pub(crate) fn sparse_smart_selection(strokes:&[Stroke],w:u32,h:u32,seed:(u32,u32),
@@ -1179,6 +1232,71 @@ mod tests {
         for p in &encoded{render(&mut sparse_result,p,Transform::identity());}
         assert_eq!(sparse_result.data(),dense_result.data());
     }
+    #[test]
+    fn incremental_large_chunks_update_aprons_and_match_fresh_build(){
+        let (w,h)=(7680,4320);
+        let mut p=Pixmap::new(2,2).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(120,80,200,160));
+        let mut history=vec![from_pixmap_tiled(&p,(254,254)).unwrap(),from_pixmap(&p,(w-2,h-2)).unwrap()];
+        let (mut cache,initial)=LargeRasterPreviewCache::build(&history,w,h,LARGE_PREVIEW_LAYER_BYTES).unwrap();
+        let mut images:std::collections::BTreeMap<_,_>=initial.chunks.into_iter().map(|c|(c.core,c.image.pixels)).collect();
+        history.push(from_pixmap_tiled(&p,(255,255)).unwrap());
+        let update=cache.append(&history,LARGE_PREVIEW_LAYER_BYTES).unwrap();
+        assert_eq!(update.chunks.len(),4);
+        assert!(update.removed.is_empty());
+        assert!(update.chunks.iter().all(|c|c.core.0<=256&&c.core.1<=256));
+        for c in update.chunks{images.insert(c.core,c.image.pixels);}
+        let fresh=large_raster_preview_chunks(&history,w,h,LARGE_PREVIEW_LAYER_BYTES).unwrap();
+        assert_eq!(images.len(),fresh.len());
+        for c in fresh{assert_eq!(images[&c.core],c.image.pixels);}
+        assert!(cache.append(&history,LARGE_PREVIEW_LAYER_BYTES).unwrap().chunks.is_empty());
+        let bytes=cache.resident_bytes();
+        history.push(from_pixmap_tiled(&p,(4096,2048)).unwrap());
+        assert!(cache.append(&history,1).is_err());
+        assert_eq!(cache.resident_bytes(),bytes);
+        let update=cache.append(&history,LARGE_PREVIEW_LAYER_BYTES).unwrap();
+        assert_eq!(update.chunks.len(),4);
+        assert!(update.chunks.iter().all(|c|c.core.0>=3840&&c.core.1>=1792));
+        history.push(history[0].clone());let last=history.len()-1;history[last].points[0].x+=0.5;
+        assert!(cache.append(&history,LARGE_PREVIEW_LAYER_BYTES).is_err());
+        history.pop();
+        assert!(cache.append(&history,LARGE_PREVIEW_LAYER_BYTES).unwrap().chunks.is_empty());
+    }
+
+    #[test]
+    #[ignore = "run explicitly with --release --ignored --nocapture"]
+    fn raster_perf_incremental_large_chunks(){
+        use std::{hint::black_box,time::Instant};
+        let (w,h)=(7680,4320);
+        let mut p=Pixmap::new(32,32).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(120,80,200,160));
+        let mut history=Vec::new();
+        for i in 0..16u32{
+            history.push(from_pixmap_tiled(&p,(300+i*256,400+(i%4)*512)).unwrap());
+        }
+        for _ in 0..3{
+            let t=Instant::now();
+            let (mut cache,initial)=LargeRasterPreviewCache::build(&history,w,h,LARGE_PREVIEW_LAYER_BYTES).unwrap();
+            let first=t.elapsed();
+            let mut images:std::collections::BTreeMap<_,_>=initial.chunks.into_iter().map(|c|(c.core,c.image.pixels)).collect();
+            let mut extended=history.clone();extended.push(from_pixmap_tiled(&p,(310,410)).unwrap());
+            let t=Instant::now();
+            let update=cache.append(&extended,LARGE_PREVIEW_LAYER_BYTES).unwrap();
+            let append=t.elapsed();
+            let upload=update.chunks.iter().map(|c|c.image.pixels.len() as u64*4).sum::<u64>();
+            for c in update.chunks{images.insert(c.core,c.image.pixels);}
+            let t=Instant::now();
+            let (_,full)=LargeRasterPreviewCache::build(&extended,w,h,LARGE_PREVIEW_LAYER_BYTES).unwrap();
+            let rebuild=t.elapsed();
+            assert_eq!(images.len(),full.chunks.len());
+            for c in full.chunks{assert_eq!(images[&c.core],c.image.pixels);}
+            assert!(upload<full.bytes);
+            black_box(&images);
+            eprintln!("raster_perf large chunks 8K: first {:.3}ms append {:.3}ms rebuild {:.3}ms resident {} bytes partial upload {} bytes full chunks {} bytes",
+                first.as_secs_f64()*1000.,append.as_secs_f64()*1000.,rebuild.as_secs_f64()*1000.,cache.resident_bytes(),upload,full.bytes);
+        }
+    }
+
     #[test]
     fn large_preview_chunks_preserve_core_and_filter_apron_without_full_canvas(){
         let (w,h)=(7680,4320);
