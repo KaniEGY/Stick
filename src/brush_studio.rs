@@ -279,6 +279,18 @@ impl BrushStudio{
                             slider(ui,&mut m.paint_load,0.0..=1.0,tr(lang,"Paint load","تحميل اللون"));
                             slider(ui,&mut m.dilution,0.0..=1.0,tr(lang,"Dilution","التخفيف"));
                             slider(ui,&mut m.accumulation,0.0..=1.0,tr(lang,"Accumulation","التراكم"));
+                            if m.kind==K::Watercolor{
+                                let mut transport=m.watercolor.is_some();
+                                if ui.checkbox(&mut transport,tr(lang,"Watercolor diffusion and edge pooling","انتشار اللون المائي وتراكم الحواف")).changed(){
+                                    m.watercolor=transport.then(custom_brush::WatercolorSettings::default);
+                                }
+                                if let Some(w)=m.watercolor.as_mut(){
+                                    slider(ui,&mut w.diffusion,0.0..=1.0,tr(lang,"Pigment diffusion","انتشار الصبغة"));
+                                    slider(ui,&mut w.edge_darkening,0.0..=1.0,tr(lang,"Edge darkening","تغميق الحواف"));
+                                    ui.small(tr(lang,"Local per-dab diffusion; wet neighbors increase spread. Large dabs may exceed the safe preview or commit budget.",
+                                        "انتشار موضعي لكل ختم يزداد مع رطوبة الجيران. الأختام الكبيرة قد تتجاوز ميزانية المعاينة أو الحفظ الآمنة."));
+                                }
+                            }
                             let mut wetness=m.wetness.is_some();
                             if ui.checkbox(&mut wetness,tr(lang,"Local moisture and drying","الرطوبة والجفاف الموضعي")).changed(){
                                 m.wetness=wetness.then(custom_brush::WetnessSettings::default);
@@ -291,7 +303,7 @@ impl BrushStudio{
                                 ui.small(tr(lang,"Optional carryover on one authored layer/frame with no selection or symmetry. Undo/redo restores retained moisture snapshots within an 8 MiB history budget. Other edits and frame/layer changes reset moisture. Optional Project menu saving can retain one eligible wet raster keyframe across reopening. Drying follows dab order, not real time.",
                                     "احتفاظ اختياري بالرطوبة في فريم أصلي واحد دون تحديد أو تناظر. التراجع والإعادة يسترجعان الرطوبة المحفوظة ضمن ميزانية 8 ميبي بايت للتاريخ. التعديلات الأخرى وتغيير الفريم أو الطبقة تعيد الرطوبة للصفر. الحفظ الاختياري من قائمة المشروع يحفظ رطوبة فريم راستر واحد مؤهل عند إعادة الفتح. الجفاف حسب ترتيب الأختام وليس الوقت الحقيقي."));
                             }
-                            ui.small(tr(lang,"Artistic per-dab approximation; no fluid spread or impasto geometry. Legacy smudge settings are preserved but inactive.","تقريب فني لكل ختم دون انتشار السوائل أو تضاريس الألوان. إعدادات السحب القديمة محفوظة لكنها غير نشطة."));
+                            ui.small(tr(lang,"Artistic per-dab approximation; optional watercolor transport, no continuous fluid simulation or impasto geometry. Legacy smudge settings are preserved but inactive.","تقريب فني لكل ختم مع انتشار مائي اختياري، دون محاكاة مستمرة للسوائل أو تضاريس الألوان. إعدادات السحب القديمة محفوظة لكنها غير نشطة."));
                         }else{
                         let mut explicit=self.edited.smudge.is_some();
                         if ui.checkbox(&mut explicit,tr(lang,"Independent smudge controls","إعدادات مستقلة لسحب الألوان")).changed(){

@@ -654,6 +654,24 @@ impl WetnessSettings{
         Self{moisture:clean(self.moisture),drying:clean(self.drying),rewet:clean(self.rewet),persistent:self.persistent}
     }
 }
+/// Opt-in, bounded per-dab pigment transport for watercolor. Legacy
+/// presets omit this field and retain their original output.
+#[derive(Serialize,Deserialize,Clone,Copy,Debug,PartialEq)]
+#[serde(default)]
+pub struct WatercolorSettings{
+    pub diffusion:f32,
+    pub edge_darkening:f32,
+}
+impl Default for WatercolorSettings{
+    fn default()->Self{Self{diffusion:0.6,edge_darkening:0.35}}
+}
+impl WatercolorSettings{
+    fn normalized(self)->Self{
+        let clean=|v:f32|if v.is_finite(){v.clamp(0.,1.)}else{0.};
+        Self{diffusion:clean(self.diffusion),edge_darkening:clean(self.edge_darkening)}
+    }
+    fn active(self)->bool{self.diffusion>0.||self.edge_darkening>0.}
+}
 #[derive(Serialize,Deserialize,Clone,Copy,Debug,PartialEq)]
 #[serde(default)]
 pub struct MediaSettings{
@@ -665,6 +683,8 @@ pub struct MediaSettings{
     pub accumulation:f32,
     #[serde(skip_serializing_if="Option::is_none")]
     pub wetness:Option<WetnessSettings>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub watercolor:Option<WatercolorSettings>,
 }
 impl Default for MediaSettings{
     fn default()->Self{Self::preset(MediaKind::Oil)}
@@ -672,15 +692,16 @@ impl Default for MediaSettings{
 impl MediaSettings{
     pub fn preset(kind:MediaKind)->Self{
         match kind{
-            MediaKind::Oil=>Self{kind,viscosity:0.8,fluidity:0.25,paint_load:0.95,dilution:0.08,accumulation:0.8,wetness:None},
-            MediaKind::Watercolor=>Self{kind,viscosity:0.12,fluidity:0.85,paint_load:0.85,dilution:0.65,accumulation:0.5,wetness:None},
-            MediaKind::Ink=>Self{kind,viscosity:0.3,fluidity:0.65,paint_load:1.0,dilution:0.12,accumulation:0.9,wetness:None},
+            MediaKind::Oil=>Self{kind,viscosity:0.8,fluidity:0.25,paint_load:0.95,dilution:0.08,accumulation:0.8,wetness:None,watercolor:None},
+            MediaKind::Watercolor=>Self{kind,viscosity:0.12,fluidity:0.85,paint_load:0.85,dilution:0.65,accumulation:0.5,wetness:None,watercolor:None},
+            MediaKind::Ink=>Self{kind,viscosity:0.3,fluidity:0.65,paint_load:1.0,dilution:0.12,accumulation:0.9,wetness:None,watercolor:None},
         }
     }
     fn normalized(self)->Self{
         let clean=|v:f32|if v.is_finite(){v.clamp(0.0,1.0)}else{0.0};
         Self{viscosity:clean(self.viscosity),fluidity:clean(self.fluidity),paint_load:clean(self.paint_load),
-            dilution:clean(self.dilution),accumulation:clean(self.accumulation),wetness:self.wetness.map(WetnessSettings::normalized),..self}
+            dilution:clean(self.dilution),accumulation:clean(self.accumulation),wetness:self.wetness.map(WetnessSettings::normalized),
+            watercolor:if self.kind==MediaKind::Watercolor{self.watercolor.map(WatercolorSettings::normalized).filter(|s|s.active())}else{None},..self}
     }
 }
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -5953,10 +5974,53 @@ fn render_wet_dabs(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBudge
     });
     render_wet_stamps(stroke,previous,w,h,budget,brush,cache,stamps)
 }
+// Snapshot one padded dab before depositing. A symmetric four-neighbor
+// flux redistributes newly deposited pigment coverage, conserving its sum
+// before artistic edge concentration and alpha compositing. No scan-order
+// dependence: all neighbor reads use the immutable pre-deposit scratch.
+const MAX_WATERCOLOR_DAB_CELLS:usize=256*1024;
+#[derive(Default)]
+struct WatercolorDab{
+    w:usize,h:usize,cells:Vec<[f32;2]>,
+}
+impl WatercolorDab{
+    fn reset(&mut self,w:u32,h:u32)->Result<(),String>{
+        let n=(w as usize).checked_mul(h as usize).ok_or("Watercolor scratch overflow")?;
+        if n>MAX_WATERCOLOR_DAB_CELLS{return Err("Watercolor dab exceeds 2 MiB scratch budget".into());}
+        if n>self.cells.len(){self.cells.try_reserve_exact(n-self.cells.len()).map_err(|_|"Could not allocate watercolor scratch")?;}
+        self.cells.resize(n,[0.;2]);self.cells.fill([0.;2]);
+        self.w=w as usize;self.h=h as usize;Ok(())
+    }
+    fn transport(&self,x:usize,y:usize,mobility:f32,edge:f32)->f32{
+        let i=y*self.w+x;let [center,wet]=self.cells[i];
+        let neighbors=[
+            if x>0{Some(i-1)}else{None},
+            if x+1<self.w{Some(i+1)}else{None},
+            if y>0{Some(i-self.w)}else{None},
+            if y+1<self.h{Some(i+self.w)}else{None},
+        ];
+        let mut transported=center;let mut lowest=center;
+        for n in neighbors.into_iter().flatten(){
+            let [other,other_wet]=self.cells[n];
+            // Symmetric pair coefficient <= 0.18; even four wet neighbors
+            // leave a nonnegative central contribution. Canvas edges have no flux.
+            let k=0.18*mobility*(0.25+0.75*(wet+other_wet)*0.5);
+            transported+=k*(other-center);
+            lowest=lowest.min(other);
+        }
+        // Artistic edge pooling: concentrate at falling coverage boundaries,
+        // not uniformly over solid interiors. This is not conserved pigment mass.
+        let rim=if center>0.{((center-lowest)/center).clamp(0.,1.)}else{0.};
+        (transported*(1.+0.35*edge*rim)).clamp(0.,1.)
+    }
+}
+
 fn render_wet_stamps(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBudget,brush:&RuntimeBrush,
     mut cache:Option<(&mut WetPreviewCache,u64)>,stamps:Vec<Stamp>)->Result<(Pixmap,(u32,u32)),String>{
     let media=brush.meta.media.map(MediaSettings::normalized);
     let wetness=media.and_then(|m|m.wetness);
+    let watercolor=media.and_then(|m|m.watercolor.map(|s|
+        (s.diffusion*m.fluidity*(1.-0.8*m.viscosity)*(0.4+0.6*m.dilution),s.edge_darkening)));
     let session_seed=cache.as_ref().and_then(|(cache,generation)|cache.seed.as_ref()
         .filter(|s|wetness.is_some_and(|settings|s.compatible((w,h),settings,*generation))).cloned());
     let moisture_base=session_seed.as_ref().map_or(0,|s|s.next_ordinal);
@@ -5972,6 +6036,11 @@ fn render_wet_stamps(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBud
         min_x=min_x.min(stamp.center[0]-rx);max_x=max_x.max(stamp.center[0]+rx);
         min_y=min_y.min(stamp.center[1]-ry);max_y=max_y.max(stamp.center[1]+ry);
         work=work.saturating_add(((rx*2.0+2.0).ceil() as u64).saturating_mul((ry*2.0+2.0).ceil() as u64));
+        if watercolor.is_some(){
+            let padded=((rx*2.+4.).ceil() as u64).saturating_mul((ry*2.+4.).ceil() as u64);
+            // Two snapshot/deposit passes and up to four flux reads.
+            work=work.saturating_add(padded.saturating_mul(12));
+        }
     }
     if smudge.is_some_and(|s|s.footprint){
         work=work.saturating_add((stamps.len() as u64).saturating_mul(FOOTPRINT_SAMPLES));
@@ -6005,7 +6074,7 @@ fn render_wet_stamps(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBud
         };
         // Footprint samples use additional fractional local coordinates.
         // Until their rebase parity is proven, replay on crop changes.
-        if (smudge.is_some_and(|s|s.footprint)||wetness.is_some())&&entry.key.crop!=key.crop{return None;}
+        if (smudge.is_some_and(|s|s.footprint)||wetness.is_some()||watercolor.is_some())&&entry.key.crop!=key.crop{return None;}
         if !wet_prefix_rebase_safe(&stamps[..start],entry.key.crop,key.crop){return None;}
         Some((entry,start))
     });
@@ -6074,6 +6143,7 @@ fn render_wet_stamps(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBud
             }
         }
     }
+    let mut watercolor_dab=WatercolorDab::default();
     for (ordinal,stamp) in stamps.iter().copied().enumerate().skip(start){
         // Snapshots are taken BEFORE the dab; count is precisely the
         // number already rendered, including the reservoir state.
@@ -6095,6 +6165,18 @@ fn render_wet_stamps(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBud
         let right=(cx+rx).ceil().clamp(0.0,cw as f32) as u32;
         let top=(cy-ry).floor().clamp(0.0,ch as f32) as u32;
         let bottom=(cy+ry).ceil().clamp(0.0,ch as f32) as u32;
+        if left>=right||top>=bottom{continue;}
+        let (dl,dt,dr,db)=(left.saturating_sub(1),top.saturating_sub(1),(right+1).min(cw),(bottom+1).min(ch));
+        let clock=moisture_base.saturating_add(ordinal as u32);
+        if watercolor.is_some(){
+            watercolor_dab.reset(dr-dl,db-dt)?;
+            if let Some(field)=moisture.as_ref(){
+                for y in dt..db{for x in dl..dr{
+                    let local=(y-dt) as usize*watercolor_dab.w+(x-dl) as usize;
+                    watercolor_dab.cells[local][1]=field.moisture(y as usize*cw as usize+x as usize,clock);
+                }}
+            }
+        }
         for y in top..bottom{for x in left..right{
             let dx=x as f32+0.5-cx;let dy=y as f32+0.5-cy;
             let u=(dx*by-dy*bx)/det;let v=(ax*dy-ay*dx)/det;
@@ -6104,11 +6186,26 @@ fn render_wet_stamps(stroke:&Stroke,previous:&[Stroke],w:u32,h:u32,budget:WetBud
                 [x0 as f32+x as f32+0.5,y0 as f32+y as f32+0.5],[u,v],depth,cov);
             let a=(alpha*stamp.flow*coverage*deposit).clamp(0.0,1.0);
             if a<=0.0{continue;}
-            let i=y as usize*cw as usize+x as usize;
-            over_tile_pixel(&mut back,i,rgb,a)?;
-            over_tile_pixel(&mut overlay,i,rgb,a)?;
-            if let Some(field)=moisture.as_mut(){field.deposit(i,moisture_base.saturating_add(ordinal as u32),a)?;}
+            if watercolor.is_some(){
+                let local=(y-dt) as usize*watercolor_dab.w+(x-dl) as usize;
+                watercolor_dab.cells[local][0]=a;
+            }else{
+                let i=y as usize*cw as usize+x as usize;
+                over_tile_pixel(&mut back,i,rgb,a)?;
+                over_tile_pixel(&mut overlay,i,rgb,a)?;
+                if let Some(field)=moisture.as_mut(){field.deposit(i,clock,a)?;}
+            }
         }}
+        if let Some((mobility,edge))=watercolor{
+            for y in dt..db{for x in dl..dr{
+                let a=watercolor_dab.transport((x-dl) as usize,(y-dt) as usize,mobility,edge);
+                if a<=0.{continue;}
+                let i=y as usize*cw as usize+x as usize;
+                over_tile_pixel(&mut back,i,rgb,a)?;
+                over_tile_pixel(&mut overlay,i,rgb,a)?;
+                if let Some(field)=moisture.as_mut(){field.deposit(i,clock,a)?;}
+            }}
+        }
     }
     let output=overlay.to_pixmap()?;
     if let Some((cache,generation))=cache{
@@ -6605,6 +6702,70 @@ mod wet_mix_tests{
         assert_eq!(serde_json::from_str::<CustomBrushMeta>(&serde_json::to_string(&meta).unwrap()).unwrap(),meta);
         assert!(wet_enabled(&meta));
     }
+    #[test]
+    fn watercolor_transport_conserves_coverage_and_responds_to_wet_neighbors(){
+        let mut dab=WatercolorDab::default();dab.reset(3,3).unwrap();
+        dab.cells[4]=[0.5,0.5];dab.cells[5][1]=1.;
+        let total=(0..3).flat_map(|y|(0..3).map(move |x|(x,y)))
+            .map(|(x,y)|dab.transport(x,y,1.,0.)).sum::<f32>();
+        assert!((total-0.5).abs()<1e-6);
+        assert!(dab.transport(2,1,1.,0.)>dab.transport(0,1,1.,0.));
+        assert_eq!(dab.transport(0,0,1.,0.),0.);
+        assert_eq!(dab.transport(1,1,0.,0.),0.5);
+        assert!(dab.transport(1,1,0.,1.)>0.5);
+        dab.cells.fill([0.5,1.]);
+        assert_eq!(dab.transport(1,1,1.,1.),0.5);
+        assert_eq!(dab.transport(0,0,1.,1.),0.5);
+        assert!(dab.reset(1024,1024).is_err());
+        dab.reset(1,1).unwrap();assert_eq!(dab.transport(0,0,1.,1.),0.);
+    }
+
+    #[test]
+    fn watercolor_metadata_is_opt_in_and_legacy_presets_are_unchanged(){
+        let old=MediaSettings::preset(MediaKind::Watercolor);
+        let json=serde_json::to_string(&old).unwrap();assert!(!json.contains("\"watercolor\""));
+        assert_eq!(serde_json::from_str::<MediaSettings>(&json).unwrap(),old);
+        let enabled=MediaSettings{watercolor:Some(WatercolorSettings{diffusion:4.,edge_darkening:f32::NAN}),..old}.normalized();
+        assert_eq!(enabled.watercolor,Some(WatercolorSettings{diffusion:1.,edge_darkening:0.}));
+        assert_eq!(serde_json::from_str::<MediaSettings>(&serde_json::to_string(&enabled).unwrap()).unwrap(),enabled);
+        assert!(MediaSettings{kind:MediaKind::Oil,..enabled}.normalized().watercolor.is_none());
+        assert!(MediaSettings{watercolor:Some(WatercolorSettings{diffusion:0.,edge_darkening:0.}),..old}.normalized().watercolor.is_none());
+    }
+
+    #[test]
+    fn watercolor_render_halo_edge_and_cache_match_full_replay(){
+        let (mut stroke,mut brush,history)=wet_fixture();
+        stroke.color=[20,40,180,255];stroke.opacity=1.;
+        let mut media=MediaSettings::preset(MediaKind::Watercolor);
+        media.fluidity=1.;media.viscosity=0.;media.paint_load=1.;media.dilution=0.15;media.accumulation=1.;
+        media.wetness=Some(WetnessSettings{moisture:1.,drying:0.,rewet:0.,persistent:false});
+        let stamp=wet_test_stamp(20.,20.);
+        brush.meta.media=Some(media);
+        let (legacy,origin)=render_wet_stamps(&stroke,&[],64,64,WET_COMMIT,&brush,None,vec![stamp]).unwrap();
+        media.watercolor=Some(WatercolorSettings{diffusion:1.,edge_darkening:0.});
+        brush.meta.media=Some(media);
+        let (diffused,other)=render_wet_stamps(&stroke,&[],64,64,WET_COMMIT,&brush,None,vec![stamp]).unwrap();
+        assert_eq!(origin,other);
+        assert!(legacy.data().chunks_exact(4).zip(diffused.data().chunks_exact(4))
+            .any(|(a,b)|a[3]==0&&b[3]>0));
+        media.watercolor.as_mut().unwrap().edge_darkening=1.;
+        brush.meta.media=Some(media);
+        let (rim,_)=render_wet_stamps(&stroke,&[],64,64,WET_COMMIT,&brush,None,vec![stamp]).unwrap();
+        assert!(rim.data().chunks_exact(4).zip(diffused.data().chunks_exact(4)).any(|(a,b)|a[3]>b[3]));
+        assert!(rim.data().chunks_exact(4).all(|p|p[..3].iter().all(|&v|v<=p[3])));
+        let mut cache=WetPreviewCache::default();
+        let mut stamps=vec![stamp,wet_test_stamp(24.,20.),wet_test_stamp(22.,20.)];
+        assert_wet_pixel_parity(&mut cache,&stroke,&brush,&history,&stamps,1,0);
+        stamps.push(wet_test_stamp(21.,20.));
+        assert_wet_pixel_parity(&mut cache,&stroke,&brush,&history,&stamps,1,3);
+        stamps[3]=wet_test_stamp(23.,20.);
+        assert_wet_pixel_parity(&mut cache,&stroke,&brush,&history,&stamps,1,3);
+        stamps.push(wet_test_stamp(32.,20.));
+        assert_wet_pixel_parity(&mut cache,&stroke,&brush,&history,&stamps,1,0);
+        media.watercolor.as_mut().unwrap().diffusion=0.2;brush.meta.media=Some(media);
+        assert_wet_pixel_parity(&mut cache,&stroke,&brush,&history,&stamps,1,0);
+    }
+
     #[test]
     fn media_deposition_responds_to_controls_and_load(){
         let paint=[0.,0.,1.];
