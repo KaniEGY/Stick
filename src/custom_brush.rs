@@ -5217,6 +5217,18 @@ impl SessionMoisture{
         Ok(Self{canvas,settings:field.settings,next_ordinal,generation,cells})
     }
 }
+/// A history entry already owns the exact project strokes. Retain only
+/// the immutable moisture field and context, not another history copy.
+/// Restoring is allowed only against that entry's paired project snapshot.
+pub(crate) struct MoistureHistorySnapshot{
+    context:WetContext,
+    state:Arc<SessionMoisture>,
+}
+impl MoistureHistorySnapshot{
+    pub(crate) fn logical_payload_bytes(&self)->u64{
+        self.state.cells.logical_payload_bytes()
+    }
+}
 #[derive(Default)]
 pub(crate) struct WetSession{
     entry:Option<(WetContext,Vec<Stroke>,Arc<SessionMoisture>)>,
@@ -5233,6 +5245,21 @@ impl WetSession{
         let (c,h,seed)=self.entry.as_ref()?;
         (*c==context&&h==history&&seed.compatible((context.2,context.3),settings,generation)).then(||seed.clone())
     }
+    fn snapshot_at_generation(&self,context:WetContext,history:&[Stroke],generation:u64)->Option<MoistureHistorySnapshot>{
+        let (c,h,state)=self.entry.as_ref()?;
+        (*c==context&&h==history&&state.compatible((context.2,context.3),state.settings,generation))
+            .then(||MoistureHistorySnapshot{context,state:state.clone()})
+    }
+    pub(crate) fn history_snapshot(&self,context:WetContext,history:&[Stroke])->Option<MoistureHistorySnapshot>{
+        self.snapshot_at_generation(context,history,runtime_generation())
+    }
+    pub(crate) fn restore_history(&mut self,snapshot:Option<MoistureHistorySnapshot>,context:Option<WetContext>,history:Option<&[Stroke]>){
+        self.clear();
+        let (Some(snapshot),Some(context),Some(history))=(snapshot,context,history) else{return;};
+        if snapshot.context==context&&snapshot.state.compatible((context.2,context.3),snapshot.state.settings,runtime_generation()){
+            self.remember(context,history,Some(snapshot.state));
+        }
+    }
     pub(crate) fn remember(&mut self,context:WetContext,history:&[Stroke],state:Option<Arc<SessionMoisture>>){
         self.clear();
         let Some(state)=state else{return;};
@@ -5245,6 +5272,20 @@ impl WetSession{
             self.entry=Some((context,history.to_vec(),state));
         }
     }
+}
+#[cfg(test)]
+pub(crate) fn test_moisture_history_snapshot(context:WetContext)->MoistureHistorySnapshot{
+    let settings=WetnessSettings{persistent:true,drying:0.,..Default::default()};
+    let mut cells=crate::raster_tiles::TilePlane::new(context.2,context.3,0,SESSION_MOISTURE_CELLS).unwrap();
+    // Touch each of the 32 tiles to fill the full logical payload budget.
+    for y in (0..context.3).step_by(128){
+        for x in (0..context.2).step_by(128){
+            cells.replace_linear(y as usize*context.2 as usize+x as usize,255).unwrap();
+        }
+    }
+    MoistureHistorySnapshot{context,state:Arc::new(SessionMoisture{
+        canvas:(context.2,context.3),settings,next_ordinal:1,generation:runtime_generation(),cells,
+    })}
 }
 const FOOTPRINT_SAMPLES:u64=25;
 fn pickup_footprint(back:&impl WetPixels,cx:f32,cy:f32,stamp:&Stamp,tip:&TipMask)->Option<([f32;3],f32)>{
@@ -5892,6 +5933,24 @@ mod wet_mix_tests{
         assert_eq!(incremental.height(),full.height());
         assert_eq!(incremental.data(),full.data());
         assert!(incremental.data().chunks_exact(4).any(|p|p[3]>0));
+    }
+    #[test]
+    fn moisture_history_snapshot_validates_context_history_and_generation(){
+        let (stroke,_,_)=wet_fixture();
+        let context=(2,7,512,512);
+        let settings=WetnessSettings{persistent:true,drying:0.,..Default::default()};
+        let mut field=WetnessField::new(8,8,settings).unwrap();
+        field.deposit(0,0,1.).unwrap();
+        let state=Arc::new(SessionMoisture::merge(None,&field,(512,512),(128,128,8,8),1,9).unwrap());
+        let mut session=WetSession{entry:Some((context,vec![stroke.clone()],state.clone()))};
+        assert!(session.snapshot_at_generation(context,&[],9).is_none());
+        assert!(session.snapshot_at_generation((2,8,512,512),&[stroke.clone()],9).is_none());
+        assert!(session.snapshot_at_generation(context,&[stroke.clone()],10).is_none());
+        let snap=session.snapshot_at_generation(context,&[stroke],9).unwrap();
+        assert!(Arc::ptr_eq(&state,&snap.state));
+        assert_eq!(snap.logical_payload_bytes(),128*128*4);
+        session.clear();
+        assert_eq!(snap.state.cells.get_linear(128*512+128),Some(255));
     }
     #[test]
     fn persistent_moisture_keeps_distant_live_cells_and_dries_by_dab_order(){

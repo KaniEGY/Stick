@@ -1935,6 +1935,7 @@ fn draw_stick_timeline_cell(painter: &egui::Painter, rect: egui::Rect, is_keyfra
 
 struct HistorySnapshot {
     project: AniProject,
+    moisture:Option<custom_brush::MoistureHistorySnapshot>,
     timeline_length: usize,
     current_frame: usize,
     active_layer_idx: usize,
@@ -3400,8 +3401,13 @@ impl StickApp {
     }
 
     fn take_snapshot(&self) -> HistorySnapshot {
+        let moisture=self.wet_session_context().and_then(|context|{
+            let frame=self.project.layers.get(context.0)?.keyframes.get(&context.1)?;
+            self.wet_session.history_snapshot(context,&frame.strokes)
+        });
         HistorySnapshot {
             project: self.project.clone(),
+            moisture,
             timeline_length: self.timeline_length,
             current_frame: self.current_frame,
             active_layer_idx: self.active_layer_idx,
@@ -3412,6 +3418,9 @@ impl StickApp {
 
     fn restore_snapshot(&mut self, snap: HistorySnapshot) {
         self.wet_session.clear();
+        self.wet_preview_cache.clear();
+        self.displacement_preview_cache.clear();
+        self.current_stroke=None;
         self.project = snap.project;
         self.canvas_width_edit = self.project.width;
         self.canvas_height_edit = self.project.height;
@@ -3430,6 +3439,11 @@ impl StickApp {
         self.layer_preview_cache.clear();
         self.pose_drag_joint = None;
         self.pose_edit_mode = self.project.pose_guide.visible && !self.pose_rig_locked();
+        // Restore only the immutable field paired with this exact project
+        // snapshot, after all context/selection changes have completed.
+        let context=self.wet_session_context();
+        let history=context.and_then(|(l,f,_,_)|self.project.layers.get(l)?.keyframes.get(&f).map(|f|f.strokes.as_slice()));
+        self.wet_session.restore_history(snap.moisture,context,history);
     }
 
     fn clear_cel_selection(&mut self) {
@@ -3662,16 +3676,42 @@ impl StickApp {
         self.push_undo_snapshot(self.take_snapshot());
     }
 
+    // Independent budget for retained moisture fields across BOTH stacks.
+    // Arc-shared payload is counted conservatively per history entry.
+    // Never remove a project snapshot just to release optional wetness.
+    fn trim_moisture_history(&mut self){
+        const MAX_HISTORY_MOISTURE_BYTES:u64=8*1024*1024;
+        let mut total=self.undo_stack.iter().chain(self.redo_stack.iter())
+            .filter_map(|s|s.moisture.as_ref()).fold(0u64,|n,s|n.saturating_add(s.logical_payload_bytes()));
+        if total<=MAX_HISTORY_MOISTURE_BYTES{return;}
+        // Preserve nearest undo/redo steps over remote entries. Both
+        // stacks pop from their ends; index zero is the farthest.
+        let (mut u,mut r)=(0,0);
+        while total>MAX_HISTORY_MOISTURE_BYTES{
+            let ud=self.undo_stack.len().saturating_sub(u);
+            let rd=self.redo_stack.len().saturating_sub(r);
+            if ud==0&&rd==0{break;}
+            let slot=if ud>=rd{
+                let s=&mut self.undo_stack[u];u+=1;&mut s.moisture
+            }else{
+                let s=&mut self.redo_stack[r];r+=1;&mut s.moisture
+            };
+            if let Some(snapshot)=slot.take(){total=total.saturating_sub(snapshot.logical_payload_bytes());}
+        }
+    }
+
     fn push_undo_snapshot(&mut self, snapshot: HistorySnapshot) {
         if self.undo_stack.len() >= 60 { self.undo_stack.remove(0); }
         self.undo_stack.push(snapshot);
         self.redo_stack.clear();
+        self.trim_moisture_history();
     }
 
     fn undo(&mut self) {
         if let Some(prev) = self.undo_stack.pop() {
             self.redo_stack.push(self.take_snapshot());
             self.restore_snapshot(prev);
+            self.trim_moisture_history();
             self.play_sfx(SfxType::UiClick);
             self.status_message = tr(self.config.lang, "Undo", "تراجع");
         }
@@ -3681,6 +3721,7 @@ impl StickApp {
         if let Some(next) = self.redo_stack.pop() {
             self.undo_stack.push(self.take_snapshot());
             self.restore_snapshot(next);
+            self.trim_moisture_history();
             self.play_sfx(SfxType::UiClick);
             self.status_message = tr(self.config.lang, "Redo", "إعادة");
         }
@@ -13920,6 +13961,52 @@ mod tool_discovery_tests {
         assert_eq!(StickApp::image_layer_range(&layer,50),Some((3,30)));
     }
 
+    #[test]
+    fn moisture_history_budget_preserves_project_snapshots_in_both_stacks(){
+        let mut app=StickApp::new(&egui::Context::default());
+        for i in 0..6{
+            let mut snap=app.take_snapshot();
+            snap.timeline_length=i+1;
+            snap.moisture=Some(custom_brush::test_moisture_history_snapshot((0,1,1024,512)));
+            if i<4{app.undo_stack.push(snap);}else{app.redo_stack.push(snap);}
+        }
+        app.trim_moisture_history();
+        assert_eq!(app.undo_stack.len(),4);
+        assert_eq!(app.redo_stack.len(),2);
+        assert_eq!(app.undo_stack.iter().map(|s|s.timeline_length).collect::<Vec<_>>(),vec![1,2,3,4]);
+        assert_eq!(app.redo_stack.iter().map(|s|s.timeline_length).collect::<Vec<_>>(),vec![5,6]);
+        assert!(app.undo_stack[0].moisture.is_none()&&app.undo_stack[1].moisture.is_none());
+        assert!(app.undo_stack[2..].iter().chain(app.redo_stack.iter()).all(|s|s.moisture.is_some()));
+        let total=app.undo_stack.iter().chain(app.redo_stack.iter()).filter_map(|s|s.moisture.as_ref())
+            .map(|s|s.logical_payload_bytes()).sum::<u64>();
+        assert_eq!(total,8*1024*1024);
+    }
+    #[test]
+    fn moisture_history_undo_redo_restores_matching_frame(){
+        let mut app=StickApp::new(&egui::Context::default());
+        app.project.width=1024;app.project.height=512;
+        app.current_frame=1;app.active_layer_idx=0;
+        app.symmetry_mode=SymmetryMode::Off;
+        app.project.layers[0].visible=true;
+        app.project.layers[0].locked=false;
+        app.project.layers[0].is_guide=false;
+        app.project.layers[0].is_pose_rig=false;
+        app.project.layers[0].background=None;
+        app.project.layers[0].effect=LayerEffectPreset::None;
+        app.project.layers[0].keyframes.insert(1,FrameData::default());
+        let context=app.wet_session_context().unwrap();
+        app.wet_session.restore_history(Some(custom_brush::test_moisture_history_snapshot(context)),Some(context),Some(&[]));
+        assert!(app.take_snapshot().moisture.is_some());
+        app.save_undo_state();
+        app.wet_session.clear();
+        app.project.layers[0].keyframes.get_mut(&1).unwrap().label="later".into();
+        app.undo();
+        assert_eq!(app.project.layers[0].keyframes[&1].label,"");
+        assert!(app.take_snapshot().moisture.is_some());
+        app.redo();
+        assert_eq!(app.project.layers[0].keyframes[&1].label,"later");
+        assert!(app.take_snapshot().moisture.is_none());
+    }
     #[test]
     fn new_project_resets_document_path_history_and_timeline() {
         let mut app = StickApp::new(&egui::Context::default());
