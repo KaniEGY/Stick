@@ -662,28 +662,63 @@ fn large_raster_preview_chunks(strokes:&[Stroke],w:u32,h:u32,byte_budget:u64)
     LargeRasterPreviewCache::build(strokes,w,h,byte_budget).map(|(_,update)|update.chunks)
 }
 
-pub(crate) fn sparse_smart_selection(strokes:&[Stroke],w:u32,h:u32,seed:(u32,u32),
-    tolerance:u8)->Result<SelectionMask,String>{
-    let image=sparse_replacement_baseline(strokes,w,h)?;
-    let mut mask=SelectionMask::empty(w,h).ok_or("Could not allocate sparse selection")?;
-    mask.select_sparse_smart_color(&image,seed,tolerance,true)?;
+/// Bottom-to-top composition, sharing decode/replay limits across sources.
+/// Translucent groups apply opacity once, not once per stroke.
+pub(crate) fn sparse_reference_composite<'a>(layers:impl IntoIterator<Item=(&'a [Stroke],f32)>,
+    w:u32,h:u32)->Result<TileImage,String>{
+    if w==0||h==0||w>SPARSE_SIDE||h>SPARSE_SIDE{return Err("Sparse reference canvas exceeds 8192 side limit".into());}
+    let mut image=TileImage::with_cell_budget(w,h,DISPLACE_PIXELS)?;
+    let mut budget=SparseReplayBudget::default();
+    let (mut count,mut layer_count)=(0usize,0usize);
+    for (strokes,alpha) in layers{
+        if !alpha.is_finite()||!(0.0..=1.0).contains(&alpha){return Err("Invalid reference opacity".into());}
+        if alpha==0.||strokes.is_empty(){continue;}
+        count=count.saturating_add(strokes.len());layer_count+=1;
+        if count>2048||layer_count>32{return Err("Sparse reference exceeds layer or history budget".into());}
+        if alpha==1.{
+            append_sparse_patches(&mut image,strokes,&mut budget)?;
+        }else{
+            let mut group=TileImage::with_cell_budget(w,h,DISPLACE_PIXELS)?;
+            append_sparse_patches(&mut group,strokes,&mut budget)?;
+            group.visit_nonempty_tiles(|origin,tile|{
+                image.composite_aligned_patch(tile,origin,alpha,&mut budget.replay,SPARSE_REPLAY_WORK)?;
+                Ok(())
+            })?;
+        }
+    }
+    image.acknowledge();
+    Ok(image)
+}
+
+pub(crate) fn smart_selection_from_sparse_reference(image:&TileImage,seed:(u32,u32),
+    tolerance:u8,correct_composite:bool)->Result<SelectionMask,String>{
+    let mut mask=SelectionMask::empty(image.width(),image.height()).ok_or("Could not allocate sparse selection")?;
+    mask.select_sparse_smart_color(image,seed,tolerance,correct_composite)?;
     Ok(mask)
 }
-pub(crate) fn sparse_bucket_patches(strokes:&[Stroke],w:u32,h:u32,seed:(u32,u32),
+pub(crate) fn bucket_from_sparse_reference(image:TileImage,seed:(u32,u32),
     mask:Option<&SelectionMask>,color:[u8;4])->Result<Vec<Stroke>,String>{
     if color[3]==0{return Ok(Vec::new());}
-    let image=sparse_replacement_baseline(strokes,w,h)?;
+    let (w,h)=(image.width(),image.height());
     let mut region=SelectionMask::empty(w,h).ok_or("Could not allocate sparse flood")?;
     region.select_sparse_connected_color(&image,seed,12)?;
     if let Some(mask)=mask{
-        if !region.intersect(mask){return Err("Sparse fill selection dimensions differ".into());}
+        if !region.intersect_geometry(mask){return Err("Sparse fill selection dimensions differ".into());}
     }
-    // Drop the source before allocating paint tiles. The selected region
-    // is already bounded by the flood sample budget.
     drop(image);
     let mut paint=TileImage::with_cell_budget(w,h,DISPLACE_PIXELS)?;
     region.visit_paint_pixels(color,|i,p|{paint.replace(i,p)?;Ok(())})?;
     encode_sparse_replacement(&paint)
+}
+#[cfg(test)]
+fn sparse_smart_selection(strokes:&[Stroke],w:u32,h:u32,seed:(u32,u32),
+    tolerance:u8)->Result<SelectionMask,String>{
+    smart_selection_from_sparse_reference(&sparse_reference_composite([(strokes,1.)],w,h)?,seed,tolerance,true)
+}
+#[cfg(test)]
+fn sparse_bucket_patches(strokes:&[Stroke],w:u32,h:u32,seed:(u32,u32),
+    mask:Option<&SelectionMask>,color:[u8;4])->Result<Vec<Stroke>,String>{
+    bucket_from_sparse_reference(sparse_reference_composite([(strokes,1.)],w,h)?,seed,mask,color)
 }
 fn replacement_patch_dimensions(s:&Stroke)->Option<(u32,u32)>{
     let id=s.brush_texture_id.as_deref()?;

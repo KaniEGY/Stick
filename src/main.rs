@@ -2202,6 +2202,23 @@ fn composited_layer_preview(
     Some(texture)
 }
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum ColorReferenceSource{Current,Marked,Visible}
+impl ColorReferenceSource{
+    fn includes(self,index:usize,active:usize,layer:&Layer)->bool{
+        layer.visible&&!layer.is_guide&&!layer.is_pose_rig
+            && (!layer.opacity.is_finite()||layer.opacity>0.)
+            && match self{Self::Current=>index==active,Self::Marked=>layer.is_reference,Self::Visible=>true}
+    }
+    fn controls(&mut self,ui:&mut egui::Ui,lang:AppLang){
+        ui.horizontal_wrapped(|ui|{
+            ui.selectable_value(self,Self::Current,tr(lang,"Current layer","اللير الحالي"));
+            ui.selectable_value(self,Self::Marked,tr(lang,"Reference layers","ليرات المرجع"));
+            ui.selectable_value(self,Self::Visible,tr(lang,"All visible","كل الليرات الظاهرة"));
+        });
+    }
+}
+
 struct StickApp {
     workspace_mode: WorkspaceMode,
     online_page: OnlinePage,
@@ -2323,6 +2340,7 @@ struct StickApp {
     lasso_dragging_selection: bool,
     selection_mode: u8,
     smart_selection_tolerance: u8,
+    wand_reference_source: ColorReferenceSource,
     pixel_selection: Option<pixel_selection::PixelSelection>,
     pixel_selection_preview: Option<egui::TextureHandle>,
     pixel_selection_context: Option<(usize,usize,u32,u32)>,
@@ -2571,6 +2589,7 @@ impl StickApp {
             lasso_dragging_selection: false,
             selection_mode: 0,
             smart_selection_tolerance: 16,
+            wand_reference_source: ColorReferenceSource::Visible,
             pixel_selection: None,
             pixel_selection_preview: None,
             pixel_selection_context: None,
@@ -3767,73 +3786,108 @@ impl StickApp {
             "تم مسح البكسلات المحددة ودمج فريم الراستر. التراجع يعيد الضربات الأصلية.");
     }
 
-    // Only enable the sparse path when its single-layer reference is
-    // provably the same visible composite used by the dense smart wand.
-    fn sparse_color_reference(&self)->Result<&FrameData,String>{
-        let layer=self.project.layers.get(self.active_layer_idx).ok_or("No active layer")?;
-        let frame=layer.keyframes.get(&self.current_frame).ok_or("Select an authored raster keyframe")?;
-        if !self.project.background_transparent||self.editing_symbol_name.is_some()||
-            !layer.visible||layer.is_guide||layer.is_pose_rig||layer.opacity!=1.||
-            layer.background.is_some()||layer.effect!=LayerEffectPreset::None||
-            self.project.layers.iter().enumerate().any(|(i,l)|i!=self.active_layer_idx&&l.visible&&!l.is_guide)||
-            !frame.media_items.is_empty()||!frame.text_items.is_empty()||!frame.symbol_instances.is_empty()||
-            frame.motion_tween||frame.tween_mode!=TweenMode::None{
-            return Err(tr(self.config.lang,"Large color selection requires one visible, opaque raster layer on a transparent canvas, without effects or tweening",
-                "التحديد اللوني الكبير يتطلب طبقة راستر ظاهرة واحدة بعتامة كاملة وخلفية شفافة بدون مؤثرات أو تحريك تلقائي"));
-        }
-        Ok(frame)
+    fn bucket_reference_source(&self)->ColorReferenceSource{
+        if self.bucket_reference_only{ColorReferenceSource::Marked}
+        else if self.bucket_reference_all_layers{ColorReferenceSource::Visible}
+        else{ColorReferenceSource::Current}
     }
-
+    fn validate_color_reference(&self,source:ColorReferenceSource)->Result<(),String>{
+        if self.editing_symbol_name.is_some(){return Err("Color reference sampling is unavailable while editing a symbol".into());}
+        if !self.project.layers.iter().enumerate().any(|(i,l)|source.includes(i,self.active_layer_idx,l)){
+            return Err(tr(self.config.lang,"No visible layers in the selected reference source",
+                "لا توجد طبقات ظاهرة في مصدر المرجع المحدد"));
+        }
+        Ok(())
+    }
+    fn dense_color_reference(&self,source:ColorReferenceSource)->Result<tiny_skia::Pixmap,String>{
+        self.validate_color_reference(source)?;
+        exporter::render_reference_frame(&self.project,self.current_frame,&|i|
+            source.includes(i,self.active_layer_idx,&self.project.layers[i]))
+            .ok_or_else(||"Could not render color reference".into())
+    }
+    fn sparse_color_reference(&self,source:ColorReferenceSource)->Result<raster_tiles::RgbaTiles,String>{
+        self.validate_color_reference(source)?;
+        if !self.project.background_transparent{return Err("Large sparse reference sampling requires a transparent canvas".into());}
+        let mut frames=Vec::new();
+        for (i,layer) in self.project.layers.iter().enumerate().rev(){
+            if !source.includes(i,self.active_layer_idx,layer){continue;}
+            if layer.background.is_some()||layer.effect!=LayerEffectPreset::None{
+                return Err("Large reference sampling requires raster-only layers without backgrounds or effects".into());
+            }
+            let Some((_,frame))=layer.keyframes.iter().filter(|(k,_)|**k<=self.current_frame).max_by_key(|(k,_)|**k) else{continue;};
+            if !frame.media_items.is_empty()||!frame.text_items.is_empty()||!frame.symbol_instances.is_empty()||
+                frame.motion_tween||frame.tween_mode!=TweenMode::None{
+                return Err("Large reference sampling does not support media, symbols, text or tweening".into());
+            }
+            if !frame.strokes.is_empty(){
+                if frames.len()>=32{return Err("Sparse reference layer budget exceeded".into());}
+                let alpha=if layer.opacity.is_finite(){layer.opacity.clamp(0.,1.)}else{1.};
+                frames.push((frame.strokes.as_slice(),alpha));
+            }
+        }
+        raster_patch::sparse_reference_composite(frames,self.project.width,self.project.height)
+    }
+    fn wand_color_selection(&self,seed:(u32,u32))->Result<pixel_selection::PixelSelection,String>{
+        let (w,h)=(self.project.width,self.project.height);
+        let source=self.wand_reference_source;
+        // Subset sampling uses coverage-only clipping, never composite RGB reconstruction.
+        let correct_composite=source==ColorReferenceSource::Visible
+            && self.project.layers.get(self.active_layer_idx)
+                .is_some_and(|layer|layer.visible&&!layer.is_guide&&!layer.is_pose_rig
+                    && layer.opacity>=0.999&&layer.effect==LayerEffectPreset::None)
+            && !self.project.layers.iter().take(self.active_layer_idx)
+                .any(|l|ColorReferenceSource::Visible.includes(0,0,l));
+        if !pixel_selection::PixelSelection::supports_dense(w,h){
+            let image=self.sparse_color_reference(source)?;
+            return raster_patch::smart_selection_from_sparse_reference(&image,seed,self.smart_selection_tolerance,correct_composite);
+        }
+        let image=self.dense_color_reference(source)?;
+        let mut mask=pixel_selection::PixelSelection::empty(w,h).ok_or("Could not allocate color selection")?;
+        if !mask.select_smart_color(image.data(),seed,self.smart_selection_tolerance,correct_composite){
+            return Err("Invalid color selection seed".into());
+        }
+        Ok(mask)
+    }
     fn raster_bucket_fill(&mut self,seed:egui::Pos2) {
         let (w,h)=(self.project.width,self.project.height);
-        if seed.x<0. || seed.y<0. || seed.x>=w as f32 || seed.y>=h as f32 {return;}
-        if !pixel_selection::PixelSelection::supports_dense(w,h){
-            let result=(||->Result<Vec<Stroke>,String>{
-                if self.is_active_layer_locked(){return Err("Layer is locked".into());}
-                let frame=self.sparse_color_reference()?;
-                if self.bucket_reference_only&&!self.project.layers[self.active_layer_idx].is_reference{
-                    return Err("Active raster layer is not a reference layer".into());
-                }
-                if self.pixel_selection.is_some()&&self.pixel_selection_context!=Some(self.selection_context()){
-                    return Err("Pixel selection is stale".into());
-                }
-                raster_patch::sparse_bucket_patches(&frame.strokes,w,h,
-                    (seed.x.floor() as u32,seed.y.floor() as u32),self.pixel_selection.as_ref(),self.brush_color)
-            })();
-            match result{
-                Ok(patches) if !patches.is_empty()=>{
-                    self.save_undo_state();
-                    if let Some(frame)=self.project.layers.get_mut(self.active_layer_idx)
-                        .and_then(|l|l.keyframes.get_mut(&self.current_frame)){
-                        frame.strokes.extend(patches);self.has_unsaved_changes=true;
-                    }
-                    self.layer_preview_cache.clear();self.large_layer_preview_cache.clear();self.dense_viewport_preview_cache=None;self.wet_preview_cache.clear();
-                }
-                Ok(_)=>{},
-                Err(e)=>self.status_message=e,
+        if !seed.x.is_finite()||!seed.y.is_finite()||seed.x<0.||seed.y<0.||seed.x>=w as f32||seed.y>=h as f32{return;}
+        if self.is_active_layer_locked()||self.project.layers.get(self.active_layer_idx).is_none()||self.brush_color[3]==0{return;}
+        if self.pixel_selection.is_some()&&self.pixel_selection_context!=Some(self.selection_context()){
+            self.status_message="Pixel selection is stale".into();return;
+        }
+        let source=self.bucket_reference_source();
+        let seed=(seed.x.floor() as u32,seed.y.floor() as u32);
+        let result=(||->Result<Vec<Stroke>,String>{
+            if !pixel_selection::PixelSelection::supports_dense(w,h){
+                return raster_patch::bucket_from_sparse_reference(self.sparse_color_reference(source)?,
+                    seed,self.pixel_selection.as_ref(),self.brush_color);
             }
-            return;
-        }
-        let Some(mut region)=pixel_selection::PixelSelection::empty(w,h) else {
-            self.status_message=tr(self.config.lang,"Canvas too large for raster fill","الكانفا كبيرة على التعبئة الراستر");return;
-        };
-        let mut reference=self.project.clone();
-        for (index,layer) in reference.layers.iter_mut().enumerate() {
-            if self.bucket_reference_only {layer.visible &= layer.is_reference;}
-            else if !self.bucket_reference_all_layers {layer.visible &= index==self.active_layer_idx;}
-        }
-        let image=exporter::render_frame_pixmap(&reference,self.current_frame,
-            reference.background_transparent,reference.background_color);
-        if !region.select_connected_color(image.data(),(seed.x.floor() as u32,seed.y.floor() as u32),12) {return;}
-        if let Some(mask)=self.pixel_selection.as_ref() {region.intersect(mask);}
-        let Some(mut paint)=tiny_skia::Pixmap::new(w,h) else {return;};
-        region.paint_color(paint.data_mut(),self.brush_color);
-        let Some(patch)=raster_patch::from_pixmap(&paint,(0,0)) else {return;};
-        self.save_undo_state();
-        self.ensure_editable_keyframe();
-        if let Some(frame)=self.project.layers.get_mut(self.active_layer_idx)
-            .and_then(|l|l.keyframes.get_mut(&self.current_frame)) {
-            frame.strokes.push(patch);self.has_unsaved_changes=true;
+            let mut region=pixel_selection::PixelSelection::empty(w,h).ok_or("Canvas too large for raster fill")?;
+            let image=self.dense_color_reference(source)?;
+            if !region.select_connected_color(image.data(),seed,12){return Err("Invalid raster fill seed".into());}
+            drop(image);
+            if let Some(mask)=self.pixel_selection.as_ref(){
+                if !region.intersect_geometry(mask){return Err("Fill selection dimensions differ".into());}
+            }
+            if region.count()==0{return Ok(Vec::new());}
+            let mut paint=tiny_skia::Pixmap::new(w,h).ok_or("Could not allocate raster paint")?;
+            region.paint_color(paint.data_mut(),self.brush_color);
+            let patch=raster_patch::from_pixmap(&paint,(0,0)).ok_or("Could not encode raster fill")?;
+            Ok(vec![patch])
+        })();
+        match result{
+            Ok(patches) if !patches.is_empty()=>{
+                self.save_undo_state();
+                self.ensure_editable_keyframe();
+                if let Some(frame)=self.project.layers.get_mut(self.active_layer_idx)
+                    .and_then(|l|l.keyframes.get_mut(&self.current_frame)){
+                    frame.strokes.extend(patches);self.has_unsaved_changes=true;
+                }
+                self.layer_preview_cache.clear();self.large_layer_preview_cache.clear();self.dense_viewport_preview_cache=None;
+                self.wet_preview_cache.clear();
+            }
+            Ok(_)=>{},
+            Err(e)=>self.status_message=e,
         }
     }
 
@@ -6564,6 +6618,8 @@ impl StickApp {
                     if self.selection_mode==1 {
                         ui.add(egui::Slider::new(&mut self.smart_selection_tolerance,0..=80)
                             .text(tr(lang,"Color tolerance","حساسية اللون")));
+                        ui.strong(tr(lang,"Color reference source","مصدر مرجع اللون"));
+                        self.wand_reference_source.controls(ui,lang);
                         ui.small(tr(lang,
                             "Smart edges recover mixed anti-aliased pixels while protecting the outline. Tolerance applies on the next click.",
                             "الحواف الذكية بتستعيد البكسلات المختلطة وتحافظ على الحدود. الحساسية بتتطبق مع التحديد التالي."));
@@ -7205,20 +7261,10 @@ impl StickApp {
                     "Precision balances detail and memory. Positive dilate reaches under ink; negative shrinks the fill. Thickness changes the temporary boundary mask, not your strokes.",
                     "الدقة بتوازن بين التفاصيل والذاكرة. التمدد الموجب بيدخل اللون تحت الخط، والسالب بيقلصه. السُمك بيغير قناع التعبئة المؤقت مش الرسمة."));
                 ui.strong(tr(lang,"Fill reference source","مصدر حدود التعبئة"));
-                ui.horizontal_wrapped(|ui|{
-                    if ui.selectable_label(!self.bucket_reference_all_layers && !self.bucket_reference_only,
-                        tr(lang,"Current layer","اللير الحالي")).clicked(){
-                        self.bucket_reference_all_layers=false;self.bucket_reference_only=false;
-                    }
-                    if ui.selectable_label(self.bucket_reference_only,
-                        tr(lang,"Reference layers","ليرات المرجع")).clicked(){
-                        self.bucket_reference_only=true;self.bucket_reference_all_layers=false;
-                    }
-                    if ui.selectable_label(self.bucket_reference_all_layers,
-                        tr(lang,"All visible","كل الليرات الظاهرة")).clicked(){
-                        self.bucket_reference_all_layers=true;self.bucket_reference_only=false;
-                    }
-                });
+                let mut source=self.bucket_reference_source();
+                source.controls(ui,lang);
+                self.bucket_reference_all_layers=source==ColorReferenceSource::Visible;
+                self.bucket_reference_only=source==ColorReferenceSource::Marked;
                 if ui.add_enabled(self.last_selection_polygon.len()>=3 || self.pixel_selection.is_some(),
                     egui::Button::new(tr(lang,"Fill current selection","لوّن التحديد الحالي"))).clicked(){
                     self.fill_last_selection();
@@ -12898,38 +12944,14 @@ impl eframe::App for StickApp {
                             let (w,h)=(self.project.width,self.project.height);
                             if stage_pos.x>=0.0 && stage_pos.y>=0.0
                                 && stage_pos.x<w as f32 && stage_pos.y<h as f32 {
-                                if !pixel_selection::PixelSelection::supports_dense(w,h){
-                                    let result=self.sparse_color_reference().and_then(|frame|
-                                        raster_patch::sparse_smart_selection(&frame.strokes,w,h,
-                                            (stage_pos.x.floor() as u32,stage_pos.y.floor() as u32),self.smart_selection_tolerance));
-                                    match result{
-                                        Ok(mask)=>{
-                                            self.clear_cel_selection();
-                                            self.pixel_selection=Some(mask);
-                                            self.pixel_selection_context=Some(self.selection_context());
-                                            self.refresh_pixel_selection_preview(ctx);
-                                        }
-                                        Err(e)=>self.status_message=e,
-                                    }
-                                }else if let Some(mut mask)=pixel_selection::PixelSelection::empty(w,h) {
-                                    let pix=exporter::render_frame_pixmap(&self.project,self.current_frame,
-                                        self.project.background_transparent,self.project.background_color);
-                                    let seed=(stage_pos.x.floor() as u32,stage_pos.y.floor() as u32);
-                                    // The fringe reconstruction uses the visible composite only
-                                    // when painting on the topmost opaque, unmodified layer.
-                                    // On lower/transparent layers, use coverage-only clipping
-                                    // so unrelated artwork is never baked into a lower layer.
-                                    let correct_composite=self.project.layers.get(self.active_layer_idx)
-                                        .is_some_and(|layer|layer.visible && layer.opacity>=0.999
-                                            && layer.effect==LayerEffectPreset::None)
-                                        && !self.project.layers.iter().take(self.active_layer_idx)
-                                            .any(|l|l.visible && l.opacity>0.0 && !l.is_guide);
-                                    if mask.select_smart_color(pix.data(),seed,self.smart_selection_tolerance,correct_composite) {
+                                match self.wand_color_selection((stage_pos.x.floor() as u32,stage_pos.y.floor() as u32)){
+                                    Ok(mask)=>{
                                         self.clear_cel_selection();
                                         self.pixel_selection=Some(mask);
                                         self.pixel_selection_context=Some(self.selection_context());
                                         self.refresh_pixel_selection_preview(ctx);
                                     }
+                                    Err(e)=>self.status_message=e,
                                 }
                             }
                         }
@@ -13879,6 +13901,51 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tool_discovery_tests {
     use super::*;
+
+    #[test]
+    fn reference_sampling_modes_preserve_stack_and_fill_only_active_layer(){
+        let mut app=StickApp::new(&egui::Context::default());
+        app.project=AniProject::default();
+        app.project.width=256;app.project.height=256;app.project.background_transparent=true;
+        app.current_frame=1;app.active_layer_idx=0;
+        let mut top=app.project.layers[0].clone();
+        top.keyframes.get_mut(&1).unwrap().strokes.clear();
+        let mut lower=top.clone();lower.is_reference=true;lower.locked=true;
+        let mut dot=tiny_skia::Pixmap::new(2,1).unwrap();
+        dot.fill(tiny_skia::Color::from_rgba8(255,0,0,255));
+        lower.keyframes.get_mut(&1).unwrap().strokes.push(raster_patch::from_pixmap_tiled(&dot,(127,128)).unwrap());
+        let mut upper=lower.clone();upper.opacity=0.5;
+        upper.keyframes.get_mut(&1).unwrap().strokes.clear();
+        dot.fill(tiny_skia::Color::from_rgba8(0,0,255,255));
+        upper.keyframes.get_mut(&1).unwrap().strokes.push(raster_patch::from_pixmap_tiled(&dot,(127,128)).unwrap());
+        let mut hidden=lower.clone();hidden.visible=false;
+        let mut guide=lower.clone();guide.is_guide=true;
+        app.project.layers=vec![top,upper,lower,hidden,guide];
+        let dense=app.dense_color_reference(ColorReferenceSource::Marked).unwrap();
+        let sparse=app.sparse_color_reference(ColorReferenceSource::Marked).unwrap();
+        assert_eq!(dense.data(),sparse.to_pixmap().unwrap().data());
+        assert_eq!(dense.data(),app.dense_color_reference(ColorReferenceSource::Visible).unwrap().data());
+        assert_eq!(sparse.pixel_xy(127,128).unwrap()[3],255);
+        assert!(sparse.pixel_xy(127,128).unwrap()[2]>0);
+        assert!(app.dense_color_reference(ColorReferenceSource::Current).unwrap().data().iter().all(|&v|v==0));
+        app.wand_reference_source=ColorReferenceSource::Marked;
+        assert_eq!(app.wand_color_selection((127,128)).unwrap().count(),2);
+        let before:Vec<_>=app.project.layers.iter().skip(1).map(|l|l.keyframes.clone()).collect();
+        app.bucket_reference_only=true;app.brush_color=[0,255,0,255];
+        app.raster_bucket_fill(egui::pos2(127.,128.));
+        assert!(!app.project.layers[0].keyframes[&1].strokes.is_empty());
+        for (layer,history) in app.project.layers.iter().skip(1).zip(&before){assert!(&layer.keyframes==history);}
+        app.project.width=7680;app.project.height=4320;
+        app.project.layers[0].keyframes.get_mut(&1).unwrap().strokes.clear();
+        assert_eq!(app.wand_color_selection((127,128)).unwrap().count(),2);
+        app.raster_bucket_fill(egui::pos2(127.,128.));
+        let target=app.sparse_color_reference(ColorReferenceSource::Current).unwrap();
+        assert_eq!(target.pixel_xy(127,128),Some([0,255,0,255]));
+        assert_eq!(target.pixel_xy(129,128),Some([0;4]));
+        for (layer,history) in app.project.layers.iter().skip(1).zip(&before){assert!(&layer.keyframes==history);}
+        for layer in &mut app.project.layers{layer.is_reference=false;}
+        assert!(app.wand_color_selection((127,128)).is_err());
+    }
 
     #[test]
     fn dense_viewport_snapping_and_pan_reuses_overlap(){

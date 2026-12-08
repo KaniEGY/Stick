@@ -347,6 +347,14 @@ impl PixelSelection {
         Ok(())
     }
 
+    /// Clip geometry without importing sampled smart-edge RGB from a different source.
+    pub(crate) fn intersect_geometry(&mut self,other:&Self)->bool{
+        if self.width!=other.width||self.height!=other.height{return false;}
+        for (a,&b) in self.selected.words.iter_mut().zip(&other.selected.words){*a &= b;}
+        self.smart_edges.clear();
+        true
+    }
+
     pub fn intersect(&mut self, other:&Self) -> bool {
         if self.width!=other.width || self.height!=other.height {return false;}
         for (a,&b) in self.selected.words.iter_mut().zip(&other.selected.words) {*a &= b;}

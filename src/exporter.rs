@@ -332,6 +332,17 @@ pub fn render_frame_pixmap(project: &AniProject, frame_idx: usize, transparent_b
         .expect("Canvas dimensions already checked")
 }
 fn render_frame_pixmap_impl(project:&AniProject,frame_idx:usize,transparent_bg:bool,bg_rgba:[u8;4],banded:bool)->Option<Pixmap>{
+    render_filtered_frame(project,frame_idx,transparent_bg,bg_rgba,banded,&|_|true)
+}
+
+/// Read-only subset, with the same composition as export and no project clone.
+pub(crate) fn render_reference_frame(project:&AniProject,frame_idx:usize,
+    include:&impl Fn(usize)->bool)->Option<Pixmap>{
+    render_filtered_frame(project,frame_idx,project.background_transparent,project.background_color,true,include)
+        .or_else(||render_filtered_frame(project,frame_idx,project.background_transparent,project.background_color,false,include))
+}
+fn render_filtered_frame(project:&AniProject,frame_idx:usize,transparent_bg:bool,bg_rgba:[u8;4],
+    banded:bool,include:&impl Fn(usize)->bool)->Option<Pixmap>{
     let w = project.width.max(1);
     let h = project.height.max(1);
     let mut pixmap = Pixmap::new(w, h)?;
@@ -342,8 +353,8 @@ fn render_frame_pixmap_impl(project:&AniProject,frame_idx:usize,transparent_bg:b
 
     // Composite every layer only once with its opacity. This ensures that
     // overlapping strokes in a layer are not individually dimmed again.
-    for layer in project.layers.iter().rev() {
-        if !layer.visible || layer.is_guide {
+    for (index,layer) in project.layers.iter().enumerate().rev() {
+        if !include(index) || !layer.visible || layer.is_guide {
             continue;
         }
         let layer_alpha = if layer.opacity.is_finite() {
