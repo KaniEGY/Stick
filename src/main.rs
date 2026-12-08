@@ -2070,6 +2070,59 @@ fn large_layer_preview<'a>(
     cache.insert(layer_index,LargeLayerPreviewEntry{size,data:data.clone(),tiles,bytes,raster});
     cache.get(&layer_index)
 }
+type ViewportBounds=(u32,u32,u32,u32);
+struct DenseViewportPreview{
+    layer:usize,size:[u32;2],data:FrameData,region:ViewportBounds,
+    group:raster_patch::BandedRasterGroup,tiles:Vec<LargeLayerPreviewTile>,bytes:u64,
+}
+fn snapped_viewport(clip:egui::Rect,size:[u32;2],to_stage:&impl Fn(egui::Pos2)->egui::Pos2)->Option<ViewportBounds>{
+    if !clip.is_positive()||size[0]==0||size[1]==0{return None;}
+    let corners=[clip.left_top(),clip.right_top(),clip.right_bottom(),clip.left_bottom()].map(to_stage);
+    if corners.iter().any(|p|!p.x.is_finite()||!p.y.is_finite()){return None;}
+    let min_x=corners.iter().map(|p|p.x).fold(f32::INFINITY,f32::min);
+    let min_y=corners.iter().map(|p|p.y).fold(f32::INFINITY,f32::min);
+    let max_x=corners.iter().map(|p|p.x).fold(f32::NEG_INFINITY,f32::max);
+    let max_y=corners.iter().map(|p|p.y).fold(f32::NEG_INFINITY,f32::max);
+    if max_x<=0.||max_y<=0.||min_x>=size[0] as f32||min_y>=size[1] as f32{return None;}
+    let l=(min_x.max(0.).floor() as u32/256)*256;
+    let t=(min_y.max(0.).floor() as u32/256)*256;
+    let r=(max_x.min(size[0] as f32).ceil() as u32).div_ceil(256).saturating_mul(256).min(size[0]);
+    let b=(max_y.min(size[1] as f32).ceil() as u32).div_ceil(256).saturating_mul(256).min(size[1]);
+    // Quick conservative gate before preparing a compressed source.
+    if l>=r||t>=b||u64::from(r-l)*u64::from(b-t)*4>16*1024*1024{return None;}
+    Some((l,t,r,b))
+}
+fn dense_viewport_preview<'a>(cache:&'a mut Option<DenseViewportPreview>,layer:usize,size:[u32;2],
+    data:&FrameData,region:ViewportBounds,ctx:&egui::Context,budget:u64)->Option<&'a DenseViewportPreview>{
+    let same=cache.as_ref().is_some_and(|e|e.layer==layer&&e.size==size&&e.data==*data);
+    if same{
+        let e=cache.as_mut()?;
+        if e.region==region{return (e.bytes<=budget).then_some(e);}
+        let update=e.group.viewport_chunks(region,budget).ok()?;
+        // The complete new viewport is prepared before any old textures
+        // are discarded. Identical core samples retain their handles.
+        let mut tiles=Vec::new();
+        for c in update.chunks{
+            if let Some(old)=e.tiles.iter().find(|t|t.core==c.core&&t.sample==c.sample){
+                tiles.push(old.clone());
+            }else{
+                let texture=ctx.load_texture(format!("stick dense viewport {} {}",c.core.0,c.core.1),c.image,egui::TextureOptions::LINEAR);
+                tiles.push(LargeLayerPreviewTile{core:c.core,sample:c.sample,texture});
+            }
+        }
+        e.region=region;e.bytes=update.bytes;e.tiles=tiles;
+        return Some(e);
+    }
+    let group=raster_patch::BandedRasterGroup::prepare(&data.strokes,size[0],size[1])?;
+    group.validate_preview_source().ok()?;
+    let update=group.viewport_chunks(region,budget).ok()?;
+    let tiles=update.chunks.into_iter().map(|c|{
+        let texture=ctx.load_texture(format!("stick dense viewport {} {}",c.core.0,c.core.1),c.image,egui::TextureOptions::LINEAR);
+        LargeLayerPreviewTile{core:c.core,sample:c.sample,texture}
+    }).collect();
+    *cache=Some(DenseViewportPreview{layer,size,data:data.clone(),region,group,tiles,bytes:update.bytes});
+    cache.as_ref()
+}
 fn paint_large_layer_preview(tiles:&[LargeLayerPreviewTile],painter:&egui::Painter,opacity:f32,
     to_screen:&impl Fn(egui::Pos2)->egui::Pos2){
     let tint=egui::Color32::from_white_alpha((opacity*255.).round() as u8);
@@ -2370,6 +2423,7 @@ struct StickApp {
     texture_cache: HashMap<String, egui::TextureHandle>,
     layer_preview_cache: HashMap<usize, LayerPreviewCacheEntry>,
     large_layer_preview_cache: HashMap<usize, LargeLayerPreviewEntry>,
+    dense_viewport_preview_cache: Option<DenseViewportPreview>,
     status_message: String,
     audio_sink: Option<(OutputStream, Vec<Sink>)>,
     audio_scrub_output: Option<(OutputStream, OutputStreamHandle)>,
@@ -2617,6 +2671,7 @@ impl StickApp {
             texture_cache: HashMap::new(),
             layer_preview_cache: HashMap::new(),
             large_layer_preview_cache: HashMap::new(),
+            dense_viewport_preview_cache: None,
             status_message: "Stick Studio Ready".to_string(),
             audio_sink: None,
             audio_scrub_output: None,
@@ -3546,7 +3601,7 @@ impl StickApp {
         self.layer_effect_window = None;
         self.pending_delete_layer = None;
         self.layer_rename_index = None;
-        self.layer_preview_cache.clear();self.large_layer_preview_cache.clear();
+        self.layer_preview_cache.clear();self.large_layer_preview_cache.clear();self.dense_viewport_preview_cache=None;
         self.pose_drag_joint = None;
         self.pose_edit_mode = self.project.pose_guide.visible && !self.pose_rig_locked();
         // Restore only the immutable field paired with this exact project
@@ -3706,7 +3761,7 @@ impl StickApp {
             self.has_unsaved_changes=true;
         }
         self.clear_cel_selection();
-        self.layer_preview_cache.clear();self.large_layer_preview_cache.clear();
+        self.layer_preview_cache.clear();self.large_layer_preview_cache.clear();self.dense_viewport_preview_cache=None;
         self.wet_preview_cache.clear();
         self.status_message=tr(lang,"Selected pixels cleared; raster frame baked. Undo restores original patches.",
             "تم مسح البكسلات المحددة ودمج فريم الراستر. التراجع يعيد الضربات الأصلية.");
@@ -3752,7 +3807,7 @@ impl StickApp {
                         .and_then(|l|l.keyframes.get_mut(&self.current_frame)){
                         frame.strokes.extend(patches);self.has_unsaved_changes=true;
                     }
-                    self.layer_preview_cache.clear();self.large_layer_preview_cache.clear();self.wet_preview_cache.clear();
+                    self.layer_preview_cache.clear();self.large_layer_preview_cache.clear();self.dense_viewport_preview_cache=None;self.wet_preview_cache.clear();
                 }
                 Ok(_)=>{},
                 Err(e)=>self.status_message=e,
@@ -4807,7 +4862,7 @@ impl StickApp {
                     self.selected_stroke_indices.clear();
                     self.selected_vector_nodes.clear();
                     self.selected_vector_node=None;
-                    self.layer_preview_cache.clear();self.large_layer_preview_cache.clear();
+                    self.layer_preview_cache.clear();self.large_layer_preview_cache.clear();self.dense_viewport_preview_cache=None;
                     self.wet_preview_cache.clear();
                     self.record_frame_drawn_activity(now_time);
                     self.status_message=tr(self.config.lang,"Displacement applied; undo restores original raster patches.",
@@ -5581,7 +5636,7 @@ impl StickApp {
         self.layer_settings_window = None;
         self.layer_effect_window = None;
         self.texture_cache.clear();
-        self.layer_preview_cache.clear();self.large_layer_preview_cache.clear();
+        self.layer_preview_cache.clear();self.large_layer_preview_cache.clear();self.dense_viewport_preview_cache=None;
         self.current_project_path = None;
         self.wet_session.clear();
         self.wet_preview_cache.clear();
@@ -10328,7 +10383,7 @@ impl eframe::App for StickApp {
             }
             if changed {
                 self.has_unsaved_changes=true;
-                self.layer_preview_cache.remove(&idx);self.large_layer_preview_cache.remove(&idx);
+                self.layer_preview_cache.remove(&idx);self.large_layer_preview_cache.remove(&idx);if self.dense_viewport_preview_cache.as_ref().is_some_and(|e|e.layer==idx){self.dense_viewport_preview_cache=None;}
             }
             if enable_transparency_grid {
                 self.config.canvas_appearance.paper_override=true;
@@ -13086,6 +13141,9 @@ impl eframe::App for StickApp {
             let mut used_layer_previews = Vec::new();
             let mut used_large_previews=Vec::new();
             let mut large_preview_bytes=0u64;
+            let mut used_dense_viewport=false;
+            let large_size=[self.project.width,self.project.height];
+            let viewport_region=snapped_viewport(paper_clip,large_size,&to_stage);
             // Replacement-aware preview is drawn at the active layer's normal
             // stack position, never over its original pixels.
             let displacement_texture=if let Some(stroke)=self.current_stroke.as_ref(){
@@ -13144,8 +13202,11 @@ impl eframe::App for StickApp {
                     if !group_preview&&!layer.is_guide&&l_op.is_finite()&&l_op<1.&&
                         (self.project.width>4096||self.project.height>4096)&&
                         self.project.width<=8192&&self.project.height<=8192&&
-                        used_large_previews.len()<4&&large_preview_bytes<LARGE_LAYER_PREVIEW_BYTES&&
+                        used_large_previews.len()+usize::from(used_dense_viewport)<4&&large_preview_bytes<LARGE_LAYER_PREVIEW_BYTES&&
                         raster_group_preview_eligible(layer,&fd)&&!fd.strokes.is_empty(){
+                        let cached_dense=self.dense_viewport_preview_cache.as_ref().is_some_and(|e|
+                            e.layer==layer_index&&e.size==large_size&&e.data==*fd);
+                        if !cached_dense{
                         if let Some(entry)=large_layer_preview(&mut self.large_layer_preview_cache,layer_index,
                             [self.project.width,self.project.height],&fd,ctx,
                             LARGE_LAYER_PREVIEW_BYTES-large_preview_bytes){
@@ -13153,6 +13214,17 @@ impl eframe::App for StickApp {
                             used_large_previews.push(layer_index);
                             group_preview=true;
                             paint_large_layer_preview(&entry.tiles,&paper_painter,l_op,&to_screen);
+                        }
+                        }
+                        if !group_preview&&!used_dense_viewport{
+                            if let Some(region)=viewport_region{
+                                if let Some(entry)=dense_viewport_preview(&mut self.dense_viewport_preview_cache,
+                                    layer_index,large_size,&fd,region,ctx,LARGE_LAYER_PREVIEW_BYTES-large_preview_bytes){
+                                    large_preview_bytes+=entry.bytes;
+                                    used_dense_viewport=true;group_preview=true;
+                                    paint_large_layer_preview(&entry.tiles,&paper_painter,l_op,&to_screen);
+                                }
+                            }
                         }
                     }
                     if !group_preview && !layer.is_guide && l_op < 1.0 && used_layer_previews.len() < preview_slots
@@ -13297,6 +13369,7 @@ impl eframe::App for StickApp {
             }
             self.layer_preview_cache.retain(|index,_| used_layer_previews.contains(index));
             self.large_layer_preview_cache.retain(|index,_|used_large_previews.contains(index));
+            if !used_dense_viewport{self.dense_viewport_preview_cache=None;}
 
             if let Some((layer_index,media_index))=canvas_media_select {
                 self.active_layer_idx=layer_index;
@@ -13806,6 +13879,31 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tool_discovery_tests {
     use super::*;
+
+    #[test]
+    fn dense_viewport_snapping_and_pan_reuses_overlap(){
+        let size=[7680,4320];
+        let rect=egui::Rect::from_min_max(egui::pos2(260.,270.),egui::pos2(700.,710.));
+        let region=snapped_viewport(rect,size,&|p|p).unwrap();
+        assert_eq!(region,(256,256,768,768));
+        let flipped=snapped_viewport(rect,size,&|p|egui::pos2(7680.-p.x,p.y)).unwrap();
+        assert_eq!(flipped,(6912,256,7424,768));
+        assert!(snapped_viewport(egui::Rect::from_min_max(egui::pos2(0.,0.),egui::pos2(7680.,4320.)),size,&|p|p).is_none());
+        let ctx=egui::Context::default();
+        let mut p=tiny_skia::Pixmap::new(600,600).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(90,130,210,180));
+        let mut data=FrameData::default();
+        data.strokes.push(raster_patch::from_pixmap_tiled(&p,(260,270)).unwrap());
+        let mut cache=None;
+        let first=dense_viewport_preview(&mut cache,0,size,&data,region,&ctx,LARGE_LAYER_PREVIEW_BYTES).unwrap();
+        let id=first.tiles.iter().find(|t|t.core.0==512&&t.core.1==256).unwrap().texture.clone();
+        let next=dense_viewport_preview(&mut cache,0,size,&data,(512,256,1024,768),&ctx,LARGE_LAYER_PREVIEW_BYTES).unwrap();
+        assert_eq!(next.tiles.iter().find(|t|t.core.0==512&&t.core.1==256).unwrap().texture.id(),id.id());
+        assert!(dense_viewport_preview(&mut cache,0,size,&data,(512,256,1024,768),&ctx,1).is_none());
+        data.strokes[0].opacity=0.5;
+        let changed=dense_viewport_preview(&mut cache,0,size,&data,(512,256,1024,768),&ctx,LARGE_LAYER_PREVIEW_BYTES).unwrap();
+        assert_ne!(changed.tiles.iter().find(|t|t.core.0==512&&t.core.1==256).unwrap().texture.id(),id.id());
+    }
 
     #[test]
     fn large_layer_cache_reuses_exact_content_and_respects_remaining_budget(){

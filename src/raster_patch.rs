@@ -264,7 +264,7 @@ enum GroupSource{
     Png(Pixmap),
 }
 struct GroupPatch{
-    x:u32,y:u32,h:u32,opacity:f32,source:GroupSource,
+    x:u32,y:u32,w:u32,h:u32,opacity:f32,source:GroupSource,
 }
 pub(crate) struct BandedRasterGroup{
     w:u32,h:u32,patches:Vec<GroupPatch>,
@@ -302,9 +302,74 @@ impl BandedRasterGroup{
                 if (img.width(),img.height())!=(sw,sh){return None;}
                 GroupSource::Png(img)
             };
-            patches.push(GroupPatch{x,y,h:sh,opacity:s.opacity,source});
+            patches.push(GroupPatch{x,y,w:sw,h:sh,opacity:s.opacity,source});
         }
         Some(Self{w,h,patches})
+    }
+    // Validate even offscreen compressed records once before permitting
+    // cropped previews. Otherwise a malformed late tile could make the
+    // editor show a partial patch that the full renderer rejects.
+    pub(crate) fn validate_preview_source(&self)->Result<(),&'static str>{
+        for patch in &self.patches{
+            if let GroupSource::Tiled{bytes,records}=&patch.source{
+                for &record in records{decode_tile_record(bytes,record)?;}
+            }
+        }
+        Ok(())
+    }
+    fn render_region(&self,bounds:DirtyBounds,work:&mut u64)->Result<Pixmap,&'static str>{
+        let (l,t,r,b)=bounds;
+        if l>=r||t>=b||r>self.w||b>self.h{return Err("Invalid group preview region");}
+        let mut out=Pixmap::new(r-l,b-t).ok_or("Could not allocate group preview region")?;
+        for patch in &self.patches{
+            if !rects_intersect(bounds,(patch.x,patch.y,patch.x+patch.w,patch.y+patch.h)){continue;}
+            let paint=PixmapPaint{opacity:patch.opacity,quality:FilterQuality::Bilinear,..Default::default()};
+            match &patch.source{
+                GroupSource::Png(img)=>{
+                    let cells=u64::from(r.min(patch.x+patch.w)-l.max(patch.x))*u64::from(b.min(patch.y+patch.h)-t.max(patch.y));
+                    *work=work.saturating_add(cells);
+                    if *work>GROUP_DECODE_WORK{return Err("Viewport replay exceeds work budget");}
+                    out.draw_pixmap(0,0,img.as_ref(),&paint,Transform::from_translate(patch.x as f32-l as f32,patch.y as f32-t as f32),None);
+                }
+                GroupSource::Tiled{bytes,records}=>{
+                    for &record in records{
+                        let (x,y)=(patch.x+record.x,patch.y+record.y);
+                        if y>=b{break;}
+                        if !rects_intersect(bounds,(x,y,x+record.w,y+record.h)){continue;}
+                        *work=work.saturating_add(u64::from(record.w)*u64::from(record.h));
+                        if *work>GROUP_DECODE_WORK{return Err("Viewport replay exceeds work budget");}
+                        let tile=decode_tile_record(bytes,record)?;
+                        out.draw_pixmap(0,0,tile.as_ref(),&paint,Transform::from_translate(x as f32-l as f32,y as f32-t as f32),None);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+    // Render a snapped viewport once and split its bounded image into
+    // disjoint cores with neighboring samples. No full-canvas allocation.
+    pub(crate) fn viewport_chunks(&self,core:DirtyBounds,budget:u64)->Result<LargeRasterPreviewUpdate,String>{
+        let (l,t,r,b)=core;
+        if l>=r||t>=b||r>self.w||b>self.h||l%PREVIEW_CORE!=0||t%PREVIEW_CORE!=0||
+            (r!=self.w&&r%PREVIEW_CORE!=0)||(b!=self.h&&b%PREVIEW_CORE!=0){
+            return Err("Invalid snapped viewport".into());
+        }
+        let mut layouts=Vec::new();let mut bytes=0u64;
+        for y in (t..b).step_by(PREVIEW_CORE as usize){for x in (l..r).step_by(PREVIEW_CORE as usize){
+            let (right,bottom)=((x+PREVIEW_CORE).min(r),(y+PREVIEW_CORE).min(b));
+            let sample=(x.saturating_sub(1),y.saturating_sub(1),(right+1).min(self.w),(bottom+1).min(self.h));
+            bytes=bytes.saturating_add(u64::from(sample.2-sample.0)*u64::from(sample.3-sample.1)*4);
+            if bytes>budget.min(LARGE_PREVIEW_LAYER_BYTES)||layouts.len()>=256{return Err("Viewport exceeds texture budget".into());}
+            layouts.push(((x,y,right,bottom),sample));
+        }}
+        let region=(l.saturating_sub(1),t.saturating_sub(1),(r+1).min(self.w),(b+1).min(self.h));
+        let pix=self.render_region(region,&mut 0)?;
+        let mut chunks=Vec::new();
+        for (core,sample) in layouts{
+            let image=pixmap_region_image(&pix,(sample.0-region.0,sample.1-region.1,sample.2-region.0,sample.3-region.1));
+            chunks.push(LargeRasterPreviewChunk{core,sample,image});
+        }
+        Ok(LargeRasterPreviewUpdate{chunks,removed:Vec::new(),bytes})
     }
     /// Failure may leave a partially composed destination. The caller
     /// must discard that entire frame and restart using the legacy path.
@@ -1613,6 +1678,36 @@ mod tests {
         history.pop();
         assert!(cache.append(&history).unwrap().is_empty());
     }
+    #[test]
+    fn dense_viewport_chunks_match_full_group_and_validate_offscreen_records(){
+        let (w,h)=(7680,4320);
+        let mut p=Pixmap::new(1600,1400).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(80,120,200,190));
+        let mut a=from_pixmap_tiled(&p,(1200,900)).unwrap();a.opacity=0.71;
+        let mut b=from_pixmap_tiled(&p,(1500,1300)).unwrap();b.opacity=0.62;
+        let distant=from_pixmap_tiled(&p,(5800,2600)).unwrap();
+        let history=vec![a,b,distant];
+        let group=BandedRasterGroup::prepare(&history,w,h).unwrap();
+        group.validate_preview_source().unwrap();
+        let core=(1536,1280,2048,1792);
+        let update=group.viewport_chunks(core,LARGE_PREVIEW_LAYER_BYTES).unwrap();
+        assert_eq!(update.chunks.len(),4);
+        let mut dense=Pixmap::new(w,h).unwrap();
+        for s in &history{render(&mut dense,s,Transform::identity());}
+        for c in update.chunks{
+            assert_eq!(c.image.pixels,pixmap_region_image(&dense,c.sample).pixels);
+        }
+        assert!(group.viewport_chunks(core,update.bytes-1).is_err());
+        assert!(group.viewport_chunks((0,0,w,h),LARGE_PREVIEW_LAYER_BYTES).is_err());
+        let mut invalid=history;
+        let id=invalid[2].brush_texture_id.as_deref().unwrap();
+        let mut bytes=STANDARD.decode(id.strip_prefix(TILE_PREFIX).unwrap()).unwrap();
+        let last=bytes.len()-1;bytes[last]^=1;
+        invalid[2].brush_texture_id=Some(format!("{TILE_PREFIX}{}",STANDARD.encode(bytes)));
+        let bad=BandedRasterGroup::prepare(&invalid,w,h).unwrap();
+        assert!(bad.validate_preview_source().is_err());
+    }
+
     #[test]
     fn banded_group_matches_dense_on_transparent_and_painted_destinations(){
         let (w,h)=(391,531);
