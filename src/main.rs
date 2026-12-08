@@ -3879,7 +3879,7 @@ impl StickApp {
             if layer.effect!=LayerEffectPreset::None{return Err("Banded color reference does not support layer effects".into());}
             let frame=layer.keyframes.iter().filter(|(k,_)|**k<=self.current_frame).max_by_key(|(k,_)|**k).map(|(_,f)|f);
             if frame.is_some_and(|f|!f.media_items.is_empty()||!f.text_items.is_empty()||!f.symbol_instances.is_empty()||f.motion_tween||f.tween_mode!=TweenMode::None){
-                return Err("Banded color reference requires raster-only content without tweening".into());
+                return Err("Banded color reference supports raster and ordinary vector strokes; media, text, symbols and tweening are not supported yet".into());
             }
             let strokes=frame.map_or(&[][..],|f|f.strokes.as_slice());
             if strokes.is_empty()&&layer.background.is_none(){continue;}
@@ -13993,6 +13993,34 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tool_discovery_tests {
     use super::*;
+
+    #[test]
+    fn large_mixed_reference_wand_and_bucket_keep_vector_editable(){
+        let mut app=StickApp::new(&egui::Context::default());
+        app.project=AniProject::default();
+        app.project.width=4097;app.project.height=4097;
+        app.project.background_transparent=true;app.current_frame=1;app.active_layer_idx=0;
+        let mut top=app.project.layers[0].clone();top.keyframes.get_mut(&1).unwrap().strokes.clear();
+        let mut lower=top.clone();lower.locked=true;lower.is_reference=true;
+        let mut p=tiny_skia::Pixmap::new(2,2).unwrap();p.fill(tiny_skia::Color::from_rgba8(255,0,0,255));
+        let patch=raster_patch::from_pixmap_tiled(&p,(127,255)).unwrap();
+        let mut vector=patch.clone();vector.brush_texture_id=None;vector.is_vector=true;
+        vector.color=[0,0,255,255];vector.base_width=6.;
+        vector.points=vec![StrokePoint{x:150.,y:254.,pressure:1.,pen:None},StrokePoint{x:150.,y:262.,pressure:1.,pen:None}];
+        lower.keyframes.get_mut(&1).unwrap().strokes.extend([patch,vector]);
+        app.project.layers=vec![top,lower];
+        let before=app.project.layers[1].keyframes.clone();
+        assert!(app.sparse_color_reference(ColorReferenceSource::Marked).is_err());
+        app.wand_reference_source=ColorReferenceSource::Marked;
+        assert!(app.wand_color_selection((150,258)).unwrap().contains(150,258));
+        app.bucket_reference_only=true;app.brush_color=[0,255,0,255];
+        app.raster_bucket_fill(egui::pos2(150.,258.));
+        let target=app.sparse_color_reference(ColorReferenceSource::Current).unwrap();
+        assert_eq!(target.pixel_xy(150,258),Some([0,255,0,255]));
+        assert_eq!(target.pixel_xy(127,255),Some([0;4]));
+        assert!(app.project.layers[1].keyframes==before);
+        assert!(app.project.layers[1].keyframes[&1].strokes[1].is_vector);
+    }
 
     #[test]
     fn large_banded_reference_accepts_opaque_background_without_editing_reference(){

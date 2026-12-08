@@ -501,7 +501,40 @@ impl BandedRasterGroup{
 // index; never allocate a full RGBA canvas. Aggregate budgets apply across
 // every layer and across both selection passes, not per band.
 const REFERENCE_RENDER_WORK:u64=256*1024*1024;
-struct ReferenceGroup{group:BandedRasterGroup,opacity:f32,background:Option<[u8;4]>}
+// Keep raster runs and vector objects in the authored order. Group
+// opacity is applied only after the complete mixed sequence is drawn.
+enum ReferenceRun{
+    Raster(BandedRasterGroup),
+    Vector{stroke:Stroke,bounds:DirtyBounds,geometry_work:u64},
+}
+struct ReferenceGroup{runs:Vec<ReferenceRun>,opacity:f32,background:Option<[u8;4]>}
+
+/// Restrict the regional path to ordinary editable vector strokes with
+/// finite bounded geometry and no external/custom brush dependency.
+/// Include the actual smoothed centerline in the conservative bounds.
+fn prepare_reference_vector(s:&Stroke,w:u32,h:u32)->Result<ReferenceRun,String>{
+    if !s.is_vector||s.brush_texture_id.is_some()||s.points.is_empty()||s.points.len()>5000||
+        !s.opacity.is_finite()||!(0.0..=1.0).contains(&s.opacity)||
+        !s.base_width.is_finite()||s.base_width<=0.||s.base_width>1024.||
+        s.points.iter().any(|p|!p.x.is_finite()||!p.y.is_finite()||!p.pressure.is_finite()||
+            p.x.abs()>32768.||p.y.abs()>32768.){
+        return Err("Unsupported or oversized vector reference".into());
+    }
+    let path=crate::vector_path::vector_centerline(s);
+    let (mut l,mut t,mut r,mut b)=(f32::INFINITY,f32::INFINITY,f32::NEG_INFINITY,f32::NEG_INFINITY);
+    for (x,y) in s.points.iter().map(|p|(p.x,p.y)).chain(path.iter().copied()){
+        if !x.is_finite()||!y.is_finite(){return Err("Invalid reference vector path".into());}
+        l=l.min(x);t=t.min(y);r=r.max(x);b=b.max(y);
+    }
+    // Round joins, square caps, fill and antialias footprint.
+    let pad=s.base_width*2.+4.;
+    let bounds=((l-pad).floor().clamp(0.,w as f32) as u32,
+        (t-pad).floor().clamp(0.,h as f32) as u32,
+        (r+pad).ceil().clamp(0.,w as f32) as u32,
+        (b+pad).ceil().clamp(0.,h as f32) as u32);
+    Ok(ReferenceRun::Vector{stroke:s.clone(),bounds,
+        geometry_work:(s.points.len() as u64).saturating_mul(24).saturating_add(path.len() as u64)})
+}
 pub(crate) struct BandedColorReference{
     w:u32,h:u32,background:Option<[u8;4]>,layers:Vec<ReferenceGroup>,work:u64,
 }
@@ -511,25 +544,40 @@ impl BandedColorReference{
         if w==0||h==0||w>8192||h>8192{return Err("Invalid banded reference dimensions".into());}
         let mut result=Self{w,h,background,layers:Vec::new(),work:0};
         let (mut count,mut encoded,mut records,mut png_cells,mut validation)=(0usize,0usize,0usize,0u64,0u64);
+        let mut vector_points=0usize;
         for (strokes,opacity,background) in layers{
             if !opacity.is_finite()||!(0.0..=1.0).contains(&opacity){return Err("Invalid banded reference opacity".into());}
             if opacity==0.||(strokes.is_empty()&&background.is_none()){continue;}
             count=count.saturating_add(strokes.len());
             for s in strokes{encoded=encoded.saturating_add(s.brush_texture_id.as_ref().map_or(0,|id|id.len()));}
             if count>2048||encoded>GROUP_ENCODED_LIMIT||result.layers.len()>=32{return Err("Banded reference source budget exceeded".into());}
-            let group=BandedRasterGroup::prepare(strokes,w,h).ok_or("Unsupported or oversized banded raster reference")?;
-            for patch in &group.patches{
-                match &patch.source{
-                    GroupSource::Png(img)=>png_cells=png_cells.saturating_add(u64::from(img.width())*u64::from(img.height())),
-                    GroupSource::Tiled{records:rs,..}=>{
-                        records=records.saturating_add(rs.len());
-                        for rec in rs{validation=validation.saturating_add(u64::from(rec.w)*u64::from(rec.h));}
+            let mut runs=Vec::new();
+            let mut i=0;
+            while i<strokes.len(){
+                if strokes[i].is_vector{
+                    vector_points=vector_points.saturating_add(strokes[i].points.len());
+                    if vector_points>50000{return Err("Reference vector point budget exceeded".into());}
+                    runs.push(prepare_reference_vector(&strokes[i],w,h)?);
+                    i+=1;
+                    continue;
+                }
+                let start=i;
+                while i<strokes.len()&&!strokes[i].is_vector{i+=1;}
+                let group=BandedRasterGroup::prepare(&strokes[start..i],w,h).ok_or("Unsupported or oversized banded raster reference")?;
+                for patch in &group.patches{
+                    match &patch.source{
+                        GroupSource::Png(img)=>png_cells=png_cells.saturating_add(u64::from(img.width())*u64::from(img.height())),
+                        GroupSource::Tiled{records:rs,..}=>{
+                            records=records.saturating_add(rs.len());
+                            for rec in rs{validation=validation.saturating_add(u64::from(rec.w)*u64::from(rec.h));}
+                        }
                     }
                 }
+                if records>16384||png_cells>4*1024*1024||validation>GROUP_DECODE_WORK{return Err("Banded reference index budget exceeded".into());}
+                group.validate_preview_source()?;
+                runs.push(ReferenceRun::Raster(group));
             }
-            if records>16384||png_cells>4*1024*1024||validation>GROUP_DECODE_WORK{return Err("Banded reference index budget exceeded".into());}
-            group.validate_preview_source()?;
-            result.layers.push(ReferenceGroup{group,opacity,background});
+            result.layers.push(ReferenceGroup{runs,opacity,background});
         }
         Ok(result)
     }
@@ -553,7 +601,18 @@ impl BandedColorReference{
                 paint.set_color_rgba8(c[0],c[1],c[2],c[3]);
                 dst.fill_rect(rect,&paint,Transform::identity(),None);
             }
-            layer.group.draw_region(dst,bounds,&mut self.work,REFERENCE_RENDER_WORK)?;
+            for run in &layer.runs{
+                match run{
+                    ReferenceRun::Raster(group)=>group.draw_region(dst,bounds,&mut self.work,REFERENCE_RENDER_WORK)?,
+                    ReferenceRun::Vector{stroke,bounds:rect,geometry_work}=>{
+                        if !rects_intersect(bounds,*rect){continue;}
+                        let area=u64::from(rect.2-rect.0)*u64::from(bottom.min(rect.3)-top.max(rect.1));
+                        self.work=self.work.saturating_add(area).saturating_add(*geometry_work);
+                        if self.work>REFERENCE_RENDER_WORK{return Err("Mixed reference replay budget exceeded".into());}
+                        crate::exporter::draw_skia_stroke(dst,stroke,Transform::from_translate(0.,-(top as f32)));
+                    }
+                }
+            }
             if let Some(group)=scratch{
                 self.work=self.work.saturating_add(cells);
                 if self.work>REFERENCE_RENDER_WORK{return Err("Banded reference work budget exceeded".into());}
@@ -1903,6 +1962,42 @@ mod tests {
         assert!(reference.render_rows(0,259).is_err());
         reference.work=REFERENCE_RENDER_WORK;
         assert!(reference.render_rows(254,256).is_err());
+    }
+
+    #[test]
+    fn mixed_reference_preserves_interleaved_vector_raster_and_layer_opacity(){
+        let (w,h)=(517,519);
+        let mut p=Pixmap::new(22,12).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(255,30,0,255));
+        let under=from_pixmap_tiled(&p,(120,250)).unwrap();
+        let mut v=under.clone();
+        v.brush_texture_id=None;v.is_vector=true;v.color=[20,80,255,255];
+        v.base_width=8.;v.opacity=0.7;
+        v.points=vec![StrokePoint{x:110.,y:241.,pressure:1.,pen:None},
+            StrokePoint{x:132.,y:256.,pressure:1.,pen:None},
+            StrokePoint{x:153.,y:271.,pressure:1.,pen:None}];
+        p.fill(tiny_skia::Color::from_rgba8(0,220,40,160));
+        let over=from_pixmap_tiled(&p,(128,254)).unwrap();
+        let strokes=vec![under,v.clone(),over];
+        let mut full=Pixmap::new(w,h).unwrap();
+        full.fill(tiny_skia::Color::from_rgba8(40,50,60,255));
+        let mut layer=Pixmap::new(w,h).unwrap();
+        for s in &strokes{crate::exporter::draw_skia_stroke(&mut layer,s,Transform::identity());}
+        full.draw_pixmap(0,0,layer.as_ref(),&PixmapPaint{opacity:0.6,..Default::default()},Transform::identity(),None);
+        let mut reference=BandedColorReference::prepare([(strokes.as_slice(),0.6,None)],w,h,Some([40,50,60,255])).unwrap();
+        for top in (0..h).step_by(256){
+            let bottom=(top+256).min(h);
+            let band=reference.render_rows(top,bottom).unwrap();
+            assert_eq!(band.data(),&full.data()[(top*w*4) as usize..(bottom*w*4) as usize]);
+        }
+        // Reversing the run order would change a visible overlap.
+        let mut reversed=strokes.clone();reversed.reverse();
+        let mut other=BandedColorReference::prepare([(reversed.as_slice(),0.6,None)],w,h,Some([40,50,60,255])).unwrap();
+        assert_ne!(other.render_rows(248,264).unwrap().data(),reference.render_rows(248,264).unwrap().data());
+        v.brush_texture_id=Some("untrusted-custom-tip".into());
+        assert!(BandedColorReference::prepare([([v.clone()].as_slice(),1.,None)],w,h,None).is_err());
+        v.brush_texture_id=None;v.points[0].x=f32::NAN;
+        assert!(BandedColorReference::prepare([([v].as_slice(),1.,None)],w,h,None).is_err());
     }
 
     #[test]
