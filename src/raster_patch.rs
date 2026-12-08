@@ -355,6 +355,13 @@ impl BandedRasterGroup{
     // Render a snapped viewport once and split its bounded image into
     // disjoint cores with neighboring samples. No full-canvas allocation.
     pub(crate) fn viewport_chunks(&self,core:DirtyBounds,budget:u64)->Result<LargeRasterPreviewUpdate,String>{
+        self.viewport_update(core,&[],budget)
+    }
+    /// For unchanged, validated history, retain exact core/apron layouts.
+    /// Compose only newly exposed cores; account for all visible textures
+    /// before preparing any pixel data, including retained chunks.
+    pub(crate) fn viewport_update(&self,core:DirtyBounds,old:&[PreviewChunkLayout],budget:u64)
+        ->Result<LargeRasterPreviewUpdate,String>{
         let (l,t,r,b)=core;
         if l>=r||t>=b||r>self.w||b>self.h||l%PREVIEW_CORE!=0||t%PREVIEW_CORE!=0||
             (r!=self.w&&r%PREVIEW_CORE!=0)||(b!=self.h&&b%PREVIEW_CORE!=0){
@@ -368,14 +375,39 @@ impl BandedRasterGroup{
             if bytes>budget.min(LARGE_PREVIEW_LAYER_BYTES)||layouts.len()>=256{return Err("Viewport exceeds texture budget".into());}
             layouts.push(((x,y,right,bottom),sample));
         }}
-        let region=(l.saturating_sub(1),t.saturating_sub(1),(r+1).min(self.w),(b+1).min(self.h));
-        let pix=self.render_region(region,&mut 0)?;
-        let mut chunks=Vec::new();
-        for (core,sample) in layouts{
-            let image=pixmap_region_image(&pix,(sample.0-region.0,sample.1-region.1,sample.2-region.0,sample.3-region.1));
-            chunks.push(LargeRasterPreviewChunk{core,sample,image});
+        let removed=old.iter().filter(|layout|!layouts.contains(layout)).map(|layout|layout.0).collect();
+        let missing:Vec<_>=layouts.into_iter().filter(|layout|!old.contains(layout)).collect();
+        // Coalesce horizontal runs and then identical adjacent runs
+        // vertically. A one-column pan becomes a single narrow strip;
+        // diagonal pans do not unnecessarily replay the retained rectangle.
+        let mut runs:Vec<DirtyBounds>=Vec::new();
+        for &(c,_) in &missing{
+            if let Some(last)=runs.last_mut(){
+                if last.1==c.1&&last.3==c.3&&last.2==c.0{last.2=c.2;continue;}
+            }
+            runs.push(c);
         }
-        Ok(LargeRasterPreviewUpdate{chunks,removed:Vec::new(),bytes})
+        let mut regions:Vec<DirtyBounds>=Vec::new();
+        for run in runs{
+            if let Some(prior)=regions.iter_mut().find(|p|p.0==run.0&&p.2==run.2&&p.3==run.1){
+                prior.3=run.3;
+            }else{regions.push(run);}
+        }
+        let mut chunks=Vec::with_capacity(missing.len());
+        let mut work=0u64;
+        for (a,c,b,e) in regions{
+            let region=(a.saturating_sub(1),c.saturating_sub(1),(b+1).min(self.w),(e+1).min(self.h));
+            let pix=self.render_region(region,&mut work)?;
+            for &(core,sample) in &missing{
+                if core.0<a||core.1<c||core.2>b||core.3>e{continue;}
+                let image=pixmap_region_image(&pix,(sample.0-region.0,sample.1-region.1,sample.2-region.0,sample.3-region.1));
+                chunks.push(LargeRasterPreviewChunk{core,sample,image});
+            }
+        }
+        if chunks.len()!=missing.len(){return Err("Incomplete viewport update".into());}
+        // Preserve row-major order regardless of rectangle coalescing.
+        chunks.sort_by_key(|c|(c.core.1,c.core.0));
+        Ok(LargeRasterPreviewUpdate{chunks,removed,bytes})
     }
     /// Failure may leave a partially composed destination. The caller
     /// must discard that entire frame and restart using the legacy path.
@@ -1825,6 +1857,81 @@ mod tests {
         assert!(reference.render_rows(0,259).is_err());
         reference.work=REFERENCE_RENDER_WORK;
         assert!(reference.render_rows(254,256).is_err());
+    }
+
+    #[test]
+    fn dense_viewport_update_replays_only_new_cores_and_matches_full(){
+        let (w,h)=(7680,4320);
+        let mut p=Pixmap::new(1450,1100).unwrap();
+        for (i,px) in p.data_mut().chunks_exact_mut(4).enumerate(){
+            let a=128+(i%128) as u8;
+            px.copy_from_slice(&[a/2,a/3,a/4,a]);
+        }
+        let mut a=from_pixmap_tiled(&p,(129,231)).unwrap();a.opacity=0.71;
+        let b=from_pixmap_tiled(&p,(511,603)).unwrap();
+        let history=[a,b];
+        let group=BandedRasterGroup::prepare(&history,w,h).unwrap();
+        group.validate_preview_source().unwrap();
+        let first=group.viewport_chunks((256,256,1024,1024),LARGE_PREVIEW_LAYER_BYTES).unwrap();
+        let mut retained:std::collections::BTreeMap<_,_>=first.chunks.into_iter().map(|c|((c.core,c.sample),c.image)).collect();
+        for (region,expected_new) in [
+            ((512,256,1280,1024),3),
+            ((768,512,1536,1280),5),
+            ((768,512,1280,1024),0),
+            ((7424,4096,7680,4320),1),
+            ((256,256,1024,1024),9),
+        ]{
+            let old:Vec<_>=retained.keys().copied().collect();
+            let full=group.viewport_chunks(region,LARGE_PREVIEW_LAYER_BYTES).unwrap();
+            assert!(group.viewport_update(region,&old,full.bytes-1).is_err());
+            let update=group.viewport_update(region,&old,LARGE_PREVIEW_LAYER_BYTES).unwrap();
+            assert_eq!(update.bytes,full.bytes);
+            assert_eq!(update.chunks.len(),expected_new);
+            retained.retain(|(core,_),_|!update.removed.contains(core));
+            for c in update.chunks{
+                assert!(retained.insert((c.core,c.sample),c.image).is_none());
+            }
+            assert_eq!(retained.len(),full.chunks.len());
+            for c in full.chunks{
+                assert_eq!(retained[&(c.core,c.sample)].pixels,c.image.pixels);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "run explicitly with --release --ignored --nocapture"]
+    fn raster_perf_dense_viewport_pan(){
+        use std::{hint::black_box,time::Instant};
+        let (w,h)=(7680,4320);
+        let mut p=Pixmap::new(2048,2048).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(90,130,210,180));
+        let mut a=from_pixmap_tiled(&p,(0,0)).unwrap();a.opacity=0.8;
+        let b=from_pixmap_tiled(&p,(256,256)).unwrap();
+        let group=BandedRasterGroup::prepare(&[a,b],w,h).unwrap();
+        group.validate_preview_source().unwrap();
+        let initial=group.viewport_chunks((256,256,1280,1280),LARGE_PREVIEW_LAYER_BYTES).unwrap();
+        let retained:std::collections::BTreeMap<_,_>=initial.chunks.into_iter().map(|c|((c.core,c.sample),c.image)).collect();
+        let old:Vec<_>=retained.keys().copied().collect();
+        let next=(512,256,1536,1280);
+        for _ in 0..3{
+            let t=Instant::now();
+            let partial=group.viewport_update(next,&old,LARGE_PREVIEW_LAYER_BYTES).unwrap();
+            let incremental=t.elapsed();
+            let t=Instant::now();
+            let full=group.viewport_chunks(next,LARGE_PREVIEW_LAYER_BYTES).unwrap();
+            let replay=t.elapsed();
+            assert_eq!(partial.chunks.len(),4);
+            assert_eq!(partial.removed.len(),4);
+            let upload=partial.chunks.iter().map(|c|c.image.pixels.len() as u64*4).sum::<u64>();
+            for c in &full.chunks{
+                let image=partial.chunks.iter().find(|p|p.core==c.core&&p.sample==c.sample).map(|p|&p.image)
+                    .or_else(||retained.get(&(c.core,c.sample))).unwrap();
+                assert_eq!(image.pixels,c.image.pixels);
+            }
+            black_box(&partial);
+            eprintln!("raster_perf dense viewport pan 8K: incremental {:.3}ms full {:.3}ms new chunks {} total chunks {} planned new bytes {} full bytes {}",
+                incremental.as_secs_f64()*1000.,replay.as_secs_f64()*1000.,partial.chunks.len(),full.chunks.len(),upload,full.bytes);
+        }
     }
 
     #[test]

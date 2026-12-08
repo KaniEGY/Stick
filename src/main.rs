@@ -2098,18 +2098,16 @@ fn dense_viewport_preview<'a>(cache:&'a mut Option<DenseViewportPreview>,layer:u
     if same{
         let e=cache.as_mut()?;
         if e.region==region{return (e.bytes<=budget).then_some(e);}
-        let update=e.group.viewport_chunks(region,budget).ok()?;
-        // The complete new viewport is prepared before any old textures
-        // are discarded. Identical core samples retain their handles.
-        let mut tiles=Vec::new();
+        let old:Vec<_>=e.tiles.iter().map(|t|(t.core,t.sample)).collect();
+        let update=e.group.viewport_update(region,&old,budget).ok()?;
+        // All new pixels are staged before replacing the old cache.
+        // Retained cores need neither CPU reconstruction nor upload.
+        let mut tiles:Vec<_>=e.tiles.iter().filter(|t|!update.removed.contains(&t.core)).cloned().collect();
         for c in update.chunks{
-            if let Some(old)=e.tiles.iter().find(|t|t.core==c.core&&t.sample==c.sample){
-                tiles.push(old.clone());
-            }else{
-                let texture=ctx.load_texture(format!("stick dense viewport {} {}",c.core.0,c.core.1),c.image,egui::TextureOptions::LINEAR);
-                tiles.push(LargeLayerPreviewTile{core:c.core,sample:c.sample,texture});
-            }
+            let texture=ctx.load_texture(format!("stick dense viewport {} {}",c.core.0,c.core.1),c.image,egui::TextureOptions::LINEAR);
+            tiles.push(LargeLayerPreviewTile{core:c.core,sample:c.sample,texture});
         }
+        tiles.sort_by_key(|t|(t.core.1,t.core.0));
         e.region=region;e.bytes=update.bytes;e.tiles=tiles;
         return Some(e);
     }
@@ -14029,6 +14027,10 @@ mod tool_discovery_tests {
         let next=dense_viewport_preview(&mut cache,0,size,&data,(512,256,1024,768),&ctx,LARGE_LAYER_PREVIEW_BYTES).unwrap();
         assert_eq!(next.tiles.iter().find(|t|t.core.0==512&&t.core.1==256).unwrap().texture.id(),id.id());
         assert!(dense_viewport_preview(&mut cache,0,size,&data,(512,256,1024,768),&ctx,1).is_none());
+        // Reject a changed viewport too, retaining the complete old cache.
+        assert!(dense_viewport_preview(&mut cache,0,size,&data,(768,256,1280,768),&ctx,1).is_none());
+        assert_eq!(cache.as_ref().unwrap().region,(512,256,1024,768));
+        assert_eq!(cache.as_ref().unwrap().tiles.iter().find(|t|t.core.0==512&&t.core.1==256).unwrap().texture.id(),id.id());
         data.strokes[0].opacity=0.5;
         let changed=dense_viewport_preview(&mut cache,0,size,&data,(512,256,1024,768),&ctx,LARGE_LAYER_PREVIEW_BYTES).unwrap();
         assert_ne!(changed.tiles.iter().find(|t|t.core.0==512&&t.core.1==256).unwrap().texture.id(),id.id());
