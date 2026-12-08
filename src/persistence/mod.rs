@@ -16,6 +16,23 @@ pub struct LoadedProjectOutcome {
     pub report: MigrationReport,
     pub missing_assets: Vec<String>,
     pub legacy_backup_path: Option<PathBuf>,
+    pub(crate) moisture: Option<crate::custom_brush::SavedMoisture>,
+}
+
+// Parse optional metadata separately: invalid moisture never blocks valid artwork.
+fn read_moisture(sniffed:&sniff::SniffResult)->Option<crate::custom_brush::SavedMoisture>{
+    use sniff::DetectedFormat;
+    match sniffed.format{
+        DetectedFormat::EnvelopeJson{schema_version}|DetectedFormat::EnvelopeZstd{schema_version}
+            if schema_version==crate::project::PROJECT_SCHEMA_VERSION=>{},
+        _=>return None,
+    }
+    #[derive(serde::Deserialize)]
+    struct OptionalMoisture{
+        #[serde(default)]
+        moisture:Option<crate::custom_brush::SavedMoisture>,
+    }
+    serde_json::from_slice::<OptionalMoisture>(&sniffed.payload_bytes).ok()?.moisture
 }
 
 pub fn open_project_safe(path: &Path) -> Result<LoadedProjectOutcome, String> {
@@ -31,8 +48,10 @@ pub fn open_project_safe(path: &Path) -> Result<LoadedProjectOutcome, String> {
     file.take(limit + 1).read_to_end(&mut raw)
         .map_err(|e| format!("تعذر قراءة الملف من القرص: {e}"))?;
     let sniffed = sniff_project_bytes(&raw)?;
+    let moisture=read_moisture(&sniffed);
     let (project, report) = decode_and_migrate(sniffed)?;
     validate_project_bounds(&project)?;
+    let moisture=moisture.filter(|m|m.valid_for_project(&project));
 
     let legacy_backup_path = if report.was_migrated {
         Some(create_legacy_backup_copy(path).map_err(|e| {
@@ -49,6 +68,7 @@ pub fn open_project_safe(path: &Path) -> Result<LoadedProjectOutcome, String> {
         report,
         missing_assets,
         legacy_backup_path,
+        moisture,
     })
 }
 
@@ -68,6 +88,11 @@ pub(crate) fn validate_project_bounds(project: &AniProject) -> Result<(), String
 
 pub fn save_project_safe(project: &AniProject, target_path: &Path) -> Result<(), String> {
     save_project_atomic(project, target_path)
+}
+
+pub(crate) fn save_project_with_moisture(project:&AniProject,target_path:&Path,moisture:Option<&crate::custom_brush::SavedMoisture>)->Result<(),String>{
+    if moisture.is_none(){return save_project_safe(project,target_path);}
+    atomic_save::save_project_atomic_with_moisture(project,target_path,moisture)
 }
 
 pub fn collect_missing_assets(project: &AniProject) -> Vec<String> {
@@ -206,6 +231,60 @@ mod tests {
         let rendered=crate::exporter::render_frame_pixmap(&loaded,1,true,[0;4]);
         let i=(3*8+2)*4;
         assert_eq!(&rendered.data()[i..i+4],&[200,50,30,255]);
+    }
+
+    #[test]
+    fn optional_moisture_atomic_file_roundtrip_and_rejection(){
+        let mut project=AniProject::default();
+        project.width=128;project.height=128;
+        let mut pix=tiny_skia::Pixmap::new(4,4).unwrap();
+        pix.fill(tiny_skia::Color::from_rgba8(100,50,20,255));
+        project.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(
+            crate::raster_patch::from_pixmap_tiled(&pix,(0,0)).unwrap());
+        let context=(0,1,128,128);
+        let history=&project.layers[0].keyframes[&1].strokes;
+        let mut session=crate::custom_brush::WetSession::default();
+        session.restore_history(Some(crate::custom_brush::test_moisture_history_snapshot(context)),Some(context),Some(history));
+        let archive=session.archive_for_project(&project,context).unwrap();
+        let suffix=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir=std::env::temp_dir().join(format!("stick_moisture_{}_{}",std::process::id(),suffix));
+        fs::create_dir_all(&dir).unwrap();
+        let path=dir.join("wet.stick");
+        save_project_with_moisture(&project,&path,Some(&archive)).unwrap();
+        let loaded=open_project_safe(&path).unwrap();
+        assert_eq!(loaded.report.new_schema,crate::project::PROJECT_SCHEMA_VERSION);
+        assert_eq!(loaded.project.layers,project.layers);
+        let mut reopened=crate::custom_brush::WetSession::default();
+        assert_eq!(reopened.restore_archive(&loaded.project,loaded.moisture.as_ref().unwrap()),Some(context));
+        assert!(reopened.history_snapshot(context,history).is_some());
+        let raw=fs::read(&path).unwrap();
+        let (legacy,_)=decode_and_migrate(sniff_project_bytes(&raw).unwrap()).unwrap();
+        assert_eq!(legacy.layers,project.layers);
+        let sniffed=sniff_project_bytes(&raw).unwrap();
+        let envelope:serde_json::Value=serde_json::from_slice(&sniffed.payload_bytes).unwrap();
+        let malformed=[
+            serde_json::json!(false),
+            serde_json::json!({"layer":0,"frame":1,"data":"not base64"}),
+            serde_json::json!({"layer":1,"frame":1,"data":envelope["moisture"]["data"].clone()}),
+            serde_json::json!({"layer":0,"frame":2,"data":envelope["moisture"]["data"].clone()}),
+            serde_json::json!({"layer":0,"frame":1,"data":"A".repeat(6*1024*1024)}),
+        ];
+        for value in malformed{
+            let mut bad=envelope.clone();bad["moisture"]=value;
+            fs::write(&path,serde_json::to_vec(&bad).unwrap()).unwrap();
+            let loaded=open_project_safe(&path).unwrap();
+            assert!(loaded.moisture.is_none());
+            assert_eq!(loaded.project.layers,project.layers);
+        }
+        let mut stale=envelope.clone();
+        stale["project"]["layers"][0]["keyframes"]["1"]["strokes"][0]["opacity"]=serde_json::json!(0.5);
+        fs::write(&path,serde_json::to_vec(&stale).unwrap()).unwrap();
+        let loaded=open_project_safe(&path).unwrap();
+        assert!(loaded.moisture.is_none());
+        assert_eq!(loaded.project.layers[0].keyframes[&1].strokes[0].opacity,0.5);
+        save_project_safe(&project,&path).unwrap();
+        assert!(open_project_safe(&path).unwrap().moisture.is_none());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

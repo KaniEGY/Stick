@@ -11,6 +11,8 @@ struct EnvelopeWrite<'a> {
     magic: &'static str,
     schema_version: u32,
     project: &'a AniProject,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    moisture: Option<&'a crate::custom_brush::SavedMoisture>,
 }
 
 #[derive(Debug, Clone)]
@@ -29,6 +31,10 @@ pub fn get_recovery_dir() -> PathBuf {
 }
 
 pub fn serialize_and_compress_project(project: &AniProject) -> Result<Vec<u8>, String> {
+    serialize_and_compress_with_moisture(project,None)
+}
+
+pub(crate) fn serialize_and_compress_with_moisture(project:&AniProject,moisture:Option<&crate::custom_brush::SavedMoisture>)->Result<Vec<u8>,String>{
     super::validate_project_bounds(project)?;
 
     let mut clean_proj = project.clone();
@@ -38,6 +44,8 @@ pub fn serialize_and_compress_project(project: &AniProject) -> Result<Vec<u8>, S
         magic: "STICK_STUDIO_PROJECT",
         schema_version: PROJECT_SCHEMA_VERSION,
         project: &clean_proj,
+        // Never write stale or invalid optional metadata. Drawing remains authoritative.
+        moisture: moisture.filter(|m|m.valid_for_project(&clean_proj)),
     };
 
     let json = serde_json::to_vec(&env)
@@ -59,7 +67,15 @@ pub fn serialize_and_compress_project(project: &AniProject) -> Result<Vec<u8>, S
 /// 4. ينشئ نسخة احتياطية .bak من الملف القديم إن وجد
 /// 5. يستبدل الملف الأصلي بأمان دون تدميره عند حدوث خطأ
 pub fn save_project_atomic(project: &AniProject, target_path: &Path) -> Result<(), String> {
-    let compressed = serialize_and_compress_project(project)?;
+    save_project_atomic_with_moisture(project,target_path,None)
+}
+
+pub(crate) fn save_project_atomic_with_moisture(project:&AniProject,target_path:&Path,moisture:Option<&crate::custom_brush::SavedMoisture>)->Result<(),String>{
+    let compressed = if moisture.is_some(){
+        serialize_and_compress_with_moisture(project,moisture)?
+    }else{
+        serialize_and_compress_project(project)?
+    };
 
     let parent = target_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)

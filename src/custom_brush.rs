@@ -5167,8 +5167,8 @@ fn moisture_value(cell:u32,ordinal:u32,drying:f32)->f32{
     ((cell&255) as f32/255.-age*drying*0.04).clamp(0.,1.)
 }
 
-// One transient session, keyed by exact committed history and authored
-// layer/frame. No project schema or network payload change.
+// One active session, keyed by exact committed history and authored layer/frame.
+// Optional saved state lives outside the drawing/network payload.
 const SESSION_MOISTURE_CELLS:u64=512*1024;
 const SESSION_HISTORY_BYTES:usize=2*1024*1024;
 type WetContext=(usize,usize,u32,u32);
@@ -5217,16 +5217,14 @@ impl SessionMoisture{
         Ok(Self{canvas,settings:field.settings,next_ordinal,generation,cells})
     }
 }
-// Portable moisture format prototype. Kept test-only until the project
-// persistence/compatibility contract is reviewed. No runtime file change.
-#[cfg(test)]
+// Optional file-envelope metadata, never a network operation.
 mod moisture_archive{
     use super::*;
     use sha2::{Digest,Sha256};
     const MAGIC:&[u8;8]=b"STMOIST1";
     const HEADER:usize=8+4*8+32;
     const CHECKSUM:usize=32;
-    const MAX_ARCHIVE:usize=HEADER+SESSION_MOISTURE_CELLS as usize*8+CHECKSUM;
+    pub(super) const MAX_ARCHIVE:usize=HEADER+SESSION_MOISTURE_CELLS as usize*8+CHECKSUM;
     fn history_digest(context:WetContext,history:&[Stroke])->Result<[u8;32],String>{
         // Restrict portable replay to baked patches, not live external
         // brush resources whose definitions could change after reopening.
@@ -5259,7 +5257,7 @@ mod moisture_archive{
     fn valid_context(context:WetContext)->bool{
         context.1>0&&context.2>0&&context.3>0&&context.2<=8192&&context.3<=8192
     }
-    fn encode(context:WetContext,history:&[Stroke],state:&SessionMoisture)->Result<Vec<u8>,String>{
+    pub(super) fn encode(context:WetContext,history:&[Stroke],state:&SessionMoisture)->Result<Vec<u8>,String>{
         if !valid_context(context)||!state.compatible((context.2,context.3),state.settings,state.generation)||
             state.settings!=state.settings.normalized()||state.next_ordinal==0{
             return Err("Invalid portable moisture state".into());
@@ -5293,7 +5291,7 @@ mod moisture_archive{
         out.extend_from_slice(&checksum);
         Ok(out)
     }
-    fn decode(bytes:&[u8],context:WetContext,history:&[Stroke],generation:u64)->Result<SessionMoisture,String>{
+    pub(super) fn decode(bytes:&[u8],context:WetContext,history:&[Stroke],generation:u64)->Result<SessionMoisture,String>{
         if !valid_context(context)||bytes.len()<HEADER+CHECKSUM||bytes.len()>MAX_ARCHIVE||
             bytes.get(..8)!=Some(MAGIC.as_slice()){
             return Err("Invalid moisture archive header or size".into());
@@ -5328,6 +5326,7 @@ mod moisture_archive{
         }
         Ok(SessionMoisture{canvas:(w,h),settings,next_ordinal:next,generation,cells})
     }
+    #[cfg(test)]
     fn resign(bytes:&mut [u8]){
         let body=bytes.len()-CHECKSUM;
         let checksum=Sha256::digest(&bytes[..body]);
@@ -5376,6 +5375,46 @@ mod moisture_archive{
         }
     }
 }
+/// One optional archive per local project envelope. Never serialized in AniProject.
+#[derive(Debug,Clone,Serialize,Deserialize)]
+pub(crate) struct SavedMoisture{
+    layer:usize,
+    frame:usize,
+    data:String,
+}
+impl SavedMoisture{
+    const MAX_ENCODED:usize=((moisture_archive::MAX_ARCHIVE+2)/3)*4;
+
+    fn context(&self,project:&crate::project::AniProject)->WetContext{
+        (self.layer,self.frame,project.width,project.height)
+    }
+
+    fn history(project:&crate::project::AniProject,context:WetContext)->Option<&[Stroke]>{
+        if (context.2,context.3)!=(project.width,project.height)||
+            context.1==0||context.1>project.total_frames{return None;}
+        let layer=project.layers.get(context.0)?;
+        let frame=layer.keyframes.get(&context.1)?;
+        if !layer.visible||layer.locked||layer.is_guide||layer.is_pose_rig||layer.background.is_some()||
+            layer.effect!=crate::project::LayerEffectPreset::None||
+            !frame.media_items.is_empty()||!frame.text_items.is_empty()||!frame.symbol_instances.is_empty()||
+            frame.motion_tween||frame.tween_mode!=crate::project::TweenMode::None||
+            frame.strokes.is_empty(){return None;}
+        Some(&frame.strokes)
+    }
+
+    fn decoded(&self,project:&crate::project::AniProject)->Option<SessionMoisture>{
+        if self.data.len()>Self::MAX_ENCODED{return None;}
+        let context=self.context(project);
+        let history=Self::history(project,context)?;
+        let bytes=base64::engine::general_purpose::STANDARD.decode(&self.data).ok()?;
+        moisture_archive::decode(&bytes,context,history,runtime_generation()).ok()
+    }
+
+    pub(crate) fn valid_for_project(&self,project:&crate::project::AniProject)->bool{
+        self.decoded(project).is_some()
+    }
+}
+
 /// A history entry already owns the exact project strokes. Retain only
 /// the immutable moisture field and context, not another history copy.
 /// Restoring is allowed only against that entry's paired project snapshot.
@@ -5419,6 +5458,23 @@ impl WetSession{
             self.remember(context,history,Some(snapshot.state));
         }
     }
+    pub(crate) fn archive_for_project(&self,project:&crate::project::AniProject,context:WetContext)->Option<SavedMoisture>{
+        let history=SavedMoisture::history(project,context)?;
+        let snapshot=self.history_snapshot(context,history)?;
+        let bytes=moisture_archive::encode(context,history,&snapshot.state).ok()?;
+        let data=base64::engine::general_purpose::STANDARD.encode(bytes);
+        (data.len()<=SavedMoisture::MAX_ENCODED).then_some(SavedMoisture{layer:context.0,frame:context.1,data})
+    }
+
+    pub(crate) fn restore_archive(&mut self,project:&crate::project::AniProject,archive:&SavedMoisture)->Option<WetContext>{
+        self.clear();
+        let context=archive.context(project);
+        let history=SavedMoisture::history(project,context)?;
+        let state=Arc::new(archive.decoded(project)?);
+        self.remember(context,history,Some(state));
+        self.entry.as_ref().map(|_|context)
+    }
+
     pub(crate) fn remember(&mut self,context:WetContext,history:&[Stroke],state:Option<Arc<SessionMoisture>>){
         self.clear();
         let Some(state)=state else{return;};
@@ -6097,7 +6153,7 @@ mod wet_mix_tests{
     fn moisture_history_snapshot_validates_context_history_and_generation(){
         let (stroke,_,_)=wet_fixture();
         let context=(2,7,512,512);
-        let settings=WetnessSettings{persistent:true,drying:0.,..Default::default()};
+        let settings=WetnessSettings{persistent:true,moisture:1.,drying:0.,..Default::default()};
         let mut field=WetnessField::new(8,8,settings).unwrap();
         field.deposit(0,0,1.).unwrap();
         let state=Arc::new(SessionMoisture::merge(None,&field,(512,512),(128,128,8,8),1,9).unwrap());

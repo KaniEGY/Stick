@@ -2261,6 +2261,7 @@ struct StickApp {
     current_stroke: Option<Stroke>,
     wet_preview_cache:custom_brush::WetPreviewCache,
     wet_session:custom_brush::WetSession,
+    save_project_moisture:bool,
     displacement_preview_cache:raster_patch::DisplacementPreviewCache,
     stylus_tracker: TouchPressureTracker,
     native_pen:stylus::NativePenMonitor,
@@ -2506,6 +2507,7 @@ impl StickApp {
             current_stroke: None,
             wet_preview_cache:Default::default(),
             wet_session:Default::default(),
+            save_project_moisture:false,
             displacement_preview_cache:Default::default(),
             stylus_tracker: TouchPressureTracker::default(),
             native_pen:Default::default(),
@@ -2961,6 +2963,7 @@ impl StickApp {
                                         id: 0, name: nickname, level, color: [64,185,250],
                                     }];
                                     self.online_code_input = session.room_code.clone();
+                                    self.clear_portable_moisture_for_room();
                                     self.online_session = Some(session);
                                     self.online_members = 1;
                                     self.online_message.clear();
@@ -3059,6 +3062,7 @@ impl StickApp {
                                                         Ok(mut session)=>{
                                                             session.title=room.title.clone();
                                                             session.room_code=room.room_code.clone();
+                                                            self.clear_portable_moisture_for_room();
                                                             self.online_session=Some(session);
                                                             self.online_message=tr(lang,
                                                                 "Connecting to room...","جاري الاتصال بالغرفة...").to_owned();
@@ -3101,6 +3105,7 @@ impl StickApp {
                                             if nickname.is_empty() {"Artist".into()} else {nickname},
                                             level,self.online_mode) {
                                             Ok(session) => {
+                                                self.clear_portable_moisture_for_room();
                                                 self.online_session=Some(session);
                                                 self.online_message=tr(lang,
                                                     "Connecting using invite...","جاري الاتصال برابط الدعوة...").into();
@@ -3137,6 +3142,7 @@ impl StickApp {
                                 Ok(mut session)=>{
                                     session.title=self.online_room_name.clone();
                                     session.room_code=self.online_code_input.clone();
+                                    self.clear_portable_moisture_for_room();
                                     self.online_session=Some(session);
                                     self.online_message=tr(lang,"Connecting to host...",
                                         "جاري الاتصال بجهاز الهوست...").to_owned();
@@ -5339,10 +5345,37 @@ impl StickApp {
         self.config.save();
     }
 
+    fn project_moisture_for_save(&self)->Option<custom_brush::SavedMoisture>{
+        if !self.save_project_moisture||self.online_session.is_some()||self.current_stroke.is_some(){return None;}
+        self.wet_session.archive_for_project(&self.project,self.wet_session_context()?)
+    }
+
+    fn restore_project_moisture(&mut self,archive:Option<custom_brush::SavedMoisture>){
+        if self.online_session.is_some()||!matches!(self.symmetry_mode,SymmetryMode::Off){return;}
+        if let Some(archive)=archive{
+            if let Some((layer,frame,_,_))=self.wet_session.restore_archive(&self.project,&archive){
+                self.active_layer_idx=layer;
+                self.current_frame=frame;
+                self.last_scrubbed_frame=frame;
+                self.save_project_moisture=true;
+            }
+        }
+    }
+
+    fn clear_portable_moisture_for_room(&mut self){
+        self.save_project_moisture=false;
+        self.wet_session.clear();
+        self.wet_preview_cache.clear();
+        for snapshot in self.undo_stack.iter_mut().chain(self.redo_stack.iter_mut()){
+            snapshot.moisture=None;
+        }
+    }
+
     fn trigger_save(&mut self) -> bool {
         if let Some(existing_path) = self.current_project_path.clone() {
             self.project.total_frames = self.timeline_length;
-            match persistence::save_project_safe(&self.project, &existing_path) {
+            let moisture=self.project_moisture_for_save();
+            match persistence::save_project_with_moisture(&self.project,&existing_path,moisture.as_ref()) {
                 Ok(_) => {
                     self.has_unsaved_changes = false;
                     self.remember_recent_project(&existing_path);
@@ -5372,7 +5405,8 @@ impl StickApp {
             if path.extension().is_none() {
                 path.set_extension("stick");
             }
-            match persistence::save_project_safe(&self.project, &path) {
+            let moisture=self.project_moisture_for_save();
+            match persistence::save_project_with_moisture(&self.project,&path,moisture.as_ref()) {
                 Ok(_) => {
                     self.remember_recent_project(&path);
                     self.current_project_path = Some(path);
@@ -5446,6 +5480,8 @@ impl StickApp {
         self.layer_preview_cache.clear();
         self.current_project_path = None;
         self.wet_session.clear();
+        self.wet_preview_cache.clear();
+        self.save_project_moisture=false;
         self.project = project;
         self.canvas_width_edit = self.project.width;
         self.canvas_height_edit = self.project.height;
@@ -5461,6 +5497,7 @@ impl StickApp {
                 Ok(outcome) => {
                     self.remember_recent_project(&p);
                     self.replace_document(outcome.project);
+                    self.restore_project_moisture(outcome.moisture);
                     self.has_unsaved_changes = false;
                     self.play_sfx(SfxType::NewFrame);
 
@@ -9061,6 +9098,15 @@ impl eframe::App for StickApp {
                         ui.menu_button(tr(lang,"Project","المشروع"),|ui|{
                             if ui.button(tr(lang,"Save (Ctrl+S)","حفظ (Ctrl+S)")).clicked(){self.trigger_save();ui.close_menu();}
                             if ui.button(tr(lang,"Save As...","حفظ باسم...")).clicked(){self.trigger_save_as();ui.close_menu();}
+                            let offline=self.online_session.is_none();
+                            if ui.add_enabled(offline,egui::Checkbox::new(&mut self.save_project_moisture,
+                                tr(lang,"Save active wet paint moisture","حفظ رطوبة اللون النشط"))).changed(){
+                                self.has_unsaved_changes=true;
+                            }
+                            if self.save_project_moisture{
+                                ui.small(tr(lang,"Optional: saves one eligible raster keyframe with matching wet settings. Older versions may discard moisture; paint is preserved.",
+                                    "اختياري: يحفظ رطوبة فريم راستر أصلي واحد بإعدادات متوافقة. النسخ الأقدم قد تتجاهل الرطوبة مع بقاء الرسم."));
+                            }
                             if ui.button(tr(lang,"Open project...","فتح مشروع...")).clicked(){self.trigger_open_project();ui.close_menu();}
                             if ui.button(tr(lang,"Recover project...","استعادة نسخة احتياطية...")).clicked(){self.show_recovery_dialog=true;ui.close_menu();}
                             if ui.button(tr(lang,"Project details","تفاصيل المشروع")).clicked(){self.show_project_details=true;ui.close_menu();}
@@ -14007,6 +14053,38 @@ mod tool_discovery_tests {
         assert_eq!(app.project.layers[0].keyframes[&1].label,"later");
         assert!(app.take_snapshot().moisture.is_none());
     }
+    #[test]
+    fn portable_moisture_opt_in_and_exact_frame_reopen(){
+        let mut app=StickApp::new(&egui::Context::default());
+        app.symmetry_mode=SymmetryMode::Off;
+        let mut project=AniProject::default();
+        project.width=128;project.height=128;project.total_frames=2;
+        let mut pix=tiny_skia::Pixmap::new(4,4).unwrap();
+        pix.fill(tiny_skia::Color::from_rgba8(100,50,20,255));
+        let mut layer=project.layers[0].clone();
+        layer.keyframes.insert(2,FrameData{strokes:vec![raster_patch::from_pixmap_tiled(&pix,(0,0)).unwrap()],..Default::default()});
+        project.layers.push(layer);
+        app.replace_document(project);
+        app.active_layer_idx=1;app.current_frame=2;
+        let context=app.wet_session_context().unwrap();
+        let history=&app.project.layers[1].keyframes[&2].strokes;
+        app.wet_session.restore_history(Some(custom_brush::test_moisture_history_snapshot(context)),Some(context),Some(history));
+        assert!(app.project_moisture_for_save().is_none());
+        app.save_project_moisture=true;
+        let archive=app.project_moisture_for_save().unwrap();
+        app.current_frame=1;
+        assert!(app.project_moisture_for_save().is_none());
+        app.replace_document(app.project.clone());
+        assert!(!app.save_project_moisture);
+        app.restore_project_moisture(Some(archive));
+        assert_eq!((app.active_layer_idx,app.current_frame),(1,2));
+        assert!(app.save_project_moisture);
+        assert!(app.project_moisture_for_save().is_some());
+        app.clear_portable_moisture_for_room();
+        assert!(!app.save_project_moisture);
+        assert!(app.project_moisture_for_save().is_none());
+    }
+
     #[test]
     fn new_project_resets_document_path_history_and_timeline() {
         let mut app = StickApp::new(&egui::Context::default());
