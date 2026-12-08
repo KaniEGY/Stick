@@ -325,9 +325,16 @@ pub fn ensure_ffmpeg_installed(target_dir: &Path) -> Result<PathBuf, String> {
     Err("لم يتم العثور على ffmpeg.exe داخل حزمة FFmpeg الموثقة.".into())
 }
 pub fn render_frame_pixmap(project: &AniProject, frame_idx: usize, transparent_bg: bool, bg_rgba: [u8; 4]) -> Pixmap {
+    // A late invalid compressed tile or allocation failure must never
+    // leave a partially composed layer in the returned frame.
+    render_frame_pixmap_impl(project,frame_idx,transparent_bg,bg_rgba,true)
+        .or_else(||render_frame_pixmap_impl(project,frame_idx,transparent_bg,bg_rgba,false))
+        .expect("Canvas dimensions already checked")
+}
+fn render_frame_pixmap_impl(project:&AniProject,frame_idx:usize,transparent_bg:bool,bg_rgba:[u8;4],banded:bool)->Option<Pixmap>{
     let w = project.width.max(1);
     let h = project.height.max(1);
-    let mut pixmap = Pixmap::new(w, h).unwrap();
+    let mut pixmap = Pixmap::new(w, h)?;
 
     if !transparent_bg {
         pixmap.fill(Color::from_rgba8(bg_rgba[0], bg_rgba[1], bg_rgba[2], 255));
@@ -353,10 +360,21 @@ pub fn render_frame_pixmap(project: &AniProject, frame_idx: usize, transparent_b
             && fd.text_items.is_empty() && fd.symbol_instances.is_empty() {
             continue;
         }
-        // Fully opaque layers can be drawn directly onto the destination.
-        // Only partially transparent layers need a separate full-canvas buffer.
-        let mut layer_buffer = (layer_alpha < 1.0)
-            .then(|| Pixmap::new(w, h).expect("Canvas dimensions already checked"));
+        // Large eligible raster groups use a bounded full-width band
+        // instead of a second canvas-sized Pixmap. Other artwork retains
+        // the original renderer and group-opacity behavior.
+        if banded&&layer_alpha<1.&&u64::from(w)*u64::from(h)>4*1024*1024&&
+            layer.background.is_none()&&layer.effect==crate::project::LayerEffectPreset::None&&
+            fd.media_items.is_empty()&&fd.text_items.is_empty()&&fd.symbol_instances.is_empty()&&
+            !fd.motion_tween&&fd.tween_mode==crate::project::TweenMode::None{
+            if let Some(group)=crate::raster_patch::BandedRasterGroup::prepare(&fd.strokes,w,h){
+                group.composite(&mut pixmap,layer_alpha).ok()?;
+                continue;
+            }
+        }
+        // Fully opaque layers draw directly; other translucent groups
+        // use the original full-size intermediate.
+        let mut layer_buffer = if layer_alpha<1.{Some(Pixmap::new(w,h)?)}else{None};
         let layer_pixmap = layer_buffer.as_mut().unwrap_or(&mut pixmap);
 
         render_layer_contents(project, layer, &fd, frame_idx, layer_pixmap);
@@ -375,7 +393,7 @@ pub fn render_frame_pixmap(project: &AniProject, frame_idx: usize, transparent_b
             );
         }
     }
-    pixmap
+    Some(pixmap)
 }
 
 // Shared layer rasterization for export and the editor's group-opacity preview.
@@ -1414,6 +1432,75 @@ mod layer_opacity_tests {
             let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
             assert_eq!(decoded.get_pixel(24,24).0, [240,30,20,255]);
         }
+    }
+
+    #[test]
+    #[ignore = "run explicitly with --release --ignored --nocapture"]
+    fn raster_perf_banded_dense_group(){
+        use std::{hint::black_box,time::Instant};
+        for (w,h) in [(3840u32,2160u32),(7680,4320)]{
+            let mut project=AniProject::default();project.width=w;project.height=h;
+            project.layers[0].opacity=0.64;
+            let mut src=Pixmap::new(w/2,h/2).unwrap();
+            src.fill(Color::from_rgba8(120,70,190,200));
+            let patch=crate::raster_patch::from_pixmap_tiled(&src,(0,0)).unwrap();
+            drop(src);
+            let mut strokes=Vec::new();
+            for (x,y) in [(0,0),(w/2,0),(0,h/2),(w/2,h/2)]{
+                let mut s=patch.clone();
+                for p in &mut s.points{p.x+=x as f32;p.y+=y as f32;}
+                strokes.push(s);
+            }
+            let mut overlay=Pixmap::new(140,160).unwrap();
+            overlay.fill(Color::from_rgba8(20,160,90,160));
+            strokes.push(crate::raster_patch::from_pixmap_tiled(&overlay,(w/2-70,h/2-80)).unwrap());
+            project.layers[0].keyframes.get_mut(&1).unwrap().strokes=strokes;
+            let start=Instant::now();
+            let actual=render_frame_pixmap_impl(&project,1,true,[0;4],true).unwrap();
+            let banded=start.elapsed();
+            let start=Instant::now();
+            let expected=render_frame_pixmap_impl(&project,1,true,[0;4],false).unwrap();
+            let dense=start.elapsed();
+            assert_eq!(actual.data(),expected.data());
+            black_box(&actual);
+            eprintln!("raster_perf dense group {}x{}: banded {:.3}ms full {:.3}ms band scratch {} bytes full group scratch {} bytes",
+                w,h,banded.as_secs_f64()*1000.,dense.as_secs_f64()*1000.,
+                u64::from(w)*u64::from(h.min(256))*4,u64::from(w)*u64::from(h)*4);
+        }
+    }
+
+    #[test]
+    fn banded_export_matches_legacy_and_restarts_on_late_corruption(){
+        use base64::{Engine as _,engine::general_purpose::STANDARD};
+        let mut project=AniProject::default();
+        // Above the production threshold, with an odd final band.
+        project.width=2112;project.height=2049;
+        project.layers[0].opacity=0.63;
+        let mut p=Pixmap::new(130,390).unwrap();
+        p.fill(Color::from_rgba8(130,80,200,190));
+        let first=crate::raster_patch::from_pixmap_tiled(&p,(17,243)).unwrap();
+        let second=crate::raster_patch::from_pixmap(&p,(31,370)).unwrap();
+        project.layers[0].keyframes.get_mut(&1).unwrap().strokes=vec![first.clone(),second];
+        let mut lower=project.layers[0].clone();lower.opacity=1.;
+        lower.keyframes.get_mut(&1).unwrap().strokes.clear();
+        lower.background=Some([30,140,90,150]);
+        project.layers.push(lower);
+        let expected=render_frame_pixmap_impl(&project,1,true,[0;4],false).unwrap();
+        let actual=render_frame_pixmap_impl(&project,1,true,[0;4],true).unwrap();
+        assert_eq!(actual.data(),expected.data());
+        drop(actual);drop(expected);
+        // Corrupt a zlib checksum in the final record but preserve
+        // structural lengths, so the error occurs during band replay.
+        let mut invalid=first;
+        let prefix="stick-raster-tiles-v1:";
+        let mut bytes=STANDARD.decode(invalid.brush_texture_id.as_deref().unwrap().strip_prefix(prefix).unwrap()).unwrap();
+        let last=bytes.len()-1;bytes[last]^=1;
+        invalid.brush_texture_id=Some(format!("{prefix}{}",STANDARD.encode(bytes)));
+        project.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(invalid);
+        assert!(render_frame_pixmap_impl(&project,1,true,[0;4],true).is_none());
+        let actual=render_frame_pixmap(&project,1,true,[0;4]);
+        let legacy=render_frame_pixmap_impl(&project,1,true,[0;4],false).unwrap();
+        assert_eq!(actual.data(),legacy.data());
     }
 
     #[test]

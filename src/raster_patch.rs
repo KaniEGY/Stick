@@ -95,8 +95,11 @@ fn encode_tiles(p:&Pixmap)->Option<String>{
 // One strict decoder serves dense rendering and sparse transactions.
 // The caller sees at most one decoded tile at a time. A failed visitor
 // or invalid trailing record rejects the entire private transaction.
-fn visit_decoded_tiles(bytes:&[u8],mut visit:impl FnMut((u32,u32),Pixmap)->Result<(),&'static str>)->Result<(),&'static str>{
-    use flate2::{Decompress,FlushDecompress,Status};
+#[derive(Clone,Copy)]
+struct TileRecord{
+    x:u32,y:u32,w:u32,h:u32,start:usize,end:usize,
+}
+fn visit_tile_records(bytes:&[u8],mut visit:impl FnMut(TileRecord)->Result<(),&'static str>)->Result<(),&'static str>{
     let (w,h,n)=tile_header(bytes).ok_or("Invalid raster tile header")?;
     let nx=w.div_ceil(TILE_SIDE);let ny=h.div_ceil(TILE_SIDE);
     let mut pos=TILE_HEADER;let mut previous=None;
@@ -106,25 +109,34 @@ fn visit_decoded_tiles(bytes:&[u8],mut visit:impl FnMut((u32,u32),Pixmap)->Resul
         pos=pos.checked_add(8).ok_or("Raster tile offset overflow")?;
         if index>=nx*ny||previous.is_some_and(|v|index<=v)||len==0||len>128*1024{return Err("Invalid raster tile record");}
         let end=pos.checked_add(len).ok_or("Raster tile length overflow")?;
-        let compressed=bytes.get(pos..end).ok_or("Truncated raster tile")?;pos=end;previous=Some(index);
+        bytes.get(pos..end).ok_or("Truncated raster tile")?;
         let (x,y)=((index%nx)*TILE_SIDE,(index/nx)*TILE_SIDE);
-        let (tw,th)=((w-x).min(TILE_SIDE),(h-y).min(TILE_SIDE));
-        let expected=(tw*th*4) as usize;
-        // Require end-of-stream, checksum and exact input/output lengths.
-        let mut decoder=Decompress::new(true);
-        let mut raw=Vec::new();
-        raw.try_reserve_exact(expected+1).map_err(|_|"Could not allocate raster tile")?;
-        raw.resize(expected+1,0);
-        let status=decoder.decompress(compressed,&mut raw,FlushDecompress::Finish).map_err(|_|"Invalid raster tile compression")?;
-        if status!=Status::StreamEnd||decoder.total_out()!=expected as u64||decoder.total_in()!=len as u64{return Err("Invalid raster tile stream length");}
-        raw.truncate(expected);
-        if raw.chunks_exact(4).any(|p|p[..3].iter().any(|&v|v>p[3])){return Err("Invalid premultiplied raster tile");}
-        let size=IntSize::from_wh(tw,th).ok_or("Invalid raster tile dimensions")?;
-        let tile=Pixmap::from_vec(raw,size).ok_or("Invalid raster tile payload")?;
-        visit((x,y),tile)?;
+        visit(TileRecord{x,y,w:(w-x).min(TILE_SIDE),h:(h-y).min(TILE_SIDE),start:pos,end})?;
+        pos=end;previous=Some(index);
     }
     if pos!=bytes.len(){return Err("Trailing raster tile data");}
     Ok(())
+}
+fn decode_tile_record(bytes:&[u8],record:TileRecord)->Result<Pixmap,&'static str>{
+    use flate2::{Decompress,FlushDecompress,Status};
+    let compressed=bytes.get(record.start..record.end).ok_or("Truncated raster tile")?;
+    let expected=(record.w*record.h*4) as usize;
+    let mut decoder=Decompress::new(true);
+    let mut raw=Vec::new();
+    raw.try_reserve_exact(expected+1).map_err(|_|"Could not allocate raster tile")?;
+    raw.resize(expected+1,0);
+    let status=decoder.decompress(compressed,&mut raw,FlushDecompress::Finish).map_err(|_|"Invalid raster tile compression")?;
+    if status!=Status::StreamEnd||decoder.total_out()!=expected as u64||decoder.total_in()!=compressed.len() as u64{return Err("Invalid raster tile stream length");}
+    raw.truncate(expected);
+    if raw.chunks_exact(4).any(|p|p[..3].iter().any(|&v|v>p[3])){return Err("Invalid premultiplied raster tile");}
+    let size=IntSize::from_wh(record.w,record.h).ok_or("Invalid raster tile dimensions")?;
+    Pixmap::from_vec(raw,size).ok_or("Invalid raster tile payload")
+}
+fn visit_decoded_tiles(bytes:&[u8],mut visit:impl FnMut((u32,u32),Pixmap)->Result<(),&'static str>)->Result<(),&'static str>{
+    visit_tile_records(bytes,|record|{
+        let tile=decode_tile_record(bytes,record)?;
+        visit((record.x,record.y),tile)
+    })
 }
 fn decode_tiles(bytes:&[u8])->Option<Pixmap>{
     let (w,h,_)=tile_header(bytes)?;
@@ -239,6 +251,101 @@ fn clear_sparse_selection(strokes:&[Stroke],w:u32,h:u32,mask:&SelectionMask)->Re
         Ok(())
     })?;
     if changed{Ok(Some(encode_sparse_replacement(&image)?))}else{Ok(None)}
+}
+
+// Bounded export-only group compositor. Keep compressed tiled sources
+// indexed by record, rather than retaining their dense decoded images.
+// Bands use integer translation only; unsupported geometry falls back.
+const GROUP_BAND_HEIGHT:u32=256;
+const GROUP_ENCODED_LIMIT:usize=32*1024*1024;
+const GROUP_DECODE_WORK:u64=128*1024*1024;
+enum GroupSource{
+    Tiled{bytes:Vec<u8>,records:Vec<TileRecord>},
+    Png(Pixmap),
+}
+struct GroupPatch{
+    x:u32,y:u32,h:u32,opacity:f32,source:GroupSource,
+}
+pub(crate) struct BandedRasterGroup{
+    w:u32,h:u32,patches:Vec<GroupPatch>,
+}
+impl BandedRasterGroup{
+    pub(crate) fn prepare(strokes:&[Stroke],w:u32,h:u32)->Option<Self>{
+        if w==0||h==0||w>8192||h>8192||strokes.len()>2048{return None;}
+        let mut patches=Vec::new();patches.try_reserve_exact(strokes.len()).ok()?;
+        let (mut encoded,mut png_cells,mut work,mut record_count)=(0usize,0u64,0u64,0usize);
+        for s in strokes{
+            let (x,y,sw,sh)=replacement_geometry(s,w,h).ok()?;
+            if replacement_patch_dimensions(s)!=Some((sw,sh)){return None;}
+            let id=s.brush_texture_id.as_deref()?;
+            encoded=encoded.checked_add(id.len())?;
+            if encoded>GROUP_ENCODED_LIMIT{return None;}
+            let source=if let Some(data)=id.strip_prefix(TILE_PREFIX){
+                let bytes=STANDARD.decode(data).ok()?;
+                let (_,_,n)=tile_header(&bytes)?;
+                record_count=record_count.checked_add(n as usize)?;
+                if record_count>16384{return None;}
+                let mut records=Vec::new();records.try_reserve_exact(n as usize).ok()?;
+                visit_tile_records(&bytes,|r|{
+                    // A source tile can intersect at most two bands.
+                    let first=(y+r.y)/GROUP_BAND_HEIGHT;
+                    let last=(y+r.y+r.h-1)/GROUP_BAND_HEIGHT;
+                    work=work.saturating_add(u64::from(r.w)*u64::from(r.h)*u64::from(last-first+1));
+                    if work>GROUP_DECODE_WORK{return Err("Banded group decode budget exceeded");}
+                    records.push(r);Ok(())
+                }).ok()?;
+                GroupSource::Tiled{bytes,records}
+            }else{
+                png_cells=png_cells.checked_add(u64::from(sw)*u64::from(sh))?;
+                if png_cells>4*1024*1024{return None;}
+                let img=decode(s)?;
+                if (img.width(),img.height())!=(sw,sh){return None;}
+                GroupSource::Png(img)
+            };
+            patches.push(GroupPatch{x,y,h:sh,opacity:s.opacity,source});
+        }
+        Some(Self{w,h,patches})
+    }
+    /// Failure may leave a partially composed destination. The caller
+    /// must discard that entire frame and restart using the legacy path.
+    pub(crate) fn composite(&self,dst:&mut Pixmap,opacity:f32)->Result<(),&'static str>{
+        if (dst.width(),dst.height())!=(self.w,self.h)||!opacity.is_finite()||!(0.0..=1.0).contains(&opacity){
+            return Err("Invalid banded group destination");
+        }
+        let mut band=Pixmap::new(self.w,self.h.min(GROUP_BAND_HEIGHT)).ok_or("Could not allocate group band")?;
+        let group_paint=PixmapPaint{opacity,..Default::default()};
+        for y in (0..self.h).step_by(GROUP_BAND_HEIGHT as usize){
+            let bottom=(y+GROUP_BAND_HEIGHT).min(self.h);
+            band.data_mut().fill(0);
+            let mut touched=false;
+            for patch in &self.patches{
+                if patch.y>=bottom||patch.y+patch.h<=y{continue;}
+                let paint=PixmapPaint{opacity:patch.opacity,quality:FilterQuality::Bilinear,..Default::default()};
+                match &patch.source{
+                    GroupSource::Png(img)=>{
+                        band.draw_pixmap(0,0,img.as_ref(),&paint,Transform::from_translate(patch.x as f32,patch.y as f32-y as f32),None);
+                        touched=true;
+                    }
+                    GroupSource::Tiled{bytes,records}=>{
+                        // Records are row-major; decode only those intersecting
+                        // the band, preserving patch history order.
+                        for &record in records{
+                            let top=patch.y+record.y;
+                            if top>=bottom{break;}
+                            if top+record.h<=y{continue;}
+                            let tile=decode_tile_record(bytes,record)?;
+                            band.draw_pixmap(0,0,tile.as_ref(),&paint,Transform::from_translate((patch.x+record.x) as f32,top as f32-y as f32),None);
+                            touched=true;
+                        }
+                    }
+                }
+            }
+            if touched{
+                dst.draw_pixmap(0,y as i32,band.as_ref(),&group_paint,Transform::identity(),None);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn replacement_geometry(s:&Stroke,w:u32,h:u32)->Result<(u32,u32,u32,u32),String>{
@@ -1051,6 +1158,34 @@ mod tests {
         history.pop();
         assert!(cache.append(&history).unwrap().is_empty());
     }
+    #[test]
+    fn banded_group_matches_dense_on_transparent_and_painted_destinations(){
+        let (w,h)=(391,531);
+        let mut a=Pixmap::new(271,390).unwrap();
+        for (i,p) in a.data_mut().chunks_exact_mut(4).enumerate(){
+            if i%11!=0{p.copy_from_slice(&[70,90,20,140]);}
+        }
+        let mut b=Pixmap::new(212,280).unwrap();
+        b.fill(tiny_skia::Color::from_rgba8(80,150,220,170));
+        let mut first=from_pixmap_tiled(&a,(9,13)).unwrap();first.opacity=0.62;
+        let mut second=from_pixmap(&b,(111,239)).unwrap();second.opacity=0.83;
+        let history=vec![first,second];
+        let group=BandedRasterGroup::prepare(&history,w,h).unwrap();
+        let dense=replacement_baseline(&history,w,h).unwrap();
+        for alpha in [0.31,0.7,1.]{
+            for background in [[0,0,0,0],[20,110,190,160],[200,80,30,255]]{
+                let mut expected=Pixmap::new(w,h).unwrap();
+                expected.fill(tiny_skia::Color::from_rgba8(background[0],background[1],background[2],background[3]));
+                let mut actual=expected.clone();
+                expected.draw_pixmap(0,0,dense.as_ref(),&PixmapPaint{opacity:alpha,..Default::default()},Transform::identity(),None);
+                group.composite(&mut actual,alpha).unwrap();
+                assert_eq!(actual.data(),expected.data(),"alpha {alpha}, background {background:?}");
+            }
+        }
+        let mut unsupported=history.clone();unsupported[0].points[0].x+=0.5;
+        assert!(BandedRasterGroup::prepare(&unsupported,w,h).is_none());
+    }
+
     #[test]
     fn streaming_sparse_compositor_handles_legacy_png_and_unaligned_tile_boundaries(){
         let mut p=Pixmap::new(258,131).unwrap();
