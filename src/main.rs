@@ -2074,6 +2074,18 @@ type ViewportBounds=(u32,u32,u32,u32);
 struct DenseViewportPreview{
     layer:usize,size:[u32;2],data:FrameData,region:ViewportBounds,
     group:raster_patch::BandedRasterGroup,tiles:Vec<LargeLayerPreviewTile>,bytes:u64,
+    overview:Option<([u32;2],egui::TextureHandle)>,
+}
+fn overview_dimensions(size:[u32;2],budget:u64)->Option<[u32;2]>{
+    if size[0]==0||size[1]==0||size[0]>8192||size[1]>8192{return None;}
+    for step in [1,2,4,8,16,32]{
+        let dims=[size[0].div_ceil(step),size[1].div_ceil(step)];
+        if dims[0]<=2048&&dims[1]<=2048&&
+            u64::from(dims[0])*u64::from(dims[1])*4<=budget.min(raster_patch::LARGE_PREVIEW_LAYER_BYTES){
+            return Some(dims);
+        }
+    }
+    None
 }
 fn snapped_viewport(clip:egui::Rect,size:[u32;2],to_stage:&impl Fn(egui::Pos2)->egui::Pos2)->Option<ViewportBounds>{
     if !clip.is_positive()||size[0]==0||size[1]==0{return None;}
@@ -2097,7 +2109,7 @@ fn dense_viewport_preview<'a>(cache:&'a mut Option<DenseViewportPreview>,layer:u
     let same=cache.as_ref().is_some_and(|e|e.layer==layer&&e.size==size&&e.data==*data);
     if same{
         let e=cache.as_mut()?;
-        if e.region==region{return (e.bytes<=budget).then_some(e);}
+        if e.overview.is_none()&&e.region==region{return (e.bytes<=budget).then_some(e);}
         let old:Vec<_>=e.tiles.iter().map(|t|(t.core,t.sample)).collect();
         let update=e.group.viewport_update(region,&old,budget).ok()?;
         // All new pixels are staged before replacing the old cache.
@@ -2108,7 +2120,7 @@ fn dense_viewport_preview<'a>(cache:&'a mut Option<DenseViewportPreview>,layer:u
             tiles.push(LargeLayerPreviewTile{core:c.core,sample:c.sample,texture});
         }
         tiles.sort_by_key(|t|(t.core.1,t.core.0));
-        e.region=region;e.bytes=update.bytes;e.tiles=tiles;
+        e.region=region;e.bytes=update.bytes;e.tiles=tiles;e.overview=None;
         return Some(e);
     }
     let group=raster_patch::BandedRasterGroup::prepare(&data.strokes,size[0],size[1])?;
@@ -2118,8 +2130,42 @@ fn dense_viewport_preview<'a>(cache:&'a mut Option<DenseViewportPreview>,layer:u
         let texture=ctx.load_texture(format!("stick dense viewport {} {}",c.core.0,c.core.1),c.image,egui::TextureOptions::LINEAR);
         LargeLayerPreviewTile{core:c.core,sample:c.sample,texture}
     }).collect();
-    *cache=Some(DenseViewportPreview{layer,size,data:data.clone(),region,group,tiles,bytes:update.bytes});
+    *cache=Some(DenseViewportPreview{layer,size,data:data.clone(),region,group,tiles,bytes:update.bytes,overview:None});
     cache.as_ref()
+}
+fn dense_overview_preview<'a>(cache:&'a mut Option<DenseViewportPreview>,layer:usize,size:[u32;2],
+    data:&FrameData,ctx:&egui::Context,budget:u64)->Option<&'a DenseViewportPreview>{
+    let dims=overview_dimensions(size,budget)?;
+    let bytes=u64::from(dims[0])*u64::from(dims[1])*4;
+    let same=cache.as_ref().is_some_and(|e|e.layer==layer&&e.size==size&&e.data==*data);
+    if same{
+        let entry=cache.as_mut()?;
+        if entry.overview.as_ref().is_some_and(|(old,_)|*old==dims){return Some(entry);}
+        let image=entry.group.overview(dims).ok()?;
+        let texture=ctx.load_texture("stick dense layer overview",image,egui::TextureOptions::LINEAR);
+        entry.tiles.clear();
+        entry.overview=Some((dims,texture));entry.bytes=bytes;
+        return Some(entry);
+    }
+    let group=raster_patch::BandedRasterGroup::prepare(&data.strokes,size[0],size[1])?;
+    group.validate_preview_source().ok()?;
+    let image=group.overview(dims).ok()?;
+    let texture=ctx.load_texture("stick dense layer overview",image,egui::TextureOptions::LINEAR);
+    *cache=Some(DenseViewportPreview{layer,size,data:data.clone(),region:(0,0,0,0),group,
+        tiles:Vec::new(),bytes,overview:Some((dims,texture))});
+    cache.as_ref()
+}
+fn paint_dense_overview(entry:&DenseViewportPreview,painter:&egui::Painter,opacity:f32,
+    to_screen:&impl Fn(egui::Pos2)->egui::Pos2){
+    let Some((_,texture))=&entry.overview else{return;};
+    let (w,h)=(entry.size[0] as f32,entry.size[1] as f32);
+    let mut mesh=egui::Mesh::with_texture(texture.id());
+    let tint=egui::Color32::from_white_alpha((opacity*255.).round() as u8);
+    for (x,y,u,v) in [(0.,0.,0.,0.),(w,0.,1.,0.),(w,h,1.,1.),(0.,h,0.,1.)]{
+        mesh.vertices.push(egui::epaint::Vertex{pos:to_screen(egui::pos2(x,y)),uv:egui::pos2(u,v),color:tint});
+    }
+    mesh.indices.extend_from_slice(&[0,1,2,0,2,3]);
+    painter.add(egui::Shape::mesh(mesh));
 }
 fn paint_large_layer_preview(tiles:&[LargeLayerPreviewTile],painter:&egui::Painter,opacity:f32,
     to_screen:&impl Fn(egui::Pos2)->egui::Pos2){
@@ -13282,6 +13328,17 @@ impl eframe::App for StickApp {
                                     paint_large_layer_preview(&entry.tiles,&paper_painter,l_op,&to_screen);
                                 }
                             }
+                            // When native viewport coverage exceeds the
+                            // texture budget, preserve group opacity with
+                            // a bounded full-layer overview instead.
+                            if !group_preview{
+                                if let Some(entry)=dense_overview_preview(&mut self.dense_viewport_preview_cache,
+                                    layer_index,large_size,&fd,ctx,LARGE_LAYER_PREVIEW_BYTES-large_preview_bytes){
+                                    large_preview_bytes+=entry.bytes;
+                                    used_dense_viewport=true;group_preview=true;
+                                    paint_dense_overview(entry,&paper_painter,l_op,&to_screen);
+                                }
+                            }
                         }
                     }
                     if !group_preview && !layer.is_guide && l_op < 1.0 && used_layer_previews.len() < preview_slots
@@ -14005,6 +14062,31 @@ mod tool_discovery_tests {
         for (layer,history) in app.project.layers.iter().skip(1).zip(&before){assert!(&layer.keyframes==history);}
         for layer in &mut app.project.layers{layer.is_reference=false;}
         assert!(app.wand_color_selection((127,128)).is_err());
+    }
+
+    #[test]
+    fn dense_overview_cache_transitions_and_budget(){
+        let size=[7680,4320];
+        assert_eq!(overview_dimensions(size,16*1024*1024),Some([1920,1080]));
+        assert_eq!(overview_dimensions(size,3*1024*1024),Some([960,540]));
+        assert!(overview_dimensions(size,1).is_none());
+        let ctx=egui::Context::default();
+        let mut p=tiny_skia::Pixmap::new(600,600).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(90,130,210,180));
+        let mut data=FrameData::default();
+        data.strokes.push(raster_patch::from_pixmap_tiled(&p,(260,270)).unwrap());
+        let mut cache=None;
+        let budget=3*1024*1024;
+        let first=dense_overview_preview(&mut cache,0,size,&data,&ctx,budget).unwrap();
+        let id=first.overview.as_ref().unwrap().1.clone();
+        assert_eq!(dense_overview_preview(&mut cache,0,size,&data,&ctx,budget).unwrap().overview.as_ref().unwrap().1.id(),id.id());
+        assert!(dense_overview_preview(&mut cache,0,size,&data,&ctx,1).is_none());
+        assert_eq!(cache.as_ref().unwrap().overview.as_ref().unwrap().1.id(),id.id());
+        let native=dense_viewport_preview(&mut cache,0,size,&data,(256,256,768,768),&ctx,budget).unwrap();
+        assert!(native.overview.is_none());assert_eq!(native.tiles.len(),4);
+        let overview=dense_overview_preview(&mut cache,0,size,&data,&ctx,budget).unwrap();
+        assert!(overview.tiles.is_empty());
+        assert_ne!(overview.overview.as_ref().unwrap().1.id(),id.id());
     }
 
     #[test]

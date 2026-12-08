@@ -409,6 +409,52 @@ impl BandedRasterGroup{
         chunks.sort_by_key(|c|(c.core.1,c.core.0));
         Ok(LargeRasterPreviewUpdate{chunks,removed,bytes})
     }
+    /// Compose at native resolution in bounded strips, then area-average
+    /// premultiplied pixels. Never downsample the individual strokes:
+    /// overlapping translucent marks must first resolve their group alpha.
+    pub(crate) fn overview(&self,size:[u32;2])->Result<egui::ColorImage,String>{
+        let [ow,oh]=size;
+        if ow==0||oh==0||ow>self.w||oh>self.h||ow>2048||oh>2048||
+            u64::from(ow)*u64::from(oh)*4>LARGE_PREVIEW_LAYER_BYTES||
+            self.w.div_ceil(ow)>32||self.h.div_ceil(oh)>32{
+            return Err("Invalid overview dimensions".into());
+        }
+        let mut output=Pixmap::new(ow,oh).ok_or("Could not allocate overview")?;
+        // Integer partition of the complete source, including odd edges.
+        // Each destination cell owns a nonempty rectangle; no dropped
+        // final rows or columns and no transparent padding at the edges.
+        let rows=(GROUP_BAND_HEIGHT/self.h.div_ceil(oh)).max(1);
+        let mut work=0;
+        for y in (0..oh).step_by(rows as usize){
+            let end=(y+rows).min(oh);
+            let top=y*self.h/oh;
+            let bottom=end*self.h/oh;
+            let strip=self.render_region((0,top,self.w,bottom),&mut work)?;
+            for dy in y..end{
+                let a=dy*self.h/oh-top;
+                let b=(dy+1)*self.h/oh-top;
+                for dx in 0..ow{
+                    let l=dx*self.w/ow;
+                    let r=(dx+1)*self.w/ow;
+                    let count=(r-l)*(b-a);
+                    let mut sum=[0u32;4];
+                    for sy in a..b{
+                        let start=((sy*self.w+l)*4) as usize;
+                        let stop=((sy*self.w+r)*4) as usize;
+                        for p in strip.data()[start..stop].chunks_exact(4){
+                            for c in 0..4{sum[c]+=u32::from(p[c]);}
+                        }
+                    }
+                    let i=((dy*ow+dx)*4) as usize;
+                    for (channel,value) in output.data_mut()[i..i+4].iter_mut().zip(sum){
+                        *channel=((value+count/2)/count) as u8;
+                    }
+                }
+            }
+        }
+        Ok(pixmap_region_image(&output,(0,0,ow,oh)))
+    }
+
     /// Failure may leave a partially composed destination. The caller
     /// must discard that entire frame and restart using the legacy path.
     pub(crate) fn composite(&self,dst:&mut Pixmap,opacity:f32)->Result<(),&'static str>{
@@ -1857,6 +1903,63 @@ mod tests {
         assert!(reference.render_rows(0,259).is_err());
         reference.work=REFERENCE_RENDER_WORK;
         assert!(reference.render_rows(254,256).is_err());
+    }
+
+    #[test]
+    fn dense_overview_matches_native_premultiplied_area_average(){
+        let (w,h)=(517,519);
+        let mut p=Pixmap::new(321,311).unwrap();
+        for (i,px) in p.data_mut().chunks_exact_mut(4).enumerate(){
+            let a=(i%256) as u8;
+            px.copy_from_slice(&[a/2,a/3,a/4,a]);
+        }
+        let mut a=from_pixmap_tiled(&p,(5,7)).unwrap();a.opacity=0.63;
+        let mut b=from_pixmap_tiled(&p,(196,208)).unwrap();b.opacity=0.77;
+        let strokes=[a,b];
+        let group=BandedRasterGroup::prepare(&strokes,w,h).unwrap();
+        group.validate_preview_source().unwrap();
+        let mut native=Pixmap::new(w,h).unwrap();
+        for s in &strokes{render(&mut native,s,Transform::identity());}
+        let (ow,oh)=(130,130);
+        let mut expected=Pixmap::new(ow,oh).unwrap();
+        for y in 0..oh{for x in 0..ow{
+            let (l,t,r,b)=(x*w/ow,y*h/oh,(x+1)*w/ow,(y+1)*h/oh);
+            let mut sum=[0u32;4];
+            for sy in t..b{for sx in l..r{
+                let i=((sy*w+sx)*4) as usize;
+                for (s,&v) in sum.iter_mut().zip(&native.data()[i..i+4]){*s+=u32::from(v);}
+            }}
+            let n=(r-l)*(b-t);
+            let i=((y*ow+x)*4) as usize;
+            for (v,s) in expected.data_mut()[i..i+4].iter_mut().zip(sum){*v=((s+n/2)/n) as u8;}
+        }}
+        let image=group.overview([ow,oh]).unwrap();
+        assert_eq!(image.pixels,pixmap_region_image(&expected,(0,0,ow,oh)).pixels);
+        assert!(group.overview([0,oh]).is_err());
+        assert!(group.overview([1,1]).is_err());
+    }
+
+    #[test]
+    #[ignore = "run explicitly with --release --ignored --nocapture"]
+    fn raster_perf_dense_overview_8k(){
+        use std::{hint::black_box,time::Instant};
+        let (w,h)=(7680,4320);
+        let mut p=Pixmap::new(1920,1080).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(90,130,210,180));
+        let mut history=Vec::new();
+        for y in 0..4{for x in 0..4{
+            history.push(from_pixmap_tiled(&p,(x*1920,y*1080)).unwrap());
+        }}
+        let group=BandedRasterGroup::prepare(&history,w,h).unwrap();
+        group.validate_preview_source().unwrap();
+        let t=Instant::now();
+        let overview=group.overview([1920,1080]).unwrap();
+        let elapsed=t.elapsed();
+        let expected=pixmap_region_image(&p,(0,0,1920,1080));
+        assert_eq!(overview.pixels,expected.pixels);
+        black_box(&overview);
+        eprintln!("raster_perf dense overview 8K: {:.3}ms planned texture {} bytes native {} bytes max strip {} bytes",
+            elapsed.as_secs_f64()*1000.,overview.pixels.len()*4,u64::from(w)*u64::from(h)*4,u64::from(w)*256*4);
     }
 
     #[test]
