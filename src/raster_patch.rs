@@ -832,9 +832,10 @@ impl DisplacementPreviewCache{
     fn render_large(&mut self,context:(usize,usize),history:&[Stroke],gesture:&Stroke,w:u32,h:u32,
         mask:Option<&SelectionMask>,settings:crate::custom_brush::SmudgeSettings)
         ->Result<(&mut LargeDisplacementEntry,LargeRasterPreviewUpdate),String>{
-        // Use exactly the sparse authoritative commit baseline; retain the
-        // existing small dense path and do not broaden it by approximation.
-        if w==0||h==0||w>SPARSE_SIDE||h>SPARSE_SIDE||u64::from(w)*u64::from(h)<=DISPLACE_PIXELS||
+        // Match the authoritative commit baseline at every resolution.
+        // Medium canvases import the dense baseline once, then use chunks.
+        let cells=u64::from(w)*u64::from(h);
+        if w==0||h==0||w>SPARSE_SIDE||h>SPARSE_SIDE||cells<=LIVE_DISPLACE_PIXELS||
             gesture.points.len()>256||history.len()>32||!IncrementalRasterLayer::accepts(history)||
             history.iter().fold(0usize,|n,s|n.saturating_add(s.brush_texture_id.as_ref().map_or(0,|id|id.len())))>2*1024*1024{
             return Err("Large displacement preview exceeds canvas or history budget".into());
@@ -849,7 +850,17 @@ impl DisplacementPreviewCache{
         let (mut entry,start)=if let Some(e)=candidate{
             let start=e.gesture.points.len().saturating_sub(1);(e,start)
         }else{
-            let image=sparse_replacement_baseline(history,w,h)?;
+            let image=if cells<=DISPLACE_PIXELS{
+                // Bound legacy decode before allocating a dense baseline.
+                let mut pixels=0u64;
+                for s in history{
+                    pixels=pixels.saturating_add(preview_patch_pixels(s).ok_or("Unsupported live raster patch")?);
+                }
+                if pixels>DISPLACE_PIXELS{return Err("Medium displacement preview exceeds decode budget".into());}
+                let dense=replacement_baseline(history,w,h)?;
+                let mut image=TileImage::from_pixmap(&dense)?;
+                image.acknowledge();image
+            }else{sparse_replacement_baseline(history,w,h)?};
             (LargeDisplacementEntry{context,history:history.to_vec(),gesture:gesture.clone(),
                 mask:mask.cloned(),settings,image,work:0,scratch:Vec::new(),plan:Vec::new(),textures:Vec::new(),
                 #[cfg(test)] reused_segments:0},0)
@@ -867,7 +878,7 @@ impl DisplacementPreviewCache{
         gesture:&Stroke,w:u32,h:u32,mask:Option<&SelectionMask>,
         settings:crate::custom_brush::SmudgeSettings)->Option<DisplacementDisplay>{
         if self.blocked{return None;}
-        if u64::from(w)*u64::from(h)<=DISPLACE_PIXELS{
+        if u64::from(w)*u64::from(h)<=LIVE_DISPLACE_PIXELS{
             self.large=None;
             return self.texture(ctx,context,history,gesture,w,h,mask,settings).map(DisplacementDisplay::Dense);
         }
@@ -1262,7 +1273,11 @@ mod tests {
     fn large_displacement_preview_matches_sparse_commit_and_reuses_segments(){
         let (w,h)=(7680,4320);
         let mut src=Pixmap::new(12,8).unwrap();
-        src.fill(tiny_skia::Color::from_rgba8(120,80,200,180));
+        // A solid interior can legitimately produce no displacement.
+        // Use a nonuniform premultiplied field so this fixture tests change.
+        for (i,p) in src.data_mut().chunks_exact_mut(4).enumerate(){
+            p.copy_from_slice(&[(i%12*12) as u8,40,90,180]);
+        }
         let history=vec![from_pixmap_tiled(&src,(249,252)).unwrap(),from_pixmap_tiled(&src,(7000,4000)).unwrap()];
         let mut gesture=history[0].clone();gesture.base_width=8.;
         let pt=|x|StrokePoint{pen:None,x,y:255.5,pressure:1.};
@@ -1286,6 +1301,116 @@ mod tests {
         assert!(update.chunks.is_empty()&&update.removed.is_empty());
         cache.clear();assert!(cache.large.is_none());
     }
+    #[test]
+    fn displacement_chunk_display_preserves_handles_selection_and_recovers_after_clear(){
+        use crate::pixel_selection::EditMode;
+        let ctx=egui::Context::default();
+        let (w,h)=(7680,4320);
+        let mut src=Pixmap::new(12,8).unwrap();
+        for (i,p) in src.data_mut().chunks_exact_mut(4).enumerate(){
+            p.copy_from_slice(&[(i%12*12) as u8,40,90,180]);
+        }
+        let history=vec![from_pixmap_tiled(&src,(249,252)).unwrap(),from_pixmap_tiled(&src,(7000,4000)).unwrap()];
+        let mut gesture=history[0].clone();gesture.base_width=8.;
+        let pt=|x|StrokePoint{pen:None,x,y:255.5,pressure:1.};
+        gesture.points=vec![pt(253.5),pt(255.5)];
+        let settings=crate::custom_brush::SmudgeSettings{pickup:1.,mix:1.,..Default::default()};
+        let mut mask=SelectionMask::empty(w,h).unwrap();
+        assert!(mask.edit_polygon(&[(240.,245.),(258.,245.),(258.,270.),(240.,270.)],EditMode::Replace));
+        let mut cache=DisplacementPreviewCache::default();
+        let Some(DisplacementDisplay::Chunks(first))=cache.display(&ctx,(0,1),&history,&gesture,w,h,Some(&mask),settings) else{panic!("Expected chunk contact");};
+        let distant=first.iter().find(|t|t.core.0>6000).unwrap().texture.clone();
+        gesture.points.push(pt(257.5));
+        let Some(DisplacementDisplay::Chunks(next))=cache.display(&ctx,(0,1),&history,&gesture,w,h,Some(&mask),settings) else{panic!("Expected resumed contact");};
+        assert_eq!(next.iter().find(|t|t.core.0>6000).unwrap().texture.id(),distant.id());
+        for t in &first{
+            if let Some(n)=next.iter().find(|n|n.core==t.core){assert_eq!(n.texture.id(),t.texture.id());}
+        }
+        let baseline=sparse_replacement_baseline(&history,w,h).unwrap();
+        let entry=cache.large.as_ref().unwrap();
+        assert_eq!(entry.reused_segments,1);
+        let result=displace_composited_strokes(&history,&[gesture.clone()],w,h,Some(&mask),settings).unwrap().unwrap();
+        let expected=sparse_replacement_baseline(&result,w,h).unwrap();
+        for y in 245..270{for x in 240..270{
+            assert_eq!(entry.image.pixel_xy(x,y),expected.pixel_xy(x,y));
+            if !mask.contains(x,y){assert_eq!(entry.image.pixel_xy(x,y),baseline.pixel_xy(x,y));}
+        }}
+        // Context reset must not reuse textures from the preceding contact.
+        let Some(DisplacementDisplay::Chunks(reset))=cache.display(&ctx,(1,1),&history,&gesture,w,h,Some(&mask),settings) else{panic!("Expected reset contact");};
+        assert_ne!(reset.iter().find(|t|t.core.0>6000).unwrap().texture.id(),distant.id());
+        gesture.points.push(pt(-1.));
+        assert!(cache.display(&ctx,(1,1),&history,&gesture,w,h,Some(&mask),settings).is_none());
+        assert!(cache.blocked&&cache.large.is_none());
+        gesture.points.pop();
+        assert!(cache.display(&ctx,(1,1),&history,&gesture,w,h,Some(&mask),settings).is_none());
+        cache.clear();
+        assert!(cache.display(&ctx,(1,1),&history,&gesture,w,h,Some(&mask),settings).is_some());
+    }
+
+    #[test]
+    fn medium_displacement_chunks_match_dense_commit_and_noop(){
+        let (w,h)=(1920,1440);
+        let mut src=Pixmap::new(12,8).unwrap();
+        for (i,p) in src.data_mut().chunks_exact_mut(4).enumerate(){
+            p.copy_from_slice(&[(i%12*12) as u8,40,90,180]);
+        }
+        let history=vec![from_pixmap_tiled(&src,(249,252)).unwrap()];
+        let mut gesture=history[0].clone();gesture.base_width=8.;
+        let pt=|x|StrokePoint{pen:None,x,y:255.5,pressure:1.};
+        gesture.points=vec![pt(253.5),pt(253.5)];
+        let settings=crate::custom_brush::SmudgeSettings{pickup:1.,mix:1.,..Default::default()};
+        let mut cache=DisplacementPreviewCache::default();
+        let ctx=egui::Context::default();
+        assert!(matches!(cache.display(&ctx,(0,1),&history,&gesture,w,h,None,settings),Some(DisplacementDisplay::Chunks(_))));
+        assert!(displace_composited_strokes(&history,&[gesture.clone()],w,h,None,settings).unwrap().is_none());
+        let baseline=replacement_baseline(&history,w,h).unwrap();
+        assert_eq!(cache.large.as_ref().unwrap().image.to_pixmap().unwrap().data(),baseline.data());
+        gesture.points.push(pt(255.5));
+        assert!(matches!(cache.display(&ctx,(0,1),&history,&gesture,w,h,None,settings),Some(DisplacementDisplay::Chunks(_))));
+        let result=displace_composited_strokes(&history,&[gesture],w,h,None,settings).unwrap().unwrap();
+        let expected=replacement_baseline(&result,w,h).unwrap();
+        assert_eq!(cache.large.as_ref().unwrap().image.to_pixmap().unwrap().data(),expected.data());
+    }
+
+    #[test]
+    #[ignore = "run explicitly with --release --ignored --nocapture"]
+    fn raster_perf_live_displacement_8k(){
+        use std::{hint::black_box,time::Instant};
+        let (w,h)=(7680,4320);
+        let mut src=Pixmap::new(384,64).unwrap();
+        for (i,p) in src.data_mut().chunks_exact_mut(4).enumerate(){
+            p.copy_from_slice(&[((i%384)%16*10) as u8,30,90,180]);
+        }
+        let history=vec![from_pixmap_tiled(&src,(100,100)).unwrap(),from_pixmap_tiled(&src,(7000,4000)).unwrap()];
+        let mut gesture=history[0].clone();gesture.base_width=12.;
+        gesture.points=(0..=96).map(|i|StrokePoint{pen:None,x:104.+i as f32*3.,y:128.,pressure:1.}).collect();
+        let settings=crate::custom_brush::SmudgeSettings{pickup:1.,mix:1.,..Default::default()};
+        let mut prefix=gesture.clone();prefix.points.truncate(48);
+        for _ in 0..3{
+            let mut cache=DisplacementPreviewCache::default();
+            let t=Instant::now();
+            let (_,initial)=cache.render_large((0,1),&history,&prefix,w,h,None,settings).unwrap();
+            let first=t.elapsed();
+            let t=Instant::now();
+            let (entry,update)=cache.render_large((0,1),&history,&gesture,w,h,None,settings).unwrap();
+            let append=t.elapsed();
+            let t=Instant::now();
+            let result=displace_composited_strokes(&history,&[gesture.clone()],w,h,None,settings).unwrap().unwrap();
+            let commit=t.elapsed();
+            let expected=sparse_replacement_baseline(&result,w,h).unwrap();
+            let (plan,_)=large_preview_plan(&expected,LARGE_PREVIEW_LAYER_BYTES).unwrap();
+            assert_eq!(entry.plan,plan);
+            for (_,sample) in plan{
+                assert_eq!(entry.image.region_pixmap(sample).unwrap().data(),expected.region_pixmap(sample).unwrap().data());
+            }
+            let upload=update.chunks.iter().map(|c|c.image.pixels.len() as u64*4).sum::<u64>();
+            black_box(&update);
+            eprintln!("raster_perf live displacement 8K: first {:.3}ms append {:.3}ms commit {:.3}ms resident {} bytes partial upload {} bytes initial chunks {} bytes",
+                first.as_secs_f64()*1000.,append.as_secs_f64()*1000.,commit.as_secs_f64()*1000.,
+                entry.image.logical_payload_bytes(),upload,initial.bytes);
+        }
+    }
+
     #[test]
     fn large_chunk_replacement_removes_empty_cores_and_updates_aprons(){
         let mut image=TileImage::with_cell_budget(7680,4320,DISPLACE_PIXELS).unwrap();
