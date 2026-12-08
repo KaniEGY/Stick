@@ -296,15 +296,76 @@ impl PixelSelection {
         Ok(())
     }
 
+    /// Build a native-resolution mask from bounded full-width strips.
+    /// The second pass includes one row on both sides so smart edges are
+    /// identical across strip boundaries. No published state until success.
+    pub(crate) fn select_banded_color(&mut self,seed:(u32,u32),tolerance:u8,
+        connected:bool,correct_composite:bool,
+        mut render:impl FnMut(u32,u32)->Result<tiny_skia::Pixmap,String>)->Result<(),String>{
+        const BAND:u32=256;
+        let start=self.index(seed.0,seed.1).ok_or("Invalid banded seed")?;
+        let w=self.width as usize;let h=self.height as usize;
+        let sample=render(seed.1,seed.1+1)?;
+        if (sample.width(),sample.height())!=(self.width,1){return Err("Invalid reference sample dimensions".into());}
+        let x=seed.0 as usize*4;
+        let reference=straight_rgba(&sample.data()[x..x+4]);
+        drop(sample);
+        let mut core=PackedMask::new(self.selected.len()).ok_or("Could not allocate banded mask")?;
+        for top in (0..self.height).step_by(BAND as usize){
+            let bottom=(top+BAND).min(self.height);
+            let band=render(top,bottom)?;
+            if (band.width(),band.height())!=(self.width,bottom-top){return Err("Invalid reference band dimensions".into());}
+            for (i,pixel) in band.data().chunks_exact(4).enumerate(){
+                if color_matches(reference,straight_rgba(pixel),tolerance){core.set(top as usize*w+i,true);}
+            }
+        }
+        if connected{
+            return self.select_bounded_connected(start,|i|Ok(core.get(i)));
+        }
+        let mut edges=Vec::new();
+        if reference[3]!=0{
+            for top in (0..self.height).step_by(BAND as usize){
+                let bottom=(top+BAND).min(self.height);
+                let a=top.saturating_sub(1);let b=(bottom+1).min(self.height);
+                let band=render(a,b)?;
+                if (band.width(),band.height())!=(self.width,b-a){return Err("Invalid padded reference band".into());}
+                let sample=|i:usize|{let offset=(i-a as usize*w)*4;straight_rgba(&band.data()[offset..offset+4])};
+                for y in top as usize..bottom as usize{
+                    for x in 0..w{
+                        let i=y*w+x;
+                        if core.get(i)||band.data()[(i-a as usize*w)*4+3]==0{continue;}
+                        let (x0,x1)=(x.saturating_sub(1),(x+1).min(w-1));
+                        let (y0,y1)=(y.saturating_sub(1),(y+1).min(h-1));
+                        if !(y0..=y1).any(|yy|(x0..=x1).any(|xx|core.get(yy*w+xx))){continue;}
+                        if let Some(edge)=smart_edge_at(i,w,x0,x1,y0,y1,&core,reference,tolerance,correct_composite,sample){
+                            if edges.len()>=MAX_SMART_EDGES{return Err("Banded smart edge budget exceeded".into());}
+                            edges.try_reserve(1).map_err(|_|"Could not allocate banded smart edge")?;
+                            edges.push(edge);
+                        }
+                    }
+                }
+            }
+        }
+        for edge in &edges{core.set(edge.index,true);}
+        self.selected=core;self.smart_edges=edges;
+        Ok(())
+    }
+
     /// Four-connected flood on sparse input with bounded pending queue and
     /// work. Failure leaves the old selection unchanged.
     pub(crate) fn select_sparse_connected_color(&mut self,image:&crate::raster_tiles::RgbaTiles,
         seed:(u32,u32),tolerance:u8)->Result<(),String>{
-        const MAX_FLOOD_SAMPLES:usize=1024*1024;
-        const MAX_QUEUE:usize=65_536;
         if (self.width,self.height)!=(image.width(),image.height()){return Err("Sparse reference dimensions differ".into());}
         let start=self.index(seed.0,seed.1).ok_or("Invalid flood seed")?;
         let reference=straight_rgba(&image.pixel(start).ok_or("Invalid flood sample")?);
+        self.select_bounded_connected(start,|i|{
+            let pixel=image.pixel(i).ok_or("Invalid flood sample")?;
+            Ok(color_matches(reference,straight_rgba(&pixel),tolerance))
+        })
+    }
+    fn select_bounded_connected(&mut self,start:usize,mut matches:impl FnMut(usize)->Result<bool,String>)->Result<(),String>{
+        const MAX_FLOOD_SAMPLES:usize=1024*1024;
+        const MAX_QUEUE:usize=65_536;
         let mut selected=PackedMask::new(self.selected.len()).ok_or("Could not allocate flood mask")?;
         let mut visited=PackedMask::new(self.selected.len()).ok_or("Could not allocate flood visited mask")?;
         let mut queue=std::collections::VecDeque::new();
@@ -315,8 +376,7 @@ impl PixelSelection {
         while let Some(i)=queue.pop_front(){
             work+=1;
             if work>MAX_FLOOD_SAMPLES{return Err("Sparse flood exceeds sample budget".into());}
-            let pixel=image.pixel(i).ok_or("Invalid flood sample")?;
-            if !color_matches(reference,straight_rgba(&pixel),tolerance){continue;}
+            if !matches(i)?{continue;}
             selected.set(i,true);
             let x=i%w;let y=i/w;
             for next in [(x>0).then(||i-1),(x+1<w).then(||i+1),(y>0).then(||i-w),(y+1<h).then(||i+w)].into_iter().flatten(){

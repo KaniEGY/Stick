@@ -321,6 +321,12 @@ impl BandedRasterGroup{
         let (l,t,r,b)=bounds;
         if l>=r||t>=b||r>self.w||b>self.h{return Err("Invalid group preview region");}
         let mut out=Pixmap::new(r-l,b-t).ok_or("Could not allocate group preview region")?;
+        self.draw_region(&mut out,bounds,work,GROUP_DECODE_WORK)?;
+        Ok(out)
+    }
+    fn draw_region(&self,out:&mut Pixmap,bounds:DirtyBounds,work:&mut u64,limit:u64)->Result<(),&'static str>{
+        let (l,t,r,b)=bounds;
+        if l>=r||t>=b||r>self.w||b>self.h||(out.width(),out.height())!=(r-l,b-t){return Err("Invalid group destination region");}
         for patch in &self.patches{
             if !rects_intersect(bounds,(patch.x,patch.y,patch.x+patch.w,patch.y+patch.h)){continue;}
             let paint=PixmapPaint{opacity:patch.opacity,quality:FilterQuality::Bilinear,..Default::default()};
@@ -328,7 +334,7 @@ impl BandedRasterGroup{
                 GroupSource::Png(img)=>{
                     let cells=u64::from(r.min(patch.x+patch.w)-l.max(patch.x))*u64::from(b.min(patch.y+patch.h)-t.max(patch.y));
                     *work=work.saturating_add(cells);
-                    if *work>GROUP_DECODE_WORK{return Err("Viewport replay exceeds work budget");}
+                    if *work>limit{return Err("Regional replay exceeds work budget");}
                     out.draw_pixmap(0,0,img.as_ref(),&paint,Transform::from_translate(patch.x as f32-l as f32,patch.y as f32-t as f32),None);
                 }
                 GroupSource::Tiled{bytes,records}=>{
@@ -337,14 +343,14 @@ impl BandedRasterGroup{
                         if y>=b{break;}
                         if !rects_intersect(bounds,(x,y,x+record.w,y+record.h)){continue;}
                         *work=work.saturating_add(u64::from(record.w)*u64::from(record.h));
-                        if *work>GROUP_DECODE_WORK{return Err("Viewport replay exceeds work budget");}
+                        if *work>limit{return Err("Regional replay exceeds work budget");}
                         let tile=decode_tile_record(bytes,record)?;
                         out.draw_pixmap(0,0,tile.as_ref(),&paint,Transform::from_translate(x as f32-l as f32,y as f32-t as f32),None);
                     }
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
     // Render a snapped viewport once and split its bounded image into
     // disjoint cores with neighboring samples. No full-canvas allocation.
@@ -410,6 +416,73 @@ impl BandedRasterGroup{
             }
         }
         Ok(())
+    }
+}
+
+// Read-only dense reference strips. Reuse the validated compressed group
+// index; never allocate a full RGBA canvas. Aggregate budgets apply across
+// every layer and across both selection passes, not per band.
+const REFERENCE_RENDER_WORK:u64=256*1024*1024;
+struct ReferenceGroup{group:BandedRasterGroup,opacity:f32,background:Option<[u8;4]>}
+pub(crate) struct BandedColorReference{
+    w:u32,h:u32,background:Option<[u8;4]>,layers:Vec<ReferenceGroup>,work:u64,
+}
+impl BandedColorReference{
+    pub(crate) fn prepare<'a>(layers:impl IntoIterator<Item=(&'a [Stroke],f32,Option<[u8;4]>)>,
+        w:u32,h:u32,background:Option<[u8;4]>)->Result<Self,String>{
+        if w==0||h==0||w>8192||h>8192{return Err("Invalid banded reference dimensions".into());}
+        let mut result=Self{w,h,background,layers:Vec::new(),work:0};
+        let (mut count,mut encoded,mut records,mut png_cells,mut validation)=(0usize,0usize,0usize,0u64,0u64);
+        for (strokes,opacity,background) in layers{
+            if !opacity.is_finite()||!(0.0..=1.0).contains(&opacity){return Err("Invalid banded reference opacity".into());}
+            if opacity==0.||(strokes.is_empty()&&background.is_none()){continue;}
+            count=count.saturating_add(strokes.len());
+            for s in strokes{encoded=encoded.saturating_add(s.brush_texture_id.as_ref().map_or(0,|id|id.len()));}
+            if count>2048||encoded>GROUP_ENCODED_LIMIT||result.layers.len()>=32{return Err("Banded reference source budget exceeded".into());}
+            let group=BandedRasterGroup::prepare(strokes,w,h).ok_or("Unsupported or oversized banded raster reference")?;
+            for patch in &group.patches{
+                match &patch.source{
+                    GroupSource::Png(img)=>png_cells=png_cells.saturating_add(u64::from(img.width())*u64::from(img.height())),
+                    GroupSource::Tiled{records:rs,..}=>{
+                        records=records.saturating_add(rs.len());
+                        for rec in rs{validation=validation.saturating_add(u64::from(rec.w)*u64::from(rec.h));}
+                    }
+                }
+            }
+            if records>16384||png_cells>4*1024*1024||validation>GROUP_DECODE_WORK{return Err("Banded reference index budget exceeded".into());}
+            group.validate_preview_source()?;
+            result.layers.push(ReferenceGroup{group,opacity,background});
+        }
+        Ok(result)
+    }
+    pub(crate) fn render_rows(&mut self,top:u32,bottom:u32)->Result<Pixmap,String>{
+        if top>=bottom||bottom>self.h||bottom-top>258{return Err("Invalid reference strip".into());}
+        let bounds=(0,top,self.w,bottom);
+        let mut out=Pixmap::new(self.w,bottom-top).ok_or("Could not allocate reference strip")?;
+        if let Some(c)=self.background{out.fill(tiny_skia::Color::from_rgba8(c[0],c[1],c[2],c[3]));}
+        let cells=u64::from(self.w)*u64::from(bottom-top);
+        for layer in &self.layers{
+            // Opaque layers draw directly, exactly as the full exporter.
+            // Applying a second source-over to an opaque group could round
+            // differently where earlier layers are already painted.
+            let mut scratch=if layer.opacity<1.{Some(Pixmap::new(self.w,bottom-top).ok_or("Could not allocate reference group strip")?)}else{None};
+            let dst=scratch.as_mut().unwrap_or(&mut out);
+            if let Some(c)=layer.background{
+                self.work=self.work.saturating_add(cells);
+                if self.work>REFERENCE_RENDER_WORK{return Err("Banded reference work budget exceeded".into());}
+                let rect=tiny_skia::Rect::from_xywh(0.,0.,self.w as f32,(bottom-top) as f32).ok_or("Invalid reference background")?;
+                let mut paint=tiny_skia::Paint::default();
+                paint.set_color_rgba8(c[0],c[1],c[2],c[3]);
+                dst.fill_rect(rect,&paint,Transform::identity(),None);
+            }
+            layer.group.draw_region(dst,bounds,&mut self.work,REFERENCE_RENDER_WORK)?;
+            if let Some(group)=scratch{
+                self.work=self.work.saturating_add(cells);
+                if self.work>REFERENCE_RENDER_WORK{return Err("Banded reference work budget exceeded".into());}
+                out.draw_pixmap(0,0,group.as_ref(),&PixmapPaint{opacity:layer.opacity,..Default::default()},Transform::identity(),None);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -706,6 +779,10 @@ pub(crate) fn bucket_from_sparse_reference(image:TileImage,seed:(u32,u32),
         if !region.intersect_geometry(mask){return Err("Sparse fill selection dimensions differ".into());}
     }
     drop(image);
+    sparse_paint_selection(&region,w,h,color)
+}
+pub(crate) fn sparse_paint_selection(region:&SelectionMask,w:u32,h:u32,color:[u8;4])->Result<Vec<Stroke>,String>{
+    if color[3]==0||region.count()==0{return Ok(Vec::new());}
     let mut paint=TileImage::with_cell_budget(w,h,DISPLACE_PIXELS)?;
     region.visit_paint_pixels(color,|i,p|{paint.replace(i,p)?;Ok(())})?;
     encode_sparse_replacement(&paint)
@@ -1713,6 +1790,43 @@ mod tests {
         history.pop();
         assert!(cache.append(&history).unwrap().is_empty());
     }
+    #[test]
+    fn banded_reference_matches_dense_stack_and_selection_at_strip_edges(){
+        let (w,h)=(129,519);
+        let mut p=Pixmap::new(3,5).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(255,0,0,255));
+        // Fringe on the other side of row 256 and disconnected island.
+        p.data_mut()[6*4..7*4].copy_from_slice(&[128,0,127,255]);
+        let a=vec![from_pixmap_tiled(&p,(63,254)).unwrap(),from_pixmap_tiled(&p,(63,510)).unwrap()];
+        let mut q=Pixmap::new(3,3).unwrap();q.fill(tiny_skia::Color::from_rgba8(0,0,255,170));
+        let b=vec![from_pixmap(&q,(64,255)).unwrap()];
+        let bg=[0,0,255,255];
+        let layers=[(a.as_slice(),1.,None),(b.as_slice(),0.6,Some([0,0,255,32]))];
+        let mut reference=BandedColorReference::prepare(layers,w,h,Some(bg)).unwrap();
+        let mut full=Pixmap::new(w,h).unwrap();full.fill(tiny_skia::Color::from_rgba8(0,0,255,255));
+        for s in &a{render(&mut full,s,Transform::identity());}
+        let mut group=Pixmap::new(w,h).unwrap();group.fill(tiny_skia::Color::from_rgba8(0,0,255,32));
+        for s in &b{render(&mut group,s,Transform::identity());}
+        full.draw_pixmap(0,0,group.as_ref(),&PixmapPaint{opacity:0.6,..Default::default()},Transform::identity(),None);
+        for top in (0..h).step_by(256){
+            let bottom=(top+256).min(h);
+            let strip=reference.render_rows(top,bottom).unwrap();
+            assert_eq!(strip.data(),&full.data()[(top*w*4) as usize..(bottom*w*4) as usize]);
+        }
+        let seed=(63,254);
+        let mut expected=SelectionMask::empty(w,h).unwrap();
+        assert!(expected.select_smart_color(full.data(),seed,0,true));
+        let mut actual=SelectionMask::empty(w,h).unwrap();
+        actual.select_banded_color(seed,0,false,true,|a,b|reference.render_rows(a,b)).unwrap();
+        assert!(actual==expected);
+        assert!(expected.select_connected_color(full.data(),seed,0));
+        actual.select_banded_color(seed,0,true,false,|a,b|reference.render_rows(a,b)).unwrap();
+        assert!(actual==expected);
+        assert!(reference.render_rows(0,259).is_err());
+        reference.work=REFERENCE_RENDER_WORK;
+        assert!(reference.render_rows(254,256).is_err());
+    }
+
     #[test]
     fn dense_viewport_chunks_match_full_group_and_validate_offscreen_records(){
         let (w,h)=(7680,4320);

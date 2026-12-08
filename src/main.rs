@@ -3827,6 +3827,33 @@ impl StickApp {
         }
         raster_patch::sparse_reference_composite(frames,self.project.width,self.project.height)
     }
+    fn banded_color_reference(&self,source:ColorReferenceSource)->Result<raster_patch::BandedColorReference,String>{
+        self.validate_color_reference(source)?;
+        let mut frames=Vec::new();
+        for (i,layer) in self.project.layers.iter().enumerate().rev(){
+            if !source.includes(i,self.active_layer_idx,layer){continue;}
+            if layer.effect!=LayerEffectPreset::None{return Err("Banded color reference does not support layer effects".into());}
+            let frame=layer.keyframes.iter().filter(|(k,_)|**k<=self.current_frame).max_by_key(|(k,_)|**k).map(|(_,f)|f);
+            if frame.is_some_and(|f|!f.media_items.is_empty()||!f.text_items.is_empty()||!f.symbol_instances.is_empty()||f.motion_tween||f.tween_mode!=TweenMode::None){
+                return Err("Banded color reference requires raster-only content without tweening".into());
+            }
+            let strokes=frame.map_or(&[][..],|f|f.strokes.as_slice());
+            if strokes.is_empty()&&layer.background.is_none(){continue;}
+            if frames.len()>=32{return Err("Banded reference layer budget exceeded".into());}
+            let alpha=if layer.opacity.is_finite(){layer.opacity.clamp(0.,1.)}else{1.};
+            frames.push((strokes,alpha,layer.background));
+        }
+        let mut background=self.project.background_color;background[3]=255;
+        raster_patch::BandedColorReference::prepare(frames,self.project.width,self.project.height,
+            (!self.project.background_transparent).then_some(background))
+    }
+    fn banded_color_selection(&self,source:ColorReferenceSource,seed:(u32,u32),tolerance:u8,
+        connected:bool,correct_composite:bool)->Result<pixel_selection::PixelSelection,String>{
+        let mut image=self.banded_color_reference(source)?;
+        let mut mask=pixel_selection::PixelSelection::empty(self.project.width,self.project.height).ok_or("Could not allocate banded selection")?;
+        mask.select_banded_color(seed,tolerance,connected,correct_composite,|a,b|image.render_rows(a,b))?;
+        Ok(mask)
+    }
     fn wand_color_selection(&self,seed:(u32,u32))->Result<pixel_selection::PixelSelection,String>{
         let (w,h)=(self.project.width,self.project.height);
         let source=self.wand_reference_source;
@@ -3838,8 +3865,10 @@ impl StickApp {
             && !self.project.layers.iter().take(self.active_layer_idx)
                 .any(|l|ColorReferenceSource::Visible.includes(0,0,l));
         if !pixel_selection::PixelSelection::supports_dense(w,h){
-            let image=self.sparse_color_reference(source)?;
-            return raster_patch::smart_selection_from_sparse_reference(&image,seed,self.smart_selection_tolerance,correct_composite);
+            return match self.sparse_color_reference(source){
+                Ok(image)=>raster_patch::smart_selection_from_sparse_reference(&image,seed,self.smart_selection_tolerance,correct_composite),
+                Err(_)=>self.banded_color_selection(source,seed,self.smart_selection_tolerance,false,correct_composite),
+            };
         }
         let image=self.dense_color_reference(source)?;
         let mut mask=pixel_selection::PixelSelection::empty(w,h).ok_or("Could not allocate color selection")?;
@@ -3859,8 +3888,16 @@ impl StickApp {
         let seed=(seed.x.floor() as u32,seed.y.floor() as u32);
         let result=(||->Result<Vec<Stroke>,String>{
             if !pixel_selection::PixelSelection::supports_dense(w,h){
-                return raster_patch::bucket_from_sparse_reference(self.sparse_color_reference(source)?,
-                    seed,self.pixel_selection.as_ref(),self.brush_color);
+                return match self.sparse_color_reference(source){
+                    Ok(image)=>raster_patch::bucket_from_sparse_reference(image,seed,self.pixel_selection.as_ref(),self.brush_color),
+                    Err(_)=>{
+                        let mut region=self.banded_color_selection(source,seed,12,true,false)?;
+                        if let Some(mask)=self.pixel_selection.as_ref(){
+                            if !region.intersect_geometry(mask){return Err("Fill selection dimensions differ".into());}
+                        }
+                        raster_patch::sparse_paint_selection(&region,w,h,self.brush_color)
+                    }
+                };
             }
             let mut region=pixel_selection::PixelSelection::empty(w,h).ok_or("Canvas too large for raster fill")?;
             let image=self.dense_color_reference(source)?;
@@ -13901,6 +13938,31 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tool_discovery_tests {
     use super::*;
+
+    #[test]
+    fn large_banded_reference_accepts_opaque_background_without_editing_reference(){
+        let mut app=StickApp::new(&egui::Context::default());
+        app.project=AniProject::default();
+        app.project.width=4097;app.project.height=4097;app.project.background_transparent=false;
+        app.project.background_color=[20,40,80,255];
+        app.current_frame=1;app.active_layer_idx=0;
+        let mut top=app.project.layers[0].clone();top.keyframes.get_mut(&1).unwrap().strokes.clear();
+        let mut lower=top.clone();lower.locked=true;lower.is_reference=true;
+        let mut p=tiny_skia::Pixmap::new(2,2).unwrap();p.fill(tiny_skia::Color::from_rgba8(255,0,0,255));
+        lower.keyframes.get_mut(&1).unwrap().strokes.push(raster_patch::from_pixmap_tiled(&p,(127,255)).unwrap());
+        app.project.layers=vec![top,lower];
+        let before=app.project.layers[1].keyframes.clone();
+        assert!(app.sparse_color_reference(ColorReferenceSource::Marked).is_err());
+        app.wand_reference_source=ColorReferenceSource::Marked;
+        assert_eq!(app.wand_color_selection((127,255)).unwrap().count(),4);
+        app.bucket_reference_only=true;app.brush_color=[0,255,0,255];
+        app.raster_bucket_fill(egui::pos2(127.,255.));
+        assert!(!app.project.layers[0].keyframes[&1].strokes.is_empty());
+        assert!(app.project.layers[1].keyframes==before);
+        let mut reference=app.banded_color_reference(ColorReferenceSource::Current).unwrap();
+        let row=reference.render_rows(255,256).unwrap();
+        assert_eq!(&row.data()[127*4..128*4],&[0,255,0,255]);
+    }
 
     #[test]
     fn reference_sampling_modes_preserve_stack_and_fill_only_active_layer(){
