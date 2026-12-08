@@ -501,6 +501,11 @@ impl BandedRasterGroup{
 // index; never allocate a full RGBA canvas. Aggregate budgets apply across
 // every layer and across both selection passes, not per band.
 const REFERENCE_RENDER_WORK:u64=256*1024*1024;
+// A vector crossing an internal clip edge can change tiny-skia's AA
+// coverage, even pixels several rows from the edge. Expand the composed
+// strip to contain each intersecting vector's full conservative bounds.
+// This cap is independent of the caller's <=258 returned-row limit.
+const REFERENCE_EXPANDED_ROWS:u32=512;
 // Keep raster runs and vector objects in the authored order. Group
 // opacity is applied only after the complete mixed sequence is drawn.
 enum ReferenceRun{
@@ -581,8 +586,45 @@ impl BandedColorReference{
         }
         Ok(result)
     }
+    fn reference_render_span(&self,top:u32,bottom:u32)->Result<(u32,u32),String>{
+        let (mut a,mut b)=(top,bottom);
+        // Expansion can encounter another vector in another layer. Reach
+        // a fixed point before drawing anything so every intersecting
+        // vector is clipped only by the true document edge.
+        loop{
+            let before=(a,b);
+            for layer in &self.layers{
+                for run in &layer.runs{
+                    let ReferenceRun::Vector{bounds,..}=run else{continue;};
+                    if bounds.0>=bounds.2||bounds.1>=bounds.3||bounds.1>=b||bounds.3<=a{continue;}
+                    if bounds.1<a{
+                        a=(bounds.1/GROUP_BAND_HEIGHT)*GROUP_BAND_HEIGHT;
+                    }
+                    b=b.max(bounds.3);
+                    if b-a>REFERENCE_EXPANDED_ROWS{
+                        return Err("Vector reference exceeds clip-safe strip height".into());
+                    }
+                }
+            }
+            if before==(a,b){return Ok((a,b));}
+        }
+    }
     pub(crate) fn render_rows(&mut self,top:u32,bottom:u32)->Result<Pixmap,String>{
         if top>=bottom||bottom>self.h||bottom-top>258{return Err("Invalid reference strip".into());}
+        let (a,b)=self.reference_render_span(top,bottom)?;
+        if (a,b)==(top,bottom){return self.compose_rows(a,b);}
+        // Charge extra scratch coverage once in addition to normal
+        // replay/group/background accounting. Crop by byte copy, not
+        // another blend (which could round premultiplied values).
+        self.work=self.work.saturating_add(u64::from(self.w)*u64::from((b-a)-(bottom-top)));
+        if self.work>REFERENCE_RENDER_WORK{return Err("Expanded reference work budget exceeded".into());}
+        let composed=self.compose_rows(a,b)?;
+        let mut cropped=Pixmap::new(self.w,bottom-top).ok_or("Could not allocate cropped reference strip")?;
+        let stride=self.w as usize*4;
+        cropped.data_mut().copy_from_slice(&composed.data()[(top-a) as usize*stride..(bottom-a) as usize*stride]);
+        Ok(cropped)
+    }
+    fn compose_rows(&mut self,top:u32,bottom:u32)->Result<Pixmap,String>{
         let bounds=(0,top,self.w,bottom);
         let mut out=Pixmap::new(self.w,bottom-top).ok_or("Could not allocate reference strip")?;
         if let Some(c)=self.background{out.fill(tiny_skia::Color::from_rgba8(c[0],c[1],c[2],c[3]));}
@@ -605,7 +647,7 @@ impl BandedColorReference{
                 match run{
                     ReferenceRun::Raster(group)=>group.draw_region(dst,bounds,&mut self.work,REFERENCE_RENDER_WORK)?,
                     ReferenceRun::Vector{stroke,bounds:rect,geometry_work}=>{
-                        if !rects_intersect(bounds,*rect){continue;}
+                        if rect.0>=rect.2||rect.1>=rect.3||!rects_intersect(bounds,*rect){continue;}
                         let area=u64::from(rect.2-rect.0)*u64::from(bottom.min(rect.3)-top.max(rect.1));
                         self.work=self.work.saturating_add(area).saturating_add(*geometry_work);
                         if self.work>REFERENCE_RENDER_WORK{return Err("Mixed reference replay budget exceeded".into());}
@@ -1985,10 +2027,15 @@ mod tests {
         for s in &strokes{crate::exporter::draw_skia_stroke(&mut layer,s,Transform::identity());}
         full.draw_pixmap(0,0,layer.as_ref(),&PixmapPaint{opacity:0.6,..Default::default()},Transform::identity(),None);
         let mut reference=BandedColorReference::prepare([(strokes.as_slice(),0.6,None)],w,h,Some([40,50,60,255])).unwrap();
-        for top in (0..h).step_by(256){
-            let bottom=(top+256).min(h);
+        assert!(reference.reference_render_span(256,512).unwrap().0<256);
+        for (top,bottom) in [(0,256),(256,512),(512,h),(255,256),(255,513),(248,264)]{
             let band=reference.render_rows(top,bottom).unwrap();
-            assert_eq!(band.data(),&full.data()[(top*w*4) as usize..(bottom*w*4) as usize]);
+            let expected=&full.data()[(top*w*4) as usize..(bottom*w*4) as usize];
+            // Keep strict equality, with useful coordinates instead of
+            // printing hundreds of thousands of bytes on a CI failure.
+            for (i,(actual,want)) in band.data().chunks_exact(4).zip(expected.chunks_exact(4)).enumerate(){
+                assert_eq!(actual,want,"reference pixel ({}, {}) in strip {top}..{bottom}",i%w as usize,top as usize+i/w as usize);
+            }
         }
         // Reversing the run order would change a visible overlap.
         let mut reversed=strokes.clone();reversed.reverse();
@@ -1998,6 +2045,38 @@ mod tests {
         assert!(BandedColorReference::prepare([([v.clone()].as_slice(),1.,None)],w,h,None).is_err());
         v.brush_texture_id=None;v.points[0].x=f32::NAN;
         assert!(BandedColorReference::prepare([([v].as_slice(),1.,None)],w,h,None).is_err());
+    }
+
+    #[test]
+    fn vector_reference_expansion_is_transitive_and_bounded(){
+        let (w,h)=(1024,2048);
+        let mut p=Pixmap::new(1,1).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(255,0,0,255));
+        let mut v=from_pixmap_tiled(&p,(0,0)).unwrap();
+        v.brush_texture_id=None;v.is_vector=true;v.color=[0,0,255,255];
+        v.base_width=4.;
+        v.points=vec![StrokePoint{x:30.,y:239.,pressure:1.,pen:None},
+            StrokePoint{x:40.,y:280.,pressure:1.,pen:None}];
+        let mut next=v.clone();next.points[0].y=280.;next.points[1].y=330.;
+        let mut chain=vec![next,v.clone()];
+        let mut reference=BandedColorReference::prepare([(chain.as_slice(),1.,None)],w,h,None).unwrap();
+        // Earlier run initially lies outside the requested strip, but
+        // becomes included when the later vector expands the span.
+        let (a,b)=reference.reference_render_span(255,256).unwrap();
+        assert!(a<=239&&b>330);
+        let mut native=Pixmap::new(w,h).unwrap();
+        for s in &chain{crate::exporter::draw_skia_stroke(&mut native,s,Transform::identity());}
+        let strip=reference.render_rows(255,256).unwrap();
+        assert_eq!(strip.data(),&native.data()[(255*w*4) as usize..(256*w*4) as usize]);
+        // Entirely unrelated rows must not trigger the expansion.
+        assert_eq!(reference.reference_render_span(1000,1256).unwrap(),(1000,1256));
+        // A chain/tall vector requiring unbounded scratch fails before
+        // any composition or consumption of the replay work budget.
+        v.points[1].y=1000.;chain.push(v);
+        let mut oversized=BandedColorReference::prepare([(chain.as_slice(),1.,None)],w,h,None).unwrap();
+        assert!(oversized.render_rows(255,256).is_err());
+        assert_eq!(oversized.work,0);
+        assert_eq!(oversized.reference_render_span(1500,1756).unwrap(),(1500,1756));
     }
 
     #[test]
