@@ -5217,6 +5217,165 @@ impl SessionMoisture{
         Ok(Self{canvas,settings:field.settings,next_ordinal,generation,cells})
     }
 }
+// Portable moisture format prototype. Kept test-only until the project
+// persistence/compatibility contract is reviewed. No runtime file change.
+#[cfg(test)]
+mod moisture_archive{
+    use super::*;
+    use sha2::{Digest,Sha256};
+    const MAGIC:&[u8;8]=b"STMOIST1";
+    const HEADER:usize=8+4*8+32;
+    const CHECKSUM:usize=32;
+    const MAX_ARCHIVE:usize=HEADER+SESSION_MOISTURE_CELLS as usize*8+CHECKSUM;
+    fn history_digest(context:WetContext,history:&[Stroke])->Result<[u8;32],String>{
+        // Restrict portable replay to baked patches, not live external
+        // brush resources whose definitions could change after reopening.
+        if history.len()>2048||history.iter().any(|s|!crate::raster_patch::is_patch(s)){
+            return Err("Portable moisture requires bounded baked raster history".into());
+        }
+        struct BoundedHash{hash:Sha256,bytes:usize}
+        impl std::io::Write for BoundedHash{
+            fn write(&mut self,buf:&[u8])->std::io::Result<usize>{
+                let next=self.bytes.saturating_add(buf.len());
+                if next>SESSION_HISTORY_BYTES{
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"Moisture history exceeds serialized byte limit"));
+                }
+                self.hash.update(buf);self.bytes=next;Ok(buf.len())
+            }
+            fn flush(&mut self)->std::io::Result<()>{Ok(())}
+        }
+        let mut sink=BoundedHash{hash:Sha256::new(),bytes:0};
+        sink.hash.update(b"stick-moisture-history-v1");
+        for value in [context.0 as u64,context.1 as u64,u64::from(context.2),u64::from(context.3)]{
+            sink.hash.update(value.to_le_bytes());
+        }
+        serde_json::to_writer(&mut sink,history).map_err(|e|e.to_string())?;
+        Ok(sink.hash.finalize().into())
+    }
+    fn read(bytes:&[u8],offset:usize)->Result<u32,String>{
+        Ok(u32::from_le_bytes(bytes.get(offset..offset+4).ok_or("Truncated moisture archive")?
+            .try_into().map_err(|_|"Invalid moisture integer")?))
+    }
+    fn valid_context(context:WetContext)->bool{
+        context.1>0&&context.2>0&&context.3>0&&context.2<=8192&&context.3<=8192
+    }
+    fn encode(context:WetContext,history:&[Stroke],state:&SessionMoisture)->Result<Vec<u8>,String>{
+        if !valid_context(context)||!state.compatible((context.2,context.3),state.settings,state.generation)||
+            state.settings!=state.settings.normalized()||state.next_ordinal==0{
+            return Err("Invalid portable moisture state".into());
+        }
+        let digest=history_digest(context,history)?;
+        let mut records=Vec::<(u32,u32)>::new();
+        state.cells.visit_nondefault(|x,y,value|->Result<(),String>{
+            if x>=context.2||y>=context.3||value&255==0||value>>8>=state.next_ordinal{
+                return Err("Invalid moisture cell".into());
+            }
+            if moisture_value(value,state.next_ordinal,state.settings.drying)>0.{
+                if records.len()>=SESSION_MOISTURE_CELLS as usize{return Err("Too many moisture cells".into());}
+                records.try_reserve(1).map_err(|_|"Could not allocate moisture records")?;
+                records.push((y*context.2+x,value));
+            }
+            Ok(())
+        })?;
+        records.sort_unstable_by_key(|r|r.0);
+        let mut out=Vec::new();
+        out.try_reserve_exact(HEADER+records.len()*8+CHECKSUM).map_err(|_|"Could not allocate moisture archive")?;
+        out.extend_from_slice(MAGIC);
+        for value in [context.2,context.3,state.next_ordinal,state.settings.moisture.to_bits(),
+            state.settings.drying.to_bits(),state.settings.rewet.to_bits(),records.len() as u32,0]{
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out.extend_from_slice(&digest);
+        for (index,value) in records{
+            out.extend_from_slice(&index.to_le_bytes());out.extend_from_slice(&value.to_le_bytes());
+        }
+        let checksum=Sha256::digest(&out);
+        out.extend_from_slice(&checksum);
+        Ok(out)
+    }
+    fn decode(bytes:&[u8],context:WetContext,history:&[Stroke],generation:u64)->Result<SessionMoisture,String>{
+        if !valid_context(context)||bytes.len()<HEADER+CHECKSUM||bytes.len()>MAX_ARCHIVE||
+            bytes.get(..8)!=Some(MAGIC.as_slice()){
+            return Err("Invalid moisture archive header or size".into());
+        }
+        let (w,h,next)=(read(bytes,8)?,read(bytes,12)?,read(bytes,16)?);
+        let settings=WetnessSettings{moisture:f32::from_bits(read(bytes,20)?),
+            drying:f32::from_bits(read(bytes,24)?),rewet:f32::from_bits(read(bytes,28)?),persistent:true};
+        let count=read(bytes,32)? as usize;
+        if (w,h)!=(context.2,context.3)||next==0||next>0x00ff_ffff-8000||
+            settings!=settings.normalized()||count>SESSION_MOISTURE_CELLS as usize||
+            read(bytes,36)?!=0||bytes.len()!=HEADER+count*8+CHECKSUM{
+            return Err("Invalid moisture archive metadata".into());
+        }
+        let body=bytes.len()-CHECKSUM;
+        if Sha256::digest(&bytes[..body]).as_slice()!=&bytes[body..]{
+            return Err("Moisture archive checksum mismatch".into());
+        }
+        if bytes[40..HEADER]!=history_digest(context,history)?{
+            return Err("Moisture archive belongs to a different raster history".into());
+        }
+        let mut cells=crate::raster_tiles::TilePlane::new(w,h,0,SESSION_MOISTURE_CELLS)?;
+        let mut previous=None;
+        for i in 0..count{
+            let index=read(bytes,HEADER+i*8)?;
+            let value=read(bytes,HEADER+i*8+4)?;
+            if u64::from(index)>=u64::from(w)*u64::from(h)||previous.is_some_and(|p|index<=p)||
+                value&255==0||value>>8>=next||moisture_value(value,next,settings.drying)<=0.{
+                return Err("Invalid moisture record".into());
+            }
+            cells.replace_linear(index as usize,value)?;
+            previous=Some(index);
+        }
+        Ok(SessionMoisture{canvas:(w,h),settings,next_ordinal:next,generation,cells})
+    }
+    fn resign(bytes:&mut [u8]){
+        let body=bytes.len()-CHECKSUM;
+        let checksum=Sha256::digest(&bytes[..body]);
+        bytes[body..].copy_from_slice(&checksum);
+    }
+    #[test]
+    fn portable_moisture_round_trip_and_history_binding(){
+        let context=(0,1,7680,4320);
+        let settings=WetnessSettings{persistent:true,drying:0.1,..Default::default()};
+        let mut field=WetnessField::new(4,4,settings).unwrap();
+        field.deposit(0,0,1.).unwrap();field.deposit(15,1,1.).unwrap();
+        let state=SessionMoisture::merge(None,&field,(context.2,context.3),(127,127,4,4),2,7).unwrap();
+        let mut p=Pixmap::new(4,4).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(200,80,40,255));
+        let history=vec![crate::raster_patch::from_pixmap_tiled(&p,(127,127)).unwrap()];
+        let bytes=encode(context,&history,&state).unwrap();
+        let reopened=decode(&bytes,context,&history,19).unwrap();
+        assert_eq!(reopened.generation,19);
+        assert_eq!(reopened.next_ordinal,2);
+        assert_eq!(reopened.settings,settings);
+        assert_eq!(encode(context,&history,&reopened).unwrap(),bytes);
+        let mut altered=history.clone();altered[0].opacity=0.5;
+        assert!(decode(&bytes,context,&altered,19).is_err());
+        assert!(decode(&bytes,(1,1,7680,4320),&history,19).is_err());
+        assert!(decode(&bytes,context,&[],19).is_err());
+    }
+    #[test]
+    fn portable_moisture_rejects_malformed_records_and_limits(){
+        let context=(0,1,256,256);
+        let settings=WetnessSettings{persistent:true,drying:0.,..Default::default()};
+        let mut field=WetnessField::new(4,4,settings).unwrap();
+        field.deposit(0,0,1.).unwrap();field.deposit(1,0,1.).unwrap();
+        let state=SessionMoisture::merge(None,&field,(256,256),(0,0,4,4),1,0).unwrap();
+        let bytes=encode(context,&[],&state).unwrap();
+        assert!(decode(&bytes,context,&[],0).is_ok());
+        assert!(decode(&bytes[..bytes.len()-1],context,&[],0).is_err());
+        let mut corrupt=bytes.clone();corrupt[HEADER]^=1;
+        assert!(decode(&corrupt,context,&[],0).is_err());
+        // Recompute the checksum to ensure structural validation is
+        // independently exercised, not just checksum rejection.
+        for (offset,value) in [(8,257),(16,0),(20,f32::NAN.to_bits()),(32,u32::MAX),(36,1),
+            (HEADER+8,0),(HEADER,65_536),(HEADER+4,256|255),(HEADER+4,0)]{
+            let mut bad=bytes.clone();bad[offset..offset+4].copy_from_slice(&value.to_le_bytes());
+            resign(&mut bad);
+            assert!(decode(&bad,context,&[],0).is_err(),"bad field {offset}");
+        }
+    }
+}
 /// A history entry already owns the exact project strokes. Retain only
 /// the immutable moisture field and context, not another history copy.
 /// Restoring is allowed only against that entry's paired project snapshot.

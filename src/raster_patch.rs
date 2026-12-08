@@ -93,7 +93,7 @@ fn encode_tiles(p:&Pixmap)->Option<String>{
     (encoded.len()<=MAX_ENCODED).then(||format!("{TILE_PREFIX}{encoded}"))
 }
 fn decode_tiles(bytes:&[u8])->Option<Pixmap>{
-    use std::io::Read;
+    use flate2::{Decompress,FlushDecompress,Status};
     let (w,h,n)=tile_header(bytes)?;
     let nx=w.div_ceil(TILE_SIDE);let ny=h.div_ceil(TILE_SIDE);
     let mut out=Pixmap::new(w,h)?;
@@ -108,12 +108,17 @@ fn decode_tiles(bytes:&[u8])->Option<Pixmap>{
         let (x,y)=((index%nx)*TILE_SIDE,(index/nx)*TILE_SIDE);
         let (tw,th)=((w-x).min(TILE_SIDE),(h-y).min(TILE_SIDE));
         let expected=(tw*th*4) as usize;
-        let mut decoder=flate2::bufread::ZlibDecoder::new(compressed);
+        // Require the actual end-of-stream marker and checksum, not
+        // merely the expected number of inflated bytes. One extra output
+        // byte detects overlong streams without unbounded allocation.
+        let mut decoder=Decompress::new(true);
         let mut raw=Vec::new();
         raw.try_reserve_exact(expected+1).ok()?;
-        (&mut decoder).take((expected+1) as u64).read_to_end(&mut raw).ok()?;
-        if raw.len()!=expected||decoder.total_in()!=len as u64||
-            raw.chunks_exact(4).any(|p|p[..3].iter().any(|&v|v>p[3])){return None;}
+        raw.resize(expected+1,0);
+        let status=decoder.decompress(compressed,&mut raw,FlushDecompress::Finish).ok()?;
+        if status!=Status::StreamEnd||decoder.total_out()!=expected as u64||decoder.total_in()!=len as u64{return None;}
+        raw.truncate(expected);
+        if raw.chunks_exact(4).any(|p|p[..3].iter().any(|&v|v>p[3])){return None;}
         for r in 0..th as usize{
             let dst=((y as usize+r)*w as usize+x as usize)*4;
             let src=r*tw as usize*4;
@@ -1004,6 +1009,31 @@ mod tests {
         assert!(decode_tiles(&duplicate).is_none());
         let mut huge=raw;huge[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode_tiles(&huge).is_none());
+    }
+    #[test]
+    fn tiled_decoder_requires_complete_zlib_stream_and_exact_premultiplied_payload(){
+        use std::io::Write;
+        fn compress(bytes:&[u8])->Vec<u8>{
+            let mut encoder=flate2::write::ZlibEncoder::new(Vec::new(),flate2::Compression::fast());
+            encoder.write_all(bytes).unwrap();encoder.finish().unwrap()
+        }
+        fn record(compressed:&[u8])->Vec<u8>{
+            let mut bytes=TILE_MAGIC.to_vec();
+            for n in [1u32,1,1,0,0,compressed.len() as u32]{bytes.extend_from_slice(&n.to_le_bytes());}
+            bytes.extend_from_slice(compressed);bytes
+        }
+        let good=compress(&[20,30,40,128]);
+        assert_eq!(decode_tiles(&record(&good)).unwrap().data(),&[20,30,40,128]);
+        for cut in 1..=4{assert!(decode_tiles(&record(&good[..good.len()-cut])).is_none());}
+        let mut corrupt=good.clone();let last=corrupt.len()-1;corrupt[last]^=1;
+        assert!(decode_tiles(&record(&corrupt)).is_none());
+        let mut trailing=good.clone();trailing.push(0);
+        assert!(decode_tiles(&record(&trailing)).is_none());
+        let mut concatenated=good.clone();concatenated.extend_from_slice(&good);
+        assert!(decode_tiles(&record(&concatenated)).is_none());
+        for bad in [vec![20,30,40],vec![20,30,40,128,0],vec![255,0,0,1],vec![0;65_536]]{
+            assert!(decode_tiles(&record(&compress(&bad))).is_none());
+        }
     }
     #[test]
     fn tiled_patch_erase_and_selection_preserve_legacy_geometry(){
