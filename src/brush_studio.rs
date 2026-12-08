@@ -279,6 +279,21 @@ impl BrushStudio{
                             slider(ui,&mut m.paint_load,0.0..=1.0,tr(lang,"Paint load","تحميل اللون"));
                             slider(ui,&mut m.dilution,0.0..=1.0,tr(lang,"Dilution","التخفيف"));
                             slider(ui,&mut m.accumulation,0.0..=1.0,tr(lang,"Accumulation","التراكم"));
+                            if m.kind==K::Oil{
+                                let mut relief=m.impasto.is_some();
+                                if ui.checkbox(&mut relief,tr(lang,"Oil impasto relief","تضاريس الطلاء الزيتي")).changed(){
+                                    m.impasto=relief.then(custom_brush::ImpastoSettings::default);
+                                }
+                                if let Some(s)=m.impasto.as_mut(){
+                                    slider(ui,&mut s.thickness,0.0..=1.0,tr(lang,"Paint thickness","سماكة الطلاء"));
+                                    slider(ui,&mut s.bristle_ridges,0.0..=1.0,tr(lang,"Bristle ridges","خطوط شعيرات الفرشاة"));
+                                    slider(ui,&mut s.lighting,0.0..=1.0,tr(lang,"Relief lighting","إضاءة التضاريس"));
+                                    slider(ui,&mut s.gloss,0.0..=1.0,tr(lang,"Gloss","اللمعان"));
+                                    slider(ui,&mut s.light_angle,0.0..=360.0,tr(lang,"Light angle (degrees)","زاوية الإضاءة بالدرجات"));
+                                    ui.small(tr(lang,"Artistic per-dab relief baked into the paint. Changing light affects new strokes, not saved paint.",
+                                        "تضاريس فنية لكل ختم تُدمج في اللون. تغيير الإضاءة يؤثر على الضربات الجديدة وليس الطلاء المحفوظ."));
+                                }
+                            }
                             if m.kind==K::Watercolor{
                                 let mut transport=m.watercolor.is_some();
                                 if ui.checkbox(&mut transport,tr(lang,"Watercolor diffusion and edge pooling","انتشار اللون المائي وتراكم الحواف")).changed(){
@@ -323,7 +338,7 @@ impl BrushStudio{
                                 ui.small(tr(lang,"Optional carryover on one authored layer/frame with no selection or symmetry. Undo/redo restores retained moisture snapshots within an 8 MiB history budget. Other edits and frame/layer changes reset moisture. Optional Project menu saving can retain one eligible wet raster keyframe across reopening. Drying follows dab order, not real time.",
                                     "احتفاظ اختياري بالرطوبة في فريم أصلي واحد دون تحديد أو تناظر. التراجع والإعادة يسترجعان الرطوبة المحفوظة ضمن ميزانية 8 ميبي بايت للتاريخ. التعديلات الأخرى وتغيير الفريم أو الطبقة تعيد الرطوبة للصفر. الحفظ الاختياري من قائمة المشروع يحفظ رطوبة فريم راستر واحد مؤهل عند إعادة الفتح. الجفاف حسب ترتيب الأختام وليس الوقت الحقيقي."));
                             }
-                            ui.small(tr(lang,"Artistic per-dab approximation; optional watercolor/ink transport and paper response, no continuous fluid simulation or impasto geometry. Legacy smudge settings are preserved but inactive.","تقريب فني لكل ختم مع انتشار مائي وحبر واستجابة ورق اختيارية، دون محاكاة مستمرة للسوائل أو تضاريس الألوان. إعدادات السحب القديمة محفوظة لكنها غير نشطة."));
+                            ui.small(tr(lang,"Artistic per-dab approximation with optional oil relief, watercolor/ink transport and paper response; no continuous fluid simulation or persistent height geometry. Legacy smudge settings are preserved but inactive.","تقريب فني لكل ختم مع تضاريس زيتية وانتشار مائي وحبر واستجابة ورق اختيارية، دون محاكاة مستمرة للسوائل أو حقل ارتفاع دائم. إعدادات السحب القديمة محفوظة لكنها غير نشطة."));
                         }else{
                         let mut explicit=self.edited.smudge.is_some();
                         if ui.checkbox(&mut explicit,tr(lang,"Independent smudge controls","إعدادات مستقلة لسحب الألوان")).changed(){
