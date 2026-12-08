@@ -92,40 +92,52 @@ fn encode_tiles(p:&Pixmap)->Option<String>{
     let encoded=STANDARD.encode(out);
     (encoded.len()<=MAX_ENCODED).then(||format!("{TILE_PREFIX}{encoded}"))
 }
-fn decode_tiles(bytes:&[u8])->Option<Pixmap>{
+// One strict decoder serves dense rendering and sparse transactions.
+// The caller sees at most one decoded tile at a time. A failed visitor
+// or invalid trailing record rejects the entire private transaction.
+fn visit_decoded_tiles(bytes:&[u8],mut visit:impl FnMut((u32,u32),Pixmap)->Result<(),&'static str>)->Result<(),&'static str>{
     use flate2::{Decompress,FlushDecompress,Status};
-    let (w,h,n)=tile_header(bytes)?;
+    let (w,h,n)=tile_header(bytes).ok_or("Invalid raster tile header")?;
     let nx=w.div_ceil(TILE_SIDE);let ny=h.div_ceil(TILE_SIDE);
-    let mut out=Pixmap::new(w,h)?;
     let mut pos=TILE_HEADER;let mut previous=None;
     for _ in 0..n{
-        let index=read_u32(bytes,pos)?;
-        let len=read_u32(bytes,pos.checked_add(4)?)? as usize;
-        pos=pos.checked_add(8)?;
-        if index>=nx*ny||previous.is_some_and(|v|index<=v)||len==0||len>128*1024{return None;}
-        let end=pos.checked_add(len)?;
-        let compressed=bytes.get(pos..end)?;pos=end;previous=Some(index);
+        let index=read_u32(bytes,pos).ok_or("Missing raster tile index")?;
+        let len=read_u32(bytes,pos.checked_add(4).ok_or("Raster tile offset overflow")?).ok_or("Missing raster tile length")? as usize;
+        pos=pos.checked_add(8).ok_or("Raster tile offset overflow")?;
+        if index>=nx*ny||previous.is_some_and(|v|index<=v)||len==0||len>128*1024{return Err("Invalid raster tile record");}
+        let end=pos.checked_add(len).ok_or("Raster tile length overflow")?;
+        let compressed=bytes.get(pos..end).ok_or("Truncated raster tile")?;pos=end;previous=Some(index);
         let (x,y)=((index%nx)*TILE_SIDE,(index/nx)*TILE_SIDE);
         let (tw,th)=((w-x).min(TILE_SIDE),(h-y).min(TILE_SIDE));
         let expected=(tw*th*4) as usize;
-        // Require the actual end-of-stream marker and checksum, not
-        // merely the expected number of inflated bytes. One extra output
-        // byte detects overlong streams without unbounded allocation.
+        // Require end-of-stream, checksum and exact input/output lengths.
         let mut decoder=Decompress::new(true);
         let mut raw=Vec::new();
-        raw.try_reserve_exact(expected+1).ok()?;
+        raw.try_reserve_exact(expected+1).map_err(|_|"Could not allocate raster tile")?;
         raw.resize(expected+1,0);
-        let status=decoder.decompress(compressed,&mut raw,FlushDecompress::Finish).ok()?;
-        if status!=Status::StreamEnd||decoder.total_out()!=expected as u64||decoder.total_in()!=len as u64{return None;}
+        let status=decoder.decompress(compressed,&mut raw,FlushDecompress::Finish).map_err(|_|"Invalid raster tile compression")?;
+        if status!=Status::StreamEnd||decoder.total_out()!=expected as u64||decoder.total_in()!=len as u64{return Err("Invalid raster tile stream length");}
         raw.truncate(expected);
-        if raw.chunks_exact(4).any(|p|p[..3].iter().any(|&v|v>p[3])){return None;}
-        for r in 0..th as usize{
-            let dst=((y as usize+r)*w as usize+x as usize)*4;
-            let src=r*tw as usize*4;
-            out.data_mut()[dst..dst+tw as usize*4].copy_from_slice(&raw[src..src+tw as usize*4]);
-        }
+        if raw.chunks_exact(4).any(|p|p[..3].iter().any(|&v|v>p[3])){return Err("Invalid premultiplied raster tile");}
+        let size=IntSize::from_wh(tw,th).ok_or("Invalid raster tile dimensions")?;
+        let tile=Pixmap::from_vec(raw,size).ok_or("Invalid raster tile payload")?;
+        visit((x,y),tile)?;
     }
-    (pos==bytes.len()).then_some(out)
+    if pos!=bytes.len(){return Err("Trailing raster tile data");}
+    Ok(())
+}
+fn decode_tiles(bytes:&[u8])->Option<Pixmap>{
+    let (w,h,_)=tile_header(bytes)?;
+    let mut out=Pixmap::new(w,h)?;
+    visit_decoded_tiles(bytes,|(x,y),tile|{
+        let tw=tile.width() as usize;
+        for (r,row) in tile.data().chunks_exact(tw*4).enumerate(){
+            let dst=((y as usize+r)*w as usize+x as usize)*4;
+            out.data_mut()[dst..dst+tw*4].copy_from_slice(row);
+        }
+        Ok(())
+    }).ok()?;
+    Some(out)
 }
 
 fn is_tiled(s:&Stroke)->bool{
@@ -190,19 +202,15 @@ fn render_decoded(p:&mut Pixmap,s:&Stroke,ts:Transform,img:&Pixmap){
 pub(crate) fn clear_composited_selection(strokes:&[Stroke],w:u32,h:u32,
     mask:&crate::pixel_selection::PixelSelection)->Result<Option<Vec<Stroke>>,String>{
     if strokes.is_empty()||mask.count()==0{return Ok(None);}
-    if u64::from(w)*u64::from(h)>MAX_PIXELS{
-        let mut image=sparse_replacement_baseline(strokes,w,h)?;
-        let snapshot=image.clone();
-        let mut changed=false;
-        snapshot.visit_nonempty_tiles(|(ox,oy),tile|{
-            for (i,px) in tile.data().chunks_exact(4).enumerate(){
-                let x=ox+(i%tile.width() as usize) as u32;
-                let y=oy+(i/tile.width() as usize) as u32;
-                if px[3]>0&&mask.contains(x,y){changed|=image.replace(y as usize*w as usize+x as usize,[0;4])?;}
-            }
-            Ok(())
-        })?;
-        return if changed{Ok(Some(encode_sparse_replacement(&image)?))}else{Ok(None)};
+    let pixels=u64::from(w)*u64::from(h);
+    // Prefer sparse clear on large canvases; retain the old dense path
+    // for eligible canvases whose artwork exceeds the sparse tile budget.
+    if pixels>DISPLACE_PIXELS{
+        match clear_sparse_selection(strokes,w,h,mask){
+            Ok(result)=>return Ok(result),
+            Err(e) if pixels>MAX_PIXELS=>return Err(e),
+            Err(_)=>{}
+        }
     }
     let mut dense=replacement_baseline(strokes,w,h)?;
     let mut tiled=crate::raster_tiles::RgbaTiles::from_pixmap(&dense)?;
@@ -216,6 +224,21 @@ pub(crate) fn clear_composited_selection(strokes:&[Stroke],w:u32,h:u32,
     if !changed{return Ok(None);}
     tiled.sync_pending(&mut dense)?;
     Ok(Some(encode_replacement(&dense)?))
+}
+
+fn clear_sparse_selection(strokes:&[Stroke],w:u32,h:u32,mask:&SelectionMask)->Result<Option<Vec<Stroke>>,String>{
+    let mut image=sparse_replacement_baseline(strokes,w,h)?;
+    let snapshot=image.clone();
+    let mut changed=false;
+    snapshot.visit_nonempty_tiles(|(ox,oy),tile|{
+        for (i,px) in tile.data().chunks_exact(4).enumerate(){
+            let x=ox+(i%tile.width() as usize) as u32;
+            let y=oy+(i/tile.width() as usize) as u32;
+            if px[3]>0&&mask.contains(x,y){changed|=image.replace(y as usize*w as usize+x as usize,[0;4])?;}
+        }
+        Ok(())
+    })?;
+    if changed{Ok(Some(encode_sparse_replacement(&image)?))}else{Ok(None)}
 }
 
 fn replacement_geometry(s:&Stroke,w:u32,h:u32)->Result<(u32,u32,u32,u32),String>{
@@ -241,19 +264,36 @@ fn sparse_replacement_baseline(strokes:&[Stroke],w:u32,h:u32)->Result<TileImage,
     if w==0||h==0||w>SPARSE_SIDE||h>SPARSE_SIDE{return Err("Sparse replacement canvas exceeds 8192 side limit".into());}
     if strokes.len()>2048{return Err("Raster frame exceeds replacement history budget".into());}
     let mut image=TileImage::with_cell_budget(w,h,DISPLACE_PIXELS)?;
-    let (mut replay,mut decoded)=(0u64,0u64);
+    let (mut replay,mut decoded,mut encoded)=(0u64,0u64,0usize);
     for s in strokes{
         let (x,y,sw,sh)=replacement_geometry(s,w,h)?;
         let pixels=u64::from(sw)*u64::from(sh);
-        decoded=decoded.saturating_add(pixels);
-        if pixels>DISPLACE_PIXELS||decoded>SPARSE_REPLAY_WORK{
-            return Err("Sparse replacement exceeds patch decode budget".into());
-        }
-        // Validate the encoded header before allocating a decoded pixmap.
+        // Validate dimensions and cap aggregate encoded input before base64
+        // allocation. Tiled patches charge actual decoded records rather
+        // than their potentially mostly transparent bounding rectangle.
         if replacement_patch_dimensions(s)!=Some((sw,sh)){return Err("Invalid sparse patch dimensions".into());}
-        let img=decode(s).ok_or("Invalid embedded raster patch")?;
-        if (img.width(),img.height())!=(sw,sh){return Err("Replacement requires original raster size".into());}
-        image.composite_aligned_patch(&img,(x,y),s.opacity,&mut replay,SPARSE_REPLAY_WORK)?;
+        let id=s.brush_texture_id.as_deref().ok_or("Missing raster payload")?;
+        encoded=encoded.saturating_add(id.len());
+        if encoded>MAX_ENCODED{return Err("Sparse replacement exceeds encoded history budget".into());}
+        if let Some(data)=id.strip_prefix(TILE_PREFIX){
+            let bytes=STANDARD.decode(data).map_err(|_|"Invalid embedded tile base64")?;
+            visit_decoded_tiles(&bytes,|(tx,ty),tile|{
+                decoded=decoded.saturating_add(u64::from(tile.width())*u64::from(tile.height()));
+                if decoded>SPARSE_REPLAY_WORK{return Err("Sparse replacement exceeds patch decode budget");}
+                if tile.data().chunks_exact(4).any(|p|p[3]!=0){
+                    image.composite_aligned_patch(&tile,(x+tx,y+ty),s.opacity,&mut replay,SPARSE_REPLAY_WORK)?;
+                }
+                Ok(())
+            })?;
+        }else{
+            decoded=decoded.saturating_add(pixels);
+            if pixels>DISPLACE_PIXELS||decoded>SPARSE_REPLAY_WORK{
+                return Err("Sparse replacement exceeds patch decode budget".into());
+            }
+            let img=decode(s).ok_or("Invalid embedded raster patch")?;
+            if (img.width(),img.height())!=(sw,sh){return Err("Replacement requires original raster size".into());}
+            image.composite_aligned_patch(&img,(x,y),s.opacity,&mut replay,SPARSE_REPLAY_WORK)?;
+        }
     }
     image.acknowledge();
     Ok(image)
@@ -292,7 +332,7 @@ fn replacement_patch_dimensions(s:&Stroke)->Option<(u32,u32)>{
     let data=id.strip_prefix(PREFIX)?;
     if data.len()>MAX_ENCODED{return None;}
     let bytes=STANDARD.decode(data.get(..32)?).ok()?;
-    if bytes.len()!=24||&bytes[..8]!=b"\\x89PNG\\r\\n\\x1a\\n"||&bytes[12..16]!=b"IHDR"{return None;}
+    if bytes.len()!=24||&bytes[..8]!=b"\x89PNG\r\n\x1a\n"||&bytes[12..16]!=b"IHDR"{return None;}
     Some((u32::from_be_bytes(bytes[16..20].try_into().ok()?),u32::from_be_bytes(bytes[20..24].try_into().ok()?)))
 }
 fn encode_sparse_replacement(image:&TileImage)->Result<Vec<Stroke>,String>{
@@ -854,6 +894,52 @@ mod tests {
         for p in &encoded{render(&mut sparse_result,p,Transform::identity());}
         assert_eq!(sparse_result.data(),dense_result.data());
     }
+    #[test]
+    fn streaming_sparse_compositor_handles_legacy_png_and_unaligned_tile_boundaries(){
+        let mut p=Pixmap::new(258,131).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(80,120,180,170));
+        let mut bottom=from_pixmap(&p,(3,5)).unwrap();bottom.opacity=0.65;
+        assert_eq!(replacement_patch_dimensions(&bottom),Some((258,131)));
+        let mut t=Pixmap::new(259,132).unwrap();
+        for (i,px) in t.data_mut().chunks_exact_mut(4).enumerate(){
+            if i%7!=0{px.copy_from_slice(&[40,30,20,128]);}
+        }
+        let mut top=from_pixmap_tiled(&t,(11,9)).unwrap();top.opacity=0.73;
+        let history=vec![bottom,top];
+        let dense=replacement_baseline(&history,300,180).unwrap();
+        let sparse=sparse_replacement_baseline(&history,300,180).unwrap();
+        assert_eq!(sparse.to_pixmap().unwrap().data(),dense.data());
+    }
+
+    #[test]
+    fn streaming_sparse_large_patch_charges_records_not_bounding_area(){
+        // A 4K patch whose rectangle exceeds the former 4 Mi-pixel
+        // per-patch cap, but contains only two small tile records.
+        let (w,h)=(3840,2160);
+        let mut p=Pixmap::new(w,h).unwrap();
+        p.data_mut()[..4].copy_from_slice(&[100,40,20,128]);
+        let end=p.data().len();p.data_mut()[end-4..].copy_from_slice(&[30,40,50,255]);
+        let s=from_pixmap_tiled(&p,(0,0)).unwrap();
+        assert!(is_tiled(&s));drop(p);
+        let image=sparse_replacement_baseline(&[s.clone()],w,h).unwrap();
+        assert_eq!(image.pixel_xy(0,0),Some([100,40,20,128]));
+        assert_eq!(image.pixel_xy(w-1,h-1),Some([30,40,50,255]));
+        assert_eq!(image.pixel_xy(500,500),Some([0;4]));
+        assert!(image.logical_payload_bytes()<=2*128*128*4);
+        let mut mask=SelectionMask::empty(w,h).unwrap();
+        mask.edit_polygon(&[(0.,0.),(1.,0.),(1.,1.),(0.,1.)],crate::pixel_selection::EditMode::Replace);
+        let cleared=clear_composited_selection(&[s.clone()],w,h,&mask).unwrap().unwrap();
+        let result=sparse_replacement_baseline(&cleared,w,h).unwrap();
+        assert_eq!(result.pixel_xy(0,0),Some([0;4]));
+        assert_eq!(result.pixel_xy(w-1,h-1),Some([30,40,50,255]));
+        // Malformed trailing record must not publish a partially decoded layer.
+        let mut invalid=s;
+        let mut raw=STANDARD.decode(invalid.brush_texture_id.as_ref().unwrap().strip_prefix(TILE_PREFIX).unwrap()).unwrap();
+        raw.push(1);invalid.brush_texture_id=Some(format!("{TILE_PREFIX}{}",STANDARD.encode(raw)));
+        assert!(sparse_replacement_baseline(&[invalid.clone()],w,h).is_err());
+        assert!(clear_composited_selection(&[invalid],w,h,&mask).is_err());
+    }
+
     #[test]
     fn sparse_8k_color_selection_and_bucket_emit_only_selected_paint(){
         let (w,h)=(7680,4320);
