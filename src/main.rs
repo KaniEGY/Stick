@@ -2009,6 +2009,15 @@ struct LayerPreviewCacheEntry {
     data: FrameData,
     symbol_strokes: Vec<Option<Vec<Stroke>>>,
     texture: egui::TextureHandle,
+    raster: Option<raster_patch::IncrementalRasterLayer>,
+}
+
+// Only raster-only content with no additional compositing stage is
+// eligible. Mixed layers and transforms retain the full exporter path.
+fn raster_group_preview_eligible(layer:&Layer,data:&FrameData)->bool{
+    layer.background.is_none()&&layer.effect==LayerEffectPreset::None&&
+        data.media_items.is_empty()&&data.text_items.is_empty()&&data.symbol_instances.is_empty()&&
+        !data.motion_tween&&data.tween_mode==TweenMode::None&&data.strokes.iter().all(raster_patch::is_patch)
 }
 
 fn composited_layer_preview(
@@ -2021,7 +2030,7 @@ fn composited_layer_preview(
     ctx: &egui::Context,
 ) -> Option<egui::TextureHandle> {
     let size = [project.width.max(1), project.height.max(1)];
-    if let Some(entry) = cache.get(&layer_index) {
+    if let Some(entry) = cache.get_mut(&layer_index) {
         let symbols_match = entry.symbol_strokes.len() == data.symbol_instances.len()
             && entry.symbol_strokes.iter().zip(&data.symbol_instances).all(|(cached, instance)| {
                 cached.as_deref() == project.library_symbols.get(&instance.symbol_name)
@@ -2031,18 +2040,40 @@ fn composited_layer_preview(
             return Some(entry.texture.clone());
         }
     }
-    let rgba = exporter::render_layer_rgba(project, layer, data, frame_index)?;
-    let texture = ctx.load_texture(
-        format!("stick_composited_layer_{layer_index}"),
-        egui::ColorImage::from_rgba_unmultiplied([size[0] as usize, size[1] as usize], rgba.as_raw()),
-        egui::TextureOptions::LINEAR,
-    );
+    let eligible=raster_group_preview_eligible(layer,data);
+    if eligible{
+        if let Some(entry)=cache.get_mut(&layer_index){
+            if entry.size==size&&entry.effect==layer.effect&&entry.background==layer.background&&
+                raster_group_preview_eligible(layer,&entry.data)&&data.strokes.starts_with(&entry.data.strokes){
+                if let Some(raster)=entry.raster.as_mut(){
+                    if let Ok(updates)=raster.append(&data.strokes){
+                        for ((x,y),image) in updates{
+                            entry.texture.set_partial([x,y],image,egui::TextureOptions::LINEAR);
+                        }
+                        entry.data=data.clone();
+                        return Some(entry.texture.clone());
+                    }
+                }
+            }
+        }
+    }
+    // Build a fresh sparse cache only for eligible input. A failed
+    // append or unsupported geometry uses the established full renderer.
+    let sparse=if eligible{
+        raster_patch::IncrementalRasterLayer::build(&data.strokes,size[0],size[1]).ok()
+            .and_then(|r|r.full_image().ok().map(|image|(r,image)))
+    }else{None};
+    let (raster,image)=if let Some((r,image))=sparse{(Some(r),image)}else{
+        let rgba=exporter::render_layer_rgba(project,layer,data,frame_index)?;
+        (None,egui::ColorImage::from_rgba_unmultiplied([size[0] as usize,size[1] as usize],rgba.as_raw()))
+    };
+    let texture=ctx.load_texture(format!("stick_composited_layer_{layer_index}"),image,egui::TextureOptions::LINEAR);
     let symbol_strokes = data.symbol_instances.iter().map(|instance| {
         project.library_symbols.get(&instance.symbol_name)
             .map(|symbol| project.evaluate_symbol_strokes(symbol, frame_index).to_vec())
     }).collect();
     cache.insert(layer_index, LayerPreviewCacheEntry {
-        size, effect: layer.effect, background: layer.background, data: data.clone(), symbol_strokes, texture: texture.clone()
+        size, effect: layer.effect, background: layer.background, data: data.clone(), symbol_strokes, texture: texture.clone(), raster
     });
     Some(texture)
 }

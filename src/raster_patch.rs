@@ -264,7 +264,16 @@ fn sparse_replacement_baseline(strokes:&[Stroke],w:u32,h:u32)->Result<TileImage,
     if w==0||h==0||w>SPARSE_SIDE||h>SPARSE_SIDE{return Err("Sparse replacement canvas exceeds 8192 side limit".into());}
     if strokes.len()>2048{return Err("Raster frame exceeds replacement history budget".into());}
     let mut image=TileImage::with_cell_budget(w,h,DISPLACE_PIXELS)?;
-    let (mut replay,mut decoded,mut encoded)=(0u64,0u64,0usize);
+    append_sparse_patches(&mut image,strokes,&mut SparseReplayBudget::default())?;
+    image.acknowledge();
+    Ok(image)
+}
+#[derive(Clone,Copy,Default)]
+struct SparseReplayBudget{
+    replay:u64,decoded:u64,encoded:usize,
+}
+fn append_sparse_patches(image:&mut TileImage,strokes:&[Stroke],budget:&mut SparseReplayBudget)->Result<(),String>{
+    let (w,h)=(image.width(),image.height());
     for s in strokes{
         let (x,y,sw,sh)=replacement_geometry(s,w,h)?;
         let pixels=u64::from(sw)*u64::from(sh);
@@ -273,31 +282,80 @@ fn sparse_replacement_baseline(strokes:&[Stroke],w:u32,h:u32)->Result<TileImage,
         // than their potentially mostly transparent bounding rectangle.
         if replacement_patch_dimensions(s)!=Some((sw,sh)){return Err("Invalid sparse patch dimensions".into());}
         let id=s.brush_texture_id.as_deref().ok_or("Missing raster payload")?;
-        encoded=encoded.saturating_add(id.len());
-        if encoded>MAX_ENCODED{return Err("Sparse replacement exceeds encoded history budget".into());}
+        budget.encoded=budget.encoded.saturating_add(id.len());
+        if budget.encoded>MAX_ENCODED{return Err("Sparse replacement exceeds encoded history budget".into());}
         if let Some(data)=id.strip_prefix(TILE_PREFIX){
             let bytes=STANDARD.decode(data).map_err(|_|"Invalid embedded tile base64")?;
             visit_decoded_tiles(&bytes,|(tx,ty),tile|{
-                decoded=decoded.saturating_add(u64::from(tile.width())*u64::from(tile.height()));
-                if decoded>SPARSE_REPLAY_WORK{return Err("Sparse replacement exceeds patch decode budget");}
+                budget.decoded=budget.decoded.saturating_add(u64::from(tile.width())*u64::from(tile.height()));
+                if budget.decoded>SPARSE_REPLAY_WORK{return Err("Sparse replacement exceeds patch decode budget");}
                 if tile.data().chunks_exact(4).any(|p|p[3]!=0){
-                    image.composite_aligned_patch(&tile,(x+tx,y+ty),s.opacity,&mut replay,SPARSE_REPLAY_WORK)?;
+                    image.composite_aligned_patch(&tile,(x+tx,y+ty),s.opacity,&mut budget.replay,SPARSE_REPLAY_WORK)?;
                 }
                 Ok(())
             })?;
         }else{
-            decoded=decoded.saturating_add(pixels);
-            if pixels>DISPLACE_PIXELS||decoded>SPARSE_REPLAY_WORK{
+            budget.decoded=budget.decoded.saturating_add(pixels);
+            if pixels>DISPLACE_PIXELS||budget.decoded>SPARSE_REPLAY_WORK{
                 return Err("Sparse replacement exceeds patch decode budget".into());
             }
             let img=decode(s).ok_or("Invalid embedded raster patch")?;
             if (img.width(),img.height())!=(sw,sh){return Err("Replacement requires original raster size".into());}
-            image.composite_aligned_patch(&img,(x,y),s.opacity,&mut replay,SPARSE_REPLAY_WORK)?;
+            image.composite_aligned_patch(&img,(x,y),s.opacity,&mut budget.replay,SPARSE_REPLAY_WORK)?;
         }
     }
-    image.acknowledge();
-    Ok(image)
+    Ok(())
 }
+
+// Runtime-only group-opacity raster cache. History identity is held by
+// the caller's existing FrameData snapshot; only exact prefix appends
+// may use this path. Transactions share tile payloads until changed.
+pub(crate) struct IncrementalRasterLayer{
+    image:TileImage,
+    budget:SparseReplayBudget,
+    count:usize,
+}
+impl IncrementalRasterLayer{
+    const MAX_HISTORY:usize=256;
+    const MAX_HISTORY_BYTES:usize=4*1024*1024;
+    fn accepts(strokes:&[Stroke])->bool{
+        strokes.len()<=Self::MAX_HISTORY&&strokes.iter().all(is_patch)&&
+            strokes.iter().fold(0usize,|n,s|n.saturating_add(s.brush_texture_id.as_ref().map_or(0,|id|id.len())))<=Self::MAX_HISTORY_BYTES
+    }
+    pub(crate) fn build(strokes:&[Stroke],w:u32,h:u32)->Result<Self,String>{
+        if w==0||h==0||w>4096||h>4096||!Self::accepts(strokes){
+            return Err("Raster layer preview exceeds bounds".into());
+        }
+        let mut image=TileImage::with_cell_budget(w,h,DISPLACE_PIXELS)?;
+        let mut budget=SparseReplayBudget::default();
+        append_sparse_patches(&mut image,strokes,&mut budget)?;
+        image.acknowledge();
+        Ok(Self{image,budget,count:strokes.len()})
+    }
+    // Caller verifies exact old prefix (not only count). Stage all dirty
+    // color images before publishing the new cache or touching a texture.
+    pub(crate) fn append(&mut self,strokes:&[Stroke])->Result<Vec<((usize,usize),egui::ColorImage)>,String>{
+        if strokes.len()<self.count||!Self::accepts(strokes){
+            return Err("Raster layer history changed or exceeds bounds".into());
+        }
+        let mut image=self.image.clone();
+        let mut budget=self.budget;
+        append_sparse_patches(&mut image,&strokes[self.count..],&mut budget)?;
+        let mut updates=Vec::new();
+        for (l,t,r,b) in image.pending_upload_regions(){
+            let pix=image.region_pixmap((l,t,r,b))?;
+            updates.push(((l as usize,t as usize),pixmap_region_image(&pix,(0,0,r-l,b-t))));
+        }
+        image.acknowledge();
+        self.image=image;self.budget=budget;self.count=strokes.len();
+        Ok(updates)
+    }
+    pub(crate) fn full_image(&self)->Result<egui::ColorImage,String>{
+        let p=self.image.to_pixmap()?;
+        Ok(pixmap_region_image(&p,(0,0,p.width(),p.height())))
+    }
+}
+
 pub(crate) fn sparse_smart_selection(strokes:&[Stroke],w:u32,h:u32,seed:(u32,u32),
     tolerance:u8)->Result<SelectionMask,String>{
     let image=sparse_replacement_baseline(strokes,w,h)?;
@@ -893,6 +951,43 @@ mod tests {
         let mut sparse_result=Pixmap::new(260,260).unwrap();
         for p in &encoded{render(&mut sparse_result,p,Transform::identity());}
         assert_eq!(sparse_result.data(),dense_result.data());
+    }
+    #[test]
+    fn incremental_raster_group_preview_matches_full_render_and_local_updates(){
+        let (w,h)=(1024,768);
+        let mut dot=Pixmap::new(8,8).unwrap();
+        dot.fill(tiny_skia::Color::from_rgba8(80,140,220,160));
+        let mut history=vec![from_pixmap(&dot,(120,120)).unwrap()];
+        let mut cache=IncrementalRasterLayer::build(&history,w,h).unwrap();
+        let mut full=cache.full_image().unwrap();
+        let mut second=from_pixmap_tiled(&dot,(124,124)).unwrap();second.opacity=0.55;
+        history.push(second);
+        history.push(from_pixmap_tiled(&dot,(900,700)).unwrap());
+        let updates=cache.append(&history).unwrap();
+        assert!(updates.len()>=2);
+        let mut count=0;
+        for ((x,y),img) in updates{
+            count+=img.pixels.len();
+            for row in 0..img.size[1]{
+                let dst=(y+row)*w as usize+x;
+                let src=row*img.size[0];
+                full.pixels[dst..dst+img.size[0]].copy_from_slice(&img.pixels[src..src+img.size[0]]);
+            }
+        }
+        assert!(count<(w*h) as usize/4);
+        let dense=replacement_baseline(&history,w,h).unwrap();
+        let expected=pixmap_region_image(&dense,(0,0,w,h));
+        assert_eq!(full.pixels,expected.pixels);
+        assert_eq!(cache.full_image().unwrap().pixels,expected.pixels);
+        assert!(cache.append(&history).unwrap().is_empty());
+        // Invalid tail must leave both pixels and replay accounting unchanged.
+        let before=cache.full_image().unwrap();
+        let mut invalid=history[0].clone();invalid.points[0].x+=0.5;
+        history.push(invalid);
+        assert!(cache.append(&history).is_err());
+        assert_eq!(cache.full_image().unwrap().pixels,before.pixels);
+        history.pop();
+        assert!(cache.append(&history).unwrap().is_empty());
     }
     #[test]
     fn streaming_sparse_compositor_handles_legacy_png_and_unaligned_tile_boundaries(){

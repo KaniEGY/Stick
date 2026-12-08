@@ -345,6 +345,28 @@ impl RgbaTiles{
         self.acknowledge();
         Ok(())
     }
+    /// Reconstruct only a requested document-space rectangle. Missing
+    /// tiles are transparent. This does not allocate the full canvas.
+    pub(crate) fn region_pixmap(&self,(l,t,r,b):(u32,u32,u32,u32))->Result<tiny_skia::Pixmap,&'static str>{
+        if l>=r||t>=b||r>self.width()||b>self.height(){return Err("Invalid raster region");}
+        let mut dst=tiny_skia::Pixmap::new(r-l,b-t).ok_or("Could not allocate raster region")?;
+        let stride=(r-l) as usize*4;
+        for ty in t/TILE..=(b-1)/TILE{for tx in l/TILE..=(r-1)/TILE{
+            let Some(tile)=self.plane.tiles.get(&(tx,ty)) else{continue;};
+            let (tw,th)=self.plane.tile_size(tx,ty);
+            let (ox,oy)=(tx*TILE,ty*TILE);
+            let (x0,y0,x1,y1)=(l.max(ox),t.max(oy),r.min(ox+tw),b.min(oy+th));
+            for y in y0..y1{
+                let src=((y-oy)*tw+x0-ox) as usize;
+                let at=(y-t) as usize*stride+(x0-l) as usize*4;
+                let count=(x1-x0) as usize;
+                for (p,v) in dst.data_mut()[at..at+count*4].chunks_exact_mut(4).zip(&tile.data[src..src+count]){
+                    p.copy_from_slice(v);
+                }
+            }
+        }}
+        Ok(dst)
+    }
     pub(crate) fn to_pixmap(&self)->Result<tiny_skia::Pixmap,&'static str>{
         let mut p=tiny_skia::Pixmap::new(self.width(),self.height()).ok_or("Could not allocate RGBA crop output")?;
         self.write_dirty(&mut p)?;
