@@ -2022,11 +2022,7 @@ fn raster_group_preview_eligible(layer:&Layer,data:&FrameData)->bool{
 
 // Separate bounded cache for large sparse layers. Retain only the
 // sparse CPU plane, never a canvas-sized texture or dense CPU image.
-struct LargeLayerPreviewTile{
-    core:(u32,u32,u32,u32),
-    sample:(u32,u32,u32,u32),
-    texture:egui::TextureHandle,
-}
+type LargeLayerPreviewTile=raster_patch::PreviewTextureChunk;
 struct LargeLayerPreviewEntry{
     size:[u32;2],
     data:FrameData,
@@ -2074,10 +2070,10 @@ fn large_layer_preview<'a>(
     cache.insert(layer_index,LargeLayerPreviewEntry{size,data:data.clone(),tiles,bytes,raster});
     cache.get(&layer_index)
 }
-fn paint_large_layer_preview(entry:&LargeLayerPreviewEntry,painter:&egui::Painter,opacity:f32,
+fn paint_large_layer_preview(tiles:&[LargeLayerPreviewTile],painter:&egui::Painter,opacity:f32,
     to_screen:&impl Fn(egui::Pos2)->egui::Pos2){
     let tint=egui::Color32::from_white_alpha((opacity*255.).round() as u8);
-    for tile in &entry.tiles{
+    for tile in tiles{
         let (l,t,r,b)=tile.core;
         let (sl,st,sr,sb)=tile.sample;
         let (sw,sh)=((sr-sl) as f32,(sb-st) as f32);
@@ -13102,7 +13098,7 @@ impl eframe::App for StickApp {
                             let frame=layer.keyframes.get(&self.current_frame)?;
                             if !frame.media_items.is_empty()||!frame.text_items.is_empty()||!frame.symbol_instances.is_empty()||
                                 frame.motion_tween||frame.tween_mode!=crate::project::TweenMode::None{return None;}
-                            self.displacement_preview_cache.texture(ctx,(self.active_layer_idx,self.current_frame),&frame.strokes,stroke,
+                            self.displacement_preview_cache.display(ctx,(self.active_layer_idx,self.current_frame),&frame.strokes,stroke,
                                 self.project.width,self.project.height,self.pixel_selection.as_ref(),settings)
                         })
                     }else{self.displacement_preview_cache.clear();None}
@@ -13125,8 +13121,13 @@ impl eframe::App for StickApp {
                     // Export applies layer opacity once after painting its artwork.
                     // Match that group-opacity behavior on the canvas too.
                     let mut group_preview = false;
-                    if let Some(texture)=displacement_texture.as_ref().filter(|_|layer_index==self.active_layer_idx){
+                    if let Some(display)=displacement_texture.as_ref().filter(|_|layer_index==self.active_layer_idx){
                         group_preview=true;
+                        match display{
+                        raster_patch::DisplacementDisplay::Chunks(tiles)=>{
+                            paint_large_layer_preview(tiles,&paper_painter,l_op,&to_screen);
+                        }
+                        raster_patch::DisplacementDisplay::Dense(texture)=>{
                         let mut mesh=egui::Mesh::with_texture(texture.id());
                         let tint=egui::Color32::from_white_alpha((l_op*255.).round() as u8);
                         for (x,y,u,v) in [(0.,0.,0.,0.),(stage_w,0.,1.,0.),(stage_w,stage_h,1.,1.),(0.,stage_h,0.,1.)]{
@@ -13134,6 +13135,8 @@ impl eframe::App for StickApp {
                         }
                         mesh.indices.extend_from_slice(&[0,1,2,0,2,3]);
                         paper_painter.add(egui::Shape::mesh(mesh));
+                        }
+                        }
                     }
                     // Larger canvases cannot use the old full-size texture
                     // path. Composite eligible sparse groups into bounded
@@ -13149,7 +13152,7 @@ impl eframe::App for StickApp {
                             large_preview_bytes+=entry.bytes;
                             used_large_previews.push(layer_index);
                             group_preview=true;
-                            paint_large_layer_preview(entry,&paper_painter,l_op,&to_screen);
+                            paint_large_layer_preview(&entry.tiles,&paper_painter,l_op,&to_screen);
                         }
                     }
                     if !group_preview && !layer.is_guide && l_op < 1.0 && used_layer_previews.len() < preview_slots
