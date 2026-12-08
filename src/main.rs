@@ -2020,6 +2020,60 @@ fn raster_group_preview_eligible(layer:&Layer,data:&FrameData)->bool{
         !data.motion_tween&&data.tween_mode==TweenMode::None&&data.strokes.iter().all(raster_patch::is_patch)
 }
 
+// Separate bounded cache for large sparse layers. No canvas-sized
+// texture or resident CPU plane is retained by these entries.
+struct LargeLayerPreviewTile{
+    core:(u32,u32,u32,u32),
+    sample:(u32,u32,u32,u32),
+    texture:egui::TextureHandle,
+}
+struct LargeLayerPreviewEntry{
+    size:[u32;2],
+    data:FrameData,
+    tiles:Vec<LargeLayerPreviewTile>,
+    bytes:u64,
+}
+const LARGE_LAYER_PREVIEW_BYTES:u64=32*1024*1024;
+fn large_layer_preview<'a>(
+    cache:&'a mut HashMap<usize,LargeLayerPreviewEntry>,layer_index:usize,
+    size:[u32;2],data:&FrameData,ctx:&egui::Context,budget:u64
+)->Option<&'a LargeLayerPreviewEntry>{
+    let unchanged=cache.get(&layer_index).is_some_and(|entry|entry.size==size&&entry.data==*data);
+    if unchanged{
+        return cache.get(&layer_index).filter(|entry|entry.bytes<=budget);
+    }
+    let chunks=raster_patch::large_raster_preview_chunks(&data.strokes,size[0],size[1],budget).ok()?;
+    let bytes=chunks.iter().map(|c|c.image.pixels.len() as u64*4).sum();
+    let mut tiles=Vec::with_capacity(chunks.len());
+    for chunk in chunks{
+        let texture=ctx.load_texture(format!("stick_large_layer_{layer_index}_{}_{}",chunk.core.0,chunk.core.1),
+            chunk.image,egui::TextureOptions::LINEAR);
+        tiles.push(LargeLayerPreviewTile{core:chunk.core,sample:chunk.sample,texture});
+    }
+    cache.insert(layer_index,LargeLayerPreviewEntry{size,data:data.clone(),tiles,bytes});
+    cache.get(&layer_index)
+}
+fn paint_large_layer_preview(entry:&LargeLayerPreviewEntry,painter:&egui::Painter,opacity:f32,
+    to_screen:&impl Fn(egui::Pos2)->egui::Pos2){
+    let tint=egui::Color32::from_white_alpha((opacity*255.).round() as u8);
+    for tile in &entry.tiles{
+        let (l,t,r,b)=tile.core;
+        let (sl,st,sr,sb)=tile.sample;
+        let (sw,sh)=((sr-sl) as f32,(sb-st) as f32);
+        let mut mesh=egui::Mesh::with_texture(tile.texture.id());
+        // Draw only each disjoint core. The surrounding texels are
+        // sampled by linear filtering, never painted as overlapping quads.
+        for (x,y) in [(l,t),(r,t),(r,b),(l,b)]{
+            mesh.vertices.push(egui::epaint::Vertex{
+                pos:to_screen(egui::pos2(x as f32,y as f32)),
+                uv:egui::pos2((x-sl) as f32/sw,(y-st) as f32/sh),color:tint,
+            });
+        }
+        mesh.indices.extend_from_slice(&[0,1,2,0,2,3]);
+        painter.add(egui::Shape::mesh(mesh));
+    }
+}
+
 fn composited_layer_preview(
     cache: &mut HashMap<usize, LayerPreviewCacheEntry>,
     project: &AniProject,
@@ -2298,6 +2352,7 @@ struct StickApp {
     native_pen:stylus::NativePenMonitor,
     texture_cache: HashMap<String, egui::TextureHandle>,
     layer_preview_cache: HashMap<usize, LayerPreviewCacheEntry>,
+    large_layer_preview_cache: HashMap<usize, LargeLayerPreviewEntry>,
     status_message: String,
     audio_sink: Option<(OutputStream, Vec<Sink>)>,
     audio_scrub_output: Option<(OutputStream, OutputStreamHandle)>,
@@ -2544,6 +2599,7 @@ impl StickApp {
             native_pen:Default::default(),
             texture_cache: HashMap::new(),
             layer_preview_cache: HashMap::new(),
+            large_layer_preview_cache: HashMap::new(),
             status_message: "Stick Studio Ready".to_string(),
             audio_sink: None,
             audio_scrub_output: None,
@@ -3473,7 +3529,7 @@ impl StickApp {
         self.layer_effect_window = None;
         self.pending_delete_layer = None;
         self.layer_rename_index = None;
-        self.layer_preview_cache.clear();
+        self.layer_preview_cache.clear();self.large_layer_preview_cache.clear();
         self.pose_drag_joint = None;
         self.pose_edit_mode = self.project.pose_guide.visible && !self.pose_rig_locked();
         // Restore only the immutable field paired with this exact project
@@ -3633,7 +3689,7 @@ impl StickApp {
             self.has_unsaved_changes=true;
         }
         self.clear_cel_selection();
-        self.layer_preview_cache.clear();
+        self.layer_preview_cache.clear();self.large_layer_preview_cache.clear();
         self.wet_preview_cache.clear();
         self.status_message=tr(lang,"Selected pixels cleared; raster frame baked. Undo restores original patches.",
             "تم مسح البكسلات المحددة ودمج فريم الراستر. التراجع يعيد الضربات الأصلية.");
@@ -3679,7 +3735,7 @@ impl StickApp {
                         .and_then(|l|l.keyframes.get_mut(&self.current_frame)){
                         frame.strokes.extend(patches);self.has_unsaved_changes=true;
                     }
-                    self.layer_preview_cache.clear();self.wet_preview_cache.clear();
+                    self.layer_preview_cache.clear();self.large_layer_preview_cache.clear();self.wet_preview_cache.clear();
                 }
                 Ok(_)=>{},
                 Err(e)=>self.status_message=e,
@@ -4734,7 +4790,7 @@ impl StickApp {
                     self.selected_stroke_indices.clear();
                     self.selected_vector_nodes.clear();
                     self.selected_vector_node=None;
-                    self.layer_preview_cache.clear();
+                    self.layer_preview_cache.clear();self.large_layer_preview_cache.clear();
                     self.wet_preview_cache.clear();
                     self.record_frame_drawn_activity(now_time);
                     self.status_message=tr(self.config.lang,"Displacement applied; undo restores original raster patches.",
@@ -5508,7 +5564,7 @@ impl StickApp {
         self.layer_settings_window = None;
         self.layer_effect_window = None;
         self.texture_cache.clear();
-        self.layer_preview_cache.clear();
+        self.layer_preview_cache.clear();self.large_layer_preview_cache.clear();
         self.current_project_path = None;
         self.wet_session.clear();
         self.wet_preview_cache.clear();
@@ -10255,7 +10311,7 @@ impl eframe::App for StickApp {
             }
             if changed {
                 self.has_unsaved_changes=true;
-                self.layer_preview_cache.remove(&idx);
+                self.layer_preview_cache.remove(&idx);self.large_layer_preview_cache.remove(&idx);
             }
             if enable_transparency_grid {
                 self.config.canvas_appearance.paper_override=true;
@@ -13011,6 +13067,8 @@ impl eframe::App for StickApp {
                 .saturating_mul(u64::from(self.project.height.max(1))).saturating_mul(4);
             let preview_slots = ((64 * 1024 * 1024u64) / preview_bytes.max(1)).min(8) as usize;
             let mut used_layer_previews = Vec::new();
+            let mut used_large_previews=Vec::new();
+            let mut large_preview_bytes=0u64;
             // Replacement-aware preview is drawn at the active layer's normal
             // stack position, never over its original pixels.
             let displacement_texture=if let Some(stroke)=self.current_stroke.as_ref(){
@@ -13055,6 +13113,23 @@ impl eframe::App for StickApp {
                         }
                         mesh.indices.extend_from_slice(&[0,1,2,0,2,3]);
                         paper_painter.add(egui::Shape::mesh(mesh));
+                    }
+                    // Larger canvases cannot use the old full-size texture
+                    // path. Composite eligible sparse groups into bounded
+                    // padded chunks at the original stack position.
+                    if !group_preview&&!layer.is_guide&&l_op.is_finite()&&l_op<1.&&
+                        (self.project.width>4096||self.project.height>4096)&&
+                        self.project.width<=8192&&self.project.height<=8192&&
+                        used_large_previews.len()<4&&large_preview_bytes<LARGE_LAYER_PREVIEW_BYTES&&
+                        raster_group_preview_eligible(layer,&fd)&&!fd.strokes.is_empty(){
+                        if let Some(entry)=large_layer_preview(&mut self.large_layer_preview_cache,layer_index,
+                            [self.project.width,self.project.height],&fd,ctx,
+                            LARGE_LAYER_PREVIEW_BYTES-large_preview_bytes){
+                            large_preview_bytes+=entry.bytes;
+                            used_large_previews.push(layer_index);
+                            group_preview=true;
+                            paint_large_layer_preview(entry,&paper_painter,l_op,&to_screen);
+                        }
                     }
                     if !group_preview && !layer.is_guide && l_op < 1.0 && used_layer_previews.len() < preview_slots
                         && self.project.width <= 4096 && self.project.height <= 4096
@@ -13197,6 +13272,7 @@ impl eframe::App for StickApp {
                 }
             }
             self.layer_preview_cache.retain(|index,_| used_layer_previews.contains(index));
+            self.large_layer_preview_cache.retain(|index,_|used_large_previews.contains(index));
 
             if let Some((layer_index,media_index))=canvas_media_select {
                 self.active_layer_idx=layer_index;
@@ -13706,6 +13782,32 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tool_discovery_tests {
     use super::*;
+
+    #[test]
+    fn large_layer_cache_reuses_exact_content_and_respects_remaining_budget(){
+        let ctx=egui::Context::default();
+        let mut p=tiny_skia::Pixmap::new(2,2).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(20,70,140,180));
+        let mut data=FrameData::default();
+        data.strokes.push(raster_patch::from_pixmap_tiled(&p,(254,254)).unwrap());
+        let mut cache=HashMap::new();
+        let size=[7680,4320];
+        let entry=large_layer_preview(&mut cache,0,size,&data,&ctx,LARGE_LAYER_PREVIEW_BYTES).unwrap();
+        let bytes=entry.bytes;
+        assert_eq!(entry.tiles.len(),4);
+        let first=entry.tiles[0].texture.clone();
+        assert_eq!(large_layer_preview(&mut cache,0,size,&data,&ctx,bytes).unwrap().tiles[0].texture.id(),first.id());
+        assert!(large_layer_preview(&mut cache,0,size,&data,&ctx,bytes-1).is_none());
+        data.strokes.push(raster_patch::from_pixmap_tiled(&p,(7678,4318)).unwrap());
+        let updated=large_layer_preview(&mut cache,0,size,&data,&ctx,LARGE_LAYER_PREVIEW_BYTES).unwrap();
+        assert_ne!(updated.tiles[0].texture.id(),first.id());
+        assert_eq!(updated.tiles.len(),5);
+        let retained=updated.tiles[0].texture.clone();
+        data.strokes[0].points[0].x+=0.5;
+        assert!(large_layer_preview(&mut cache,0,size,&data,&ctx,LARGE_LAYER_PREVIEW_BYTES).is_none());
+        assert_eq!(cache[&0].tiles[0].texture.id(),retained.id());
+    }
+
 
     #[test]
     fn raster_group_preview_reuses_append_and_invalidates_changed_context(){

@@ -480,6 +480,64 @@ impl IncrementalRasterLayer{
     }
 }
 
+// Large editor previews have disjoint 256-pixel cores and a one-pixel
+// sampling apron. Transparent neighboring cores are included where
+// filtering would otherwise truncate a visible edge.
+const PREVIEW_CORE:u32=256;
+pub(crate) const LARGE_PREVIEW_LAYER_BYTES:u64=16*1024*1024;
+pub(crate) struct LargeRasterPreviewChunk{
+    pub(crate) core:(u32,u32,u32,u32),
+    pub(crate) sample:(u32,u32,u32,u32),
+    pub(crate) image:egui::ColorImage,
+}
+pub(crate) fn large_raster_preview_chunks(strokes:&[Stroke],w:u32,h:u32,byte_budget:u64)
+    ->Result<Vec<LargeRasterPreviewChunk>,String>{
+    if !IncrementalRasterLayer::accepts(strokes){
+        return Err("Large preview exceeds history budget".into());
+    }
+    let image=sparse_replacement_baseline(strokes,w,h)?;
+    let mut keys=std::collections::BTreeSet::new();
+    image.visit_nonempty_tiles(|(ox,oy),tile|{
+        let (tw,th)=(tile.width(),tile.height());
+        let (mut l,mut t,mut r,mut b)=(tw,th,0u32,0u32);
+        for (i,p) in tile.data().chunks_exact(4).enumerate(){
+            if p[3]==0{continue;}
+            let (x,y)=((i%tw as usize) as u32,(i/tw as usize) as u32);
+            l=l.min(x);t=t.min(y);r=r.max(x+1);b=b.max(y+1);
+        }
+        if l>=r||t>=b{return Ok(());}
+        // Expand nontransparent bounds for the bilinear footprint.
+        let (l,t,r,b)=((ox+l).saturating_sub(1),(oy+t).saturating_sub(1),(ox+r+1).min(w),(oy+b+1).min(h));
+        for cy in t/PREVIEW_CORE..=(b-1)/PREVIEW_CORE{
+            for cx in l/PREVIEW_CORE..=(r-1)/PREVIEW_CORE{
+                keys.insert((cx,cy));
+                if keys.len()>256{return Err("Large preview exceeds chunk count budget".into());}
+            }
+        }
+        Ok(())
+    })?;
+    let mut plan=Vec::new();
+    let mut bytes=0u64;
+    for (cx,cy) in keys{
+        let (l,t)=(cx*PREVIEW_CORE,cy*PREVIEW_CORE);
+        let (r,b)=((l+PREVIEW_CORE).min(w),(t+PREVIEW_CORE).min(h));
+        let sample=(l.saturating_sub(1),t.saturating_sub(1),(r+1).min(w),(b+1).min(h));
+        bytes=bytes.saturating_add(u64::from(sample.2-sample.0)*u64::from(sample.3-sample.1)*4);
+        if bytes>byte_budget.min(LARGE_PREVIEW_LAYER_BYTES){return Err("Large preview exceeds texture budget".into());}
+        plan.push(((l,t,r,b),sample));
+    }
+    // All geometry and payload limits are checked before color images
+    // are produced; no GPU texture is created by this function.
+    let mut chunks=Vec::new();
+    chunks.try_reserve_exact(plan.len()).map_err(|_|"Could not allocate large preview chunks")?;
+    for (core,sample) in plan{
+        let pix=image.region_pixmap(sample)?;
+        let color=pixmap_region_image(&pix,(0,0,pix.width(),pix.height()));
+        chunks.push(LargeRasterPreviewChunk{core,sample,image:color});
+    }
+    Ok(chunks)
+}
+
 pub(crate) fn sparse_smart_selection(strokes:&[Stroke],w:u32,h:u32,seed:(u32,u32),
     tolerance:u8)->Result<SelectionMask,String>{
     let image=sparse_replacement_baseline(strokes,w,h)?;
@@ -1120,6 +1178,34 @@ mod tests {
         let mut sparse_result=Pixmap::new(260,260).unwrap();
         for p in &encoded{render(&mut sparse_result,p,Transform::identity());}
         assert_eq!(sparse_result.data(),dense_result.data());
+    }
+    #[test]
+    fn large_preview_chunks_preserve_core_and_filter_apron_without_full_canvas(){
+        let (w,h)=(7680,4320);
+        let mut p=Pixmap::new(2,2).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(120,80,200,160));
+        // Paint ends exactly at a core edge: the adjacent transparent
+        // core is needed for the half-texel filter footprint.
+        let history=vec![from_pixmap_tiled(&p,(254,254)).unwrap(),
+            from_pixmap(&p,(w-2,h-2)).unwrap()];
+        let chunks=large_raster_preview_chunks(&history,w,h,LARGE_PREVIEW_LAYER_BYTES).unwrap();
+        assert_eq!(chunks.len(),5);
+        assert!(chunks.iter().any(|c|c.core.0==256&&c.core.1==256));
+        let plane=sparse_replacement_baseline(&history,w,h).unwrap();
+        let mut bytes=0u64;
+        for chunk in &chunks{
+            let (l,t,r,b)=chunk.sample;
+            let expected=plane.region_pixmap(chunk.sample).unwrap();
+            assert_eq!(chunk.image.pixels,pixmap_region_image(&expected,(0,0,r-l,b-t)).pixels);
+            assert!(chunk.core.0>=l&&chunk.core.1>=t&&chunk.core.2<=r&&chunk.core.3<=b);
+            assert!(chunk.image.size[0]<=258&&chunk.image.size[1]<=258);
+            bytes+=chunk.image.pixels.len() as u64*4;
+        }
+        assert!(bytes<2*1024*1024);
+        assert!(large_raster_preview_chunks(&history,w,h,bytes-1).is_err());
+        let mut bad=history.clone();bad[0].points[0].x+=0.5;
+        assert!(large_raster_preview_chunks(&bad,w,h,LARGE_PREVIEW_LAYER_BYTES).is_err());
+        assert!(large_raster_preview_chunks(&history,8193,h,LARGE_PREVIEW_LAYER_BYTES).is_err());
     }
     #[test]
     fn incremental_raster_group_preview_matches_full_render_and_local_updates(){
