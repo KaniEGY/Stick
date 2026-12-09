@@ -1933,8 +1933,46 @@ fn draw_stick_timeline_cell(painter: &egui::Painter, rect: egui::Rect, is_keyfra
     }
 }
 
+// Estimate the large owned payloads of a cloned history document. This
+// is a retention budget, not a process RSS limit or a serialized size.
+const HISTORY_PROJECT_BYTES:usize=128*1024*1024;
+fn history_project_bytes(p:&AniProject)->usize{
+    use std::mem::size_of;
+    fn stroke_bytes(strokes:&[Stroke])->usize{
+        strokes.iter().fold(strokes.len().saturating_mul(size_of::<Stroke>()),|n,s|
+            n.saturating_add(s.points.len().saturating_mul(size_of::<StrokePoint>()))
+                .saturating_add(s.brush_texture_id.as_ref().map_or(0,String::len)))
+    }
+    fn frame_bytes(f:&FrameData)->usize{
+        let mut n=stroke_bytes(&f.strokes).saturating_add(f.label.len());
+        for m in &f.media_items{n=n.saturating_add(size_of::<MediaItem>()).saturating_add(m.path.len());}
+        for t in &f.text_items{n=n.saturating_add(size_of::<TextItem>()).saturating_add(t.content.len());}
+        for s in &f.symbol_instances{n=n.saturating_add(size_of::<crate::project::SymbolInstance>()).saturating_add(s.symbol_name.len());}
+        n
+    }
+    let mut n=size_of::<AniProject>().saturating_add(p.xp_credited_frames.len().saturating_mul(size_of::<usize>()));
+    for l in &p.layers{
+        n=n.saturating_add(size_of::<Layer>()).saturating_add(l.name.len());
+        for f in l.keyframes.values(){n=n.saturating_add(size_of::<FrameData>()+64).saturating_add(frame_bytes(f));}
+    }
+    for a in &p.audio_tracks{
+        n=n.saturating_add(size_of::<crate::project::AudioTrack>()).saturating_add(a.name.len())
+            .saturating_add(a.file_path.len()).saturating_add(a.waveform_peaks.len().saturating_mul(size_of::<f32>()));
+    }
+    for (name,s) in &p.library_symbols{
+        n=n.saturating_add(name.len()).saturating_add(s.name.len()).saturating_add(size_of::<crate::project::Symbol>()+64)
+            .saturating_add(stroke_bytes(&s.strokes));
+        for strokes in s.nested_keyframes.values(){n=n.saturating_add(64).saturating_add(stroke_bytes(strokes));}
+    }
+    n
+}
+fn timeline_interaction_id(layer:Option<usize>,frame:usize)->egui::Id{
+    egui::Id::new(("stick_timeline_address",layer,frame))
+}
+
 struct HistorySnapshot {
     project: AniProject,
+    estimated_project_bytes:usize,
     moisture:Option<custom_brush::MoistureHistorySnapshot>,
     timeline_length: usize,
     current_frame: usize,
@@ -3635,6 +3673,7 @@ impl StickApp {
         });
         HistorySnapshot {
             project: self.project.clone(),
+            estimated_project_bytes:history_project_bytes(&self.project),
             moisture,
             timeline_length: self.timeline_length,
             current_frame: self.current_frame,
@@ -4001,10 +4040,28 @@ impl StickApp {
         }
     }
 
+    fn trim_project_history(&mut self){
+        let mut total=self.undo_stack.iter().chain(self.redo_stack.iter())
+            .fold(0usize,|n,s|n.saturating_add(s.estimated_project_bytes));
+        // Retain at least the nearest step in each nonempty direction.
+        // A single huge project may exceed the target; never silently
+        // disable the immediately available Undo/Redo.
+        while total>HISTORY_PROJECT_BYTES{
+            let undo=self.undo_stack.len();
+            let redo=self.redo_stack.len();
+            let removed=if undo>1&&undo>=redo{self.undo_stack.remove(0)}
+                else if redo>1{self.redo_stack.remove(0)}
+                else if undo>1{self.undo_stack.remove(0)}
+                else{break;};
+            total=total.saturating_sub(removed.estimated_project_bytes);
+        }
+    }
+
     fn push_undo_snapshot(&mut self, snapshot: HistorySnapshot) {
         if self.undo_stack.len() >= 60 { self.undo_stack.remove(0); }
         self.undo_stack.push(snapshot);
         self.redo_stack.clear();
+        self.trim_project_history();
         self.trim_moisture_history();
     }
 
@@ -4012,6 +4069,7 @@ impl StickApp {
         if let Some(prev) = self.undo_stack.pop() {
             self.redo_stack.push(self.take_snapshot());
             self.restore_snapshot(prev);
+            self.trim_project_history();
             self.trim_moisture_history();
             self.play_sfx(SfxType::UiClick);
             self.status_message = tr(self.config.lang, "Undo", "تراجع");
@@ -4022,6 +4080,7 @@ impl StickApp {
         if let Some(next) = self.redo_stack.pop() {
             self.undo_stack.push(self.take_snapshot());
             self.restore_snapshot(next);
+            self.trim_project_history();
             self.trim_moisture_history();
             self.play_sfx(SfxType::UiClick);
             self.status_message = tr(self.config.lang, "Redo", "إعادة");
@@ -10990,8 +11049,8 @@ impl eframe::App for StickApp {
                         ui.allocate_space(egui::vec2(first_frame as f32*cell_w,header_h));
                         for f in first_frame+1..=last_frame {
                             let is_c = self.current_frame == f;
-                            let (r, resp) = ui.allocate_exact_size(
-                                egui::vec2(cell_w, header_h), egui::Sense::click_and_drag());
+                            let (_,r)=ui.allocate_space(egui::vec2(cell_w,header_h));
+                            let resp=ui.interact(r,timeline_interaction_id(None,f),egui::Sense::click_and_drag());
                             if advanced {
                                 advanced_timeline::render_ruler_cell(ui.painter(),r,f,
                                     self.project.fps,is_c,self.config.timeline_show_timecodes);
@@ -11111,8 +11170,10 @@ impl eframe::App for StickApp {
                                     timeline_styles::ClipFrameSource::EvaluateTween =>
                                         clip_evaluated.as_ref(),
                                 };
-                                let (cr, cresp) = ui.allocate_exact_size(
-                                    egui::vec2(cell_w,row_h),egui::Sense::click_and_drag());
+                                let (_,cr)=ui.allocate_space(egui::vec2(cell_w,row_h));
+                                // Virtualized cells must retain their actual
+                                // address when the first visible frame changes.
+                                let cresp=ui.interact(cr,timeline_interaction_id(Some(l_idx),f),egui::Sense::click_and_drag());
                                 let address=advanced_timeline::CelAddress{layer:l_idx,frame:f};
                                 let selected_key=self.advanced_selected_cels.contains(&address);
                                 let cell = self.config.timeline_cell_color;
@@ -11824,6 +11885,10 @@ impl eframe::App for StickApp {
             self.show_timeline_settings = open;
         }
 
+        // A source cell may scroll outside the virtualized range while
+        // dragging. Cancel an unhandled release instead of retaining
+        // stale drag ownership for a subsequent gesture.
+        if !pointer_down {self.timeline_cel_drag=None;}
         if let Some((selected,layer_delta,frame_delta,mode))=advanced_relocate_request {
             // Rejected drags must not create an Undo snapshot.
             let mut next=self.project.clone();
@@ -14711,6 +14776,41 @@ mod tool_discovery_tests {
         app.set_perspective_visible(false);
         assert!(!app.perspective_visible());
         assert!(app.project.layers[idx].locked);
+    }
+
+    #[test]
+    fn timeline_interaction_ids_are_addressed_not_viewport_relative(){
+        let before=timeline_interaction_id(Some(2),45);
+        // Frame 45 may occupy a different allocation position after scroll.
+        let after=timeline_interaction_id(Some(2),45);
+        assert_eq!(before,after);
+        assert_ne!(before,timeline_interaction_id(Some(2),46));
+        assert_ne!(before,timeline_interaction_id(Some(3),45));
+        assert_ne!(before,timeline_interaction_id(None,45));
+    }
+
+    #[test]
+    fn project_history_budget_preserves_nearest_undo_and_redo(){
+        let mut app=StickApp::new(&egui::Context::default());
+        let baseline=history_project_bytes(&app.project);
+        let mut stroke=Stroke{points:vec![StrokePoint{x:1.,y:2.,pressure:1.,pen:None};1000],
+            color:[0,0,0,255],fill_color:None,base_width:2.,is_vector:false,
+            brush_preset:KritaBrushPreset::GPenInk,opacity:1.,brush_texture_id:None,tip_shape:BrushTipShape::Round};
+        stroke.brush_texture_id=Some("x".repeat(1024));
+        app.project.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(stroke);
+        assert!(history_project_bytes(&app.project)>=baseline+1000*std::mem::size_of::<StrokePoint>()+1024);
+        for i in 0..6{
+            let mut snap=app.take_snapshot();snap.timeline_length=i+1;
+            snap.estimated_project_bytes=HISTORY_PROJECT_BYTES/3;
+            if i<4{app.undo_stack.push(snap);}else{app.redo_stack.push(snap);}
+        }
+        app.trim_project_history();
+        assert_eq!(app.undo_stack.last().unwrap().timeline_length,4);
+        assert_eq!(app.redo_stack.last().unwrap().timeline_length,6);
+        assert!(app.undo_stack.iter().chain(app.redo_stack.iter()).map(|s|s.estimated_project_bytes).sum::<usize>()<=HISTORY_PROJECT_BYTES);
+        app.undo_stack.last_mut().unwrap().estimated_project_bytes=HISTORY_PROJECT_BYTES*2;
+        app.trim_project_history();
+        assert_eq!(app.undo_stack.len(),1);assert_eq!(app.redo_stack.len(),1);
     }
 
     #[test]

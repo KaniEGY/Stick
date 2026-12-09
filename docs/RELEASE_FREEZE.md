@@ -1,6 +1,6 @@
 # Stick Release Freeze — first public brush-engine update
 
-Status: **release candidate preparation**. Stable publication is not yet authorized by passing QA; the owner has requested release after validation. Keep main unchanged while the candidate is being tested. This is the working handoff for all future chats.
+Status: **release blocked by owner manual QA — stability sprint**. Stable publication is not yet authorized by passing QA; the owner has requested release after validation. Keep main unchanged while the candidate is being tested. This is the working handoff for all future chats.
 
 ## Scope
 
@@ -38,3 +38,9 @@ No physical Windows GUI/tablet/network QA has been performed by the assistant. T
 4. Continue targeted security, FFmpeg, persistence and installer/updater QA per release. Prefer small independently releasable versions rather than holding all features for one huge update.
 
 Update this file and the copyable handoff after each phase. Do not merge future feature work without the owner's approval for that release.
+
+## Manual QA report and revised stabilization scope (Commit 137)
+
+Owner tested the prior build and reported many brush problems, increasing lag/freezing after drawing many strokes, timeline glitches and UI quality issues. These are real release blockers despite green CI. Do not merge or publish stable. Owner also requests Animated Brush in both Drawing and Animation workspaces: subtle persistent line jitter and width variation after drawing. Do not implement it on an unstable renderer. Plan it as a deterministic time/frame-based effect (non-destructive original points, preview and export consistency, bounded repaint, compatibility and undo tests); PNG uses a defined still phase, animation exports use frame time. Defer UI redesign and animated brush to an independently testable follow-up; prioritize brush correctness, long-session performance and timeline interactions first.
+
+Commit 137 addresses two inspected potential contributors: undo/redo retained full-project clone payloads are estimated and capped to a 128 MiB target, preserving at least nearest step per nonempty direction (single huge snapshot may exceed target; oldest history can be shortened). This is not an RSS cap and cloning a current large project still costs time. Virtualized timeline ruler/cell IDs now use absolute frame and layer addresses rather than allocation order; unhandled pointer release cancels stale drag. Thumbnail fill vertices and media/text drawings now consume the existing per-cell preview work budget; media max 64, text max 12. These are targeted fixes, not proof all user-reported issues are solved. CI pending. Next measure dense-stroke redraw/commit/undo and inspect brush-specific failures and timeline drag/hold/tween interactions; verify candidate on owner Windows before release. Collect specific reproduction steps/screenshots when available, but continue automated fixes independently. Do not increase scope to the deferred large-canvas/brush compatibility roadmap before stable acceptance.

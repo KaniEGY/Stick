@@ -236,16 +236,21 @@ fn draw_clip_stroke<F>(
     // Fills need a closed thumbnail shape, not just their contour. Cap the
     // number of preview vertices so pathological bucket contours stay cheap.
     if let Some(fill)=stroke.fill_color {
-        let step=((stroke.points.len().saturating_sub(1))/256).max(1);
-        let polygon:Vec<_>=stroke.points.iter().step_by(step)
-            .map(|p|to_preview(p.x,p.y)).collect();
-        if polygon.len()>=3 {
-            let fill_color=clip_rgba(fill,stroke.opacity,layer_opacity);
-            if let Some(mesh)=crate::fill_render::solid_polygon_mesh(&polygon,fill_color) {
-                painter.add(egui::Shape::mesh(mesh));
+        let cap=(*budget).min(256);
+        if cap>=3{
+            let step=stroke.points.len().div_ceil(cap).max(1);
+            let polygon:Vec<_>=stroke.points.iter().step_by(step).take(cap)
+                .map(|p|to_preview(p.x,p.y)).collect();
+            *budget=budget.saturating_sub(polygon.len());
+            if polygon.len()>=3 {
+                let fill_color=clip_rgba(fill,stroke.opacity,layer_opacity);
+                if let Some(mesh)=crate::fill_render::solid_polygon_mesh(&polygon,fill_color) {
+                    painter.add(egui::Shape::mesh(mesh));
+                }
             }
         }
     }
+    if *budget==0{return;}
 
     let step=((stroke.points.len().saturating_sub(1))/(*budget).max(1)).max(1);
     let mut last:Option<egui::Pos2>=None;
@@ -314,7 +319,9 @@ pub fn draw_clip_cell(
     // Media bytes live in the editor texture cache, so timeline_styles cannot
     // sample them directly. Still show their real transformed footprint rather
     // than a detached corner badge.
-    for media in &frame.media_items {
+    for media in frame.media_items.iter().take(64) {
+        if budget<6{break;}
+        budget-=6;
         let corners=crate::media_transform::corners(media);
         let sx=preview.width()/stage_size.0.max(1.0);
         let sy=preview.height()/stage_size.1.max(1.0);
@@ -341,7 +348,7 @@ pub fn draw_clip_cell(
         let sy=preview.height()/stage_size.1.max(1.0);
         let scale=sx.min(sy);
         let origin=preview.center()-egui::vec2(stage_size.0*scale,stage_size.1*scale)*0.5;
-        for text in frame.text_items.iter().take(12) {
+        for text in frame.text_items.iter().take(12.min(budget)) {
             painter.text(origin+egui::vec2(text.x*scale,text.y*scale),
                 egui::Align2::LEFT_TOP,"T",egui::FontId::proportional(8.0),
                 clip_rgba(text.color,1.0,layer_opacity));
