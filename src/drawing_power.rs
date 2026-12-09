@@ -99,11 +99,11 @@ fn make_line(a:&StrokePoint,b:&StrokePoint)->Vec<StrokePoint>{
 }
 fn make_rect(minx:f32,miny:f32,maxx:f32,maxy:f32,pressure:f32)->Vec<StrokePoint>{
     vec![
-        StrokePoint{x:minx,y:miny,pressure},
-        StrokePoint{x:maxx,y:miny,pressure},
-        StrokePoint{x:maxx,y:maxy,pressure},
-        StrokePoint{x:minx,y:maxy,pressure},
-        StrokePoint{x:minx,y:miny,pressure},
+        StrokePoint{pen:None,x:minx,y:miny,pressure},
+        StrokePoint{pen:None,x:maxx,y:miny,pressure},
+        StrokePoint{pen:None,x:maxx,y:maxy,pressure},
+        StrokePoint{pen:None,x:minx,y:maxy,pressure},
+        StrokePoint{pen:None,x:minx,y:miny,pressure},
     ]
 }
 fn make_ellipse(minx:f32,miny:f32,maxx:f32,maxy:f32,pressure:f32)->Vec<StrokePoint>{
@@ -112,7 +112,7 @@ fn make_ellipse(minx:f32,miny:f32,maxx:f32,maxy:f32,pressure:f32)->Vec<StrokePoi
     let mut out=Vec::with_capacity(49);
     for i in 0..=48 {
         let a=std::f32::consts::TAU*i as f32/48.0;
-        out.push(StrokePoint{x:cx+rx*a.cos(),y:cy+ry*a.sin(),pressure});
+        out.push(StrokePoint{pen:None,x:cx+rx*a.cos(),y:cy+ry*a.sin(),pressure});
     }
     out
 }
@@ -197,7 +197,7 @@ pub fn recognize_smart_shape(points:&[StrokePoint])->Option<SmartShape>{
         if unique.len()>1 && unique.first()==unique.last(){unique.pop();}
         if unique.len()==3 {
             let mut out:Vec<StrokePoint>=unique.into_iter()
-                .map(|(x,y)|StrokePoint{x,y,pressure:avg_pressure}).collect();
+                .map(|(x,y)|StrokePoint{pen:None,x,y,pressure:avg_pressure}).collect();
             out.push(out[0].clone());
             return Some(SmartShape{kind:SmartShapeKind::Triangle,points:out,confidence:0.80});
         }
@@ -246,12 +246,12 @@ fn cumulative(stroke:&Stroke)->Vec<f32>{
 fn sample_at_distance(stroke:&Stroke,cum:&[f32],d:f32)->StrokePoint{
     if d<=0.0{return stroke.points[0].clone()}
     let total=*cum.last().unwrap_or(&0.0);
-    if d>=total{return stroke.points.last().cloned().unwrap_or(StrokePoint{x:0.,y:0.,pressure:1.})}
+    if d>=total{return stroke.points.last().cloned().unwrap_or(StrokePoint{pen:None,x:0.,y:0.,pressure:1.})}
     let idx=cum.windows(2).position(|w|w[0]<=d&&d<=w[1]).unwrap_or(0);
     let span=(cum[idx+1]-cum[idx]).max(1e-6);
     let t=(d-cum[idx])/span;
     let a=&stroke.points[idx]; let b=&stroke.points[idx+1];
-    StrokePoint{x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t,
+    StrokePoint{pen:crate::project::PenPose::interpolate(a.pen,b.pen,t),x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t,
         pressure:a.pressure+(b.pressure-a.pressure)*t}
 }
 fn slice_distance(stroke:&Stroke,cum:&[f32],from:f32,to:f32)->Vec<StrokePoint>{
@@ -365,7 +365,7 @@ pub fn selection_fill_stroke(points:&[(f32,f32)],color:[u8;4])->Option<Stroke>{
     if points.len()<3 || points.len()>10_000{return None}
     let mut out:Vec<StrokePoint>=points.iter().copied()
         .filter(|(x,y)|x.is_finite()&&y.is_finite())
-        .map(|(x,y)|StrokePoint{x,y,pressure:1.0}).collect();
+        .map(|(x,y)|StrokePoint{pen:None,x,y,pressure:1.0}).collect();
     if out.len()<3{return None}
     if out.first().zip(out.last()).is_none_or(|(a,b)|(a.x-b.x).hypot(a.y-b.y)>0.001){
         out.push(out[0].clone());
@@ -380,7 +380,7 @@ pub fn selection_fill_stroke(points:&[(f32,f32)],color:[u8;4])->Option<Stroke>{
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn p(x:f32,y:f32)->StrokePoint{StrokePoint{x,y,pressure:1.0}}
+    fn p(x:f32,y:f32)->StrokePoint{StrokePoint{pen:None,x,y,pressure:1.0}}
     fn stroke(points:Vec<StrokePoint>)->Stroke{Stroke{
         points,color:[0,0,0,255],fill_color:None,base_width:4.0,is_vector:true,
         brush_preset:KritaBrushPreset::SmoothInk,opacity:1.0,brush_texture_id:None,

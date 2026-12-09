@@ -277,7 +277,7 @@ fn raster_curve_fit(
             let min_y=a.y.min(b.y).min(d.y).min(e.y)-margin;
             let max_y=a.y.max(b.y).max(d.y).max(e.y)+margin;
             out.push(StrokePoint{
-                x:(h0*b.x+h1*m0.0+h2*d.x+h3*m1.0).clamp(min_x,max_x),
+                pen:crate::project::PenPose::interpolate(b.pen,d.pen,t),x:(h0*b.x+h1*m0.0+h2*d.x+h3*m1.0).clamp(min_x,max_x),
                 y:(h0*b.y+h1*m0.1+h2*d.y+h3*m1.1).clamp(min_y,max_y),
                 pressure:b.pressure+(d.pressure-b.pressure)*t,
             });
@@ -474,10 +474,10 @@ pub fn visit_pressure_dabs_spaced(
     points: &[StrokePoint],
     width: f32,
     spacing_radius_ratio: f32,
-    paint: impl FnMut(BrushDab, [f32; 2]),
+    mut paint: impl FnMut(BrushDab, [f32; 2]),
 ) {
     visit_pressure_dabs_spaced_impl(
-        points,width,spacing_radius_ratio,0.12,MAX_DABS_PER_STROKE,paint);
+        points,width,spacing_radius_ratio,0.12,MAX_DABS_PER_STROKE,|dab,dir,_,_|paint(dab,dir));
 }
 
 /// Extra-dense sampler for imported continuous brush engines. It keeps the
@@ -487,10 +487,10 @@ pub fn visit_pressure_dabs_spaced_dense(
     points: &[StrokePoint],
     width: f32,
     spacing_radius_ratio: f32,
-    paint: impl FnMut(BrushDab, [f32; 2]),
+    mut paint: impl FnMut(BrushDab, [f32; 2]),
 ) {
     visit_pressure_dabs_spaced_impl(
-        points,width,spacing_radius_ratio,0.02,MAX_DABS_PER_STROKE,paint);
+        points,width,spacing_radius_ratio,0.02,MAX_DABS_PER_STROKE,|dab,dir,_,_|paint(dab,dir));
 }
 
 /// Live imported-brush preview can use a smaller geometry budget than export.
@@ -501,11 +501,27 @@ pub fn visit_pressure_dabs_spaced_dense_bounded(
     width: f32,
     spacing_radius_ratio: f32,
     max_dabs: usize,
-    paint: impl FnMut(BrushDab, [f32; 2]),
+    mut paint: impl FnMut(BrushDab, [f32; 2]),
 ) {
     visit_pressure_dabs_spaced_impl(
         points,width,spacing_radius_ratio,0.02,
-        max_dabs.clamp(2,MAX_DABS_PER_STROKE),paint);
+        max_dabs.clamp(2,MAX_DABS_PER_STROKE),|dab,dir,_,_|paint(dab,dir));
+}
+
+/// Distance along the original path, not the count of input events.
+#[cfg(test)]
+pub fn visit_pressure_dabs_with_travel(
+    points:&[StrokePoint],width:f32,ratio:f32,max_dabs:usize,
+    paint:impl FnMut(BrushDab,[f32;2],f64),
+){
+    let mut paint=paint;
+    visit_pressure_dabs_spaced_impl(points,width,ratio,0.02,max_dabs.clamp(2,MAX_DABS_PER_STROKE),|dab,dir,travel,_|paint(dab,dir,travel));
+}
+pub fn visit_pressure_dabs_with_pose(
+    points:&[StrokePoint],width:f32,ratio:f32,max_dabs:usize,
+    paint:impl FnMut(BrushDab,[f32;2],f64,Option<crate::project::PenPose>),
+){
+    visit_pressure_dabs_spaced_impl(points,width,ratio,0.02,max_dabs.clamp(2,MAX_DABS_PER_STROKE),paint);
 }
 
 fn visit_pressure_dabs_spaced_impl(
@@ -514,7 +530,7 @@ fn visit_pressure_dabs_spaced_impl(
     spacing_radius_ratio: f32,
     minimum_ratio: f32,
     max_dabs: usize,
-    mut paint: impl FnMut(BrushDab, [f32; 2]),
+    mut paint: impl FnMut(BrushDab, [f32; 2],f64,Option<crate::project::PenPose>),
 ) {
     if !width.is_finite() || width <= 0.0 {
         return;
@@ -542,6 +558,7 @@ fn visit_pressure_dabs_spaced_impl(
     let mut started = false;
     let mut remaining = spacing(last_dab);
     let mut count = 0;
+    let mut traveled=0.0_f64;
     for next in path {
         let len = length(previous, next);
         if len > 0.0 {
@@ -549,28 +566,97 @@ fn visit_pressure_dabs_spaced_impl(
             let dy = f64::from(next.y) - f64::from(previous.y);
             direction = [(dx / len) as f32, (dy / len) as f32];
             if !started {
-                paint(last_dab, direction);
+                paint(last_dab, direction,0.0,first.pen);
                 started = true;
                 count += 1;
             }
             while remaining <= len && count < max_dabs - 1 {
                 let t = remaining / len;
                 let sample = StrokePoint {
-                    x: (f64::from(previous.x) + dx * t) as f32,
+                    pen:crate::project::PenPose::interpolate(previous.pen,next.pen,t as f32),x: (f64::from(previous.x) + dx * t) as f32,
                     y: (f64::from(previous.y) + dy * t) as f32,
                     pressure: previous.pressure + (next.pressure - previous.pressure) * t as f32,
                 };
                 last_dab = dab_for(&sample, width);
-                paint(last_dab, direction);
+                paint(last_dab, direction,traveled+remaining,sample.pen);
                 count += 1;
                 remaining += spacing(last_dab);
             }
             remaining -= len;
+            traveled+=len;
         }
         previous = next;
     }
     if !started || (last_dab.x - previous.x).hypot(last_dab.y - previous.y) > 0.01 {
-        paint(dab_for(previous, width), direction);
+        paint(dab_for(previous, width), direction,traveled,previous.pen);
+    }
+}
+
+/// Append-only subset of the canonical dense sampler. The provisional
+/// endpoint is not stored in the stable sequence. Fall back if the global
+/// budget would stretch spacing or if any prior input point changes.
+pub(crate) type DenseSample=(BrushDab,[f32;2],f64,Option<crate::project::PenPose>);
+pub(crate) struct DenseDabStream{
+    width:f32,ratio:f64,budget:usize,points:Vec<StrokePoint>,
+    stable:Vec<DenseSample>,last:Option<BrushDab>,
+    direction:[f32;2],remaining:f64,traveled:f64,
+}
+impl DenseDabStream{
+    pub(crate) fn new(width:f32,ratio:f32,budget:usize)->Option<Self>{
+        if !width.is_finite()||width<=0.0||!ratio.is_finite(){return None;}
+        Some(Self{width:width.clamp(0.5,1024.0),ratio:ratio.clamp(0.02,1.5) as f64,
+            budget:budget.clamp(2,MAX_DABS_PER_STROKE),points:Vec::new(),stable:Vec::new(),
+            last:None,direction:[1.,0.],remaining:0.,traveled:0.})
+    }
+    fn spacing(&self,d:BrushDab)->f64{(f64::from(d.radius)*self.ratio).max(0.2)}
+    pub(crate) fn append(&mut self,points:&[StrokePoint])->bool{
+        if points.is_empty()||points.len()>256||!points.starts_with(&self.points)||
+            points.iter().any(|p|!p.x.is_finite()||!p.y.is_finite()||!p.pressure.is_finite()){
+            return false;
+        }
+        let length=|a:&StrokePoint,b:&StrokePoint|
+            (f64::from(b.x)-f64::from(a.x)).hypot(f64::from(b.y)-f64::from(a.y));
+        let start=self.points.len().max(1);
+        let total=points[start-1..].windows(2).fold(self.traveled,|sum,p|sum+length(&p[0],&p[1]));
+        // Every natural interval is >= 0.2, so below this threshold
+        // the canonical total-dependent spacing cannot affect any dab.
+        if !total.is_finite()||total/(self.budget-1) as f64>0.2{return false;}
+        if self.last.is_none(){
+            let dab=dab_for(&points[0],self.width);
+            self.last=Some(dab);self.remaining=self.spacing(dab);
+        }
+        for i in start..points.len(){
+            let (previous,next)=(&points[i-1],&points[i]);
+            let len=length(previous,next);
+            if len>0.0{
+                let dx=f64::from(next.x)-f64::from(previous.x);
+                let dy=f64::from(next.y)-f64::from(previous.y);
+                self.direction=[(dx/len) as f32,(dy/len) as f32];
+                if self.stable.is_empty(){
+                    self.stable.push((self.last.unwrap(),self.direction,0.0,points[0].pen));
+                }
+                while self.remaining<=len&&self.stable.len()<self.budget-1{
+                    let t=self.remaining/len;
+                    let sample=StrokePoint{pen:crate::project::PenPose::interpolate(previous.pen,next.pen,t as f32),
+                        x:(f64::from(previous.x)+dx*t) as f32,
+                        y:(f64::from(previous.y)+dy*t) as f32,
+                        pressure:previous.pressure+(next.pressure-previous.pressure)*t as f32};
+                    let dab=dab_for(&sample,self.width);
+                    self.last=Some(dab);
+                    self.stable.push((dab,self.direction,self.traveled+self.remaining,sample.pen));
+                    self.remaining+=self.spacing(dab);
+                }
+                self.remaining-=len;self.traveled+=len;
+            }
+        }
+        self.points.extend_from_slice(&points[self.points.len()..]);
+        true
+    }
+    pub(crate) fn stable(&self)->&[DenseSample]{&self.stable}
+    pub(crate) fn endpoint(&self)->Option<DenseSample>{
+        let last=self.last?;let p=self.points.last()?;
+        (self.stable.is_empty()||(last.x-p.x).hypot(last.y-p.y)>0.01)
+            .then(||(dab_for(p,self.width),self.direction,self.traveled,p.pen))
     }
 }
 
@@ -586,9 +672,53 @@ mod tests {
     use super::*;
 
     fn point(x: f32, y: f32, pressure: f32) -> StrokePoint {
-        StrokePoint { x, y, pressure }
+        StrokePoint { pen:None,x, y, pressure }
     }
 
+    #[test]
+    fn dense_stream_matches_canonical_at_every_append_and_provisional_endpoint(){
+        let mut points=Vec::new();
+        let mut stream=DenseDabStream::new(12.,0.25,8000).unwrap();
+        for p in [point(10.,10.,0.3),point(10.,10.,0.8),point(14.2,19.1,0.4),
+            point(30.,15.,0.9),point(30.,15.,0.2),point(22.,4.,1.0)]{
+            points.push(p);
+            assert!(stream.append(&points));
+            let mut actual=stream.stable().to_vec();
+            actual.extend(stream.endpoint());
+            let mut expected=Vec::new();
+            visit_pressure_dabs_with_pose(&points,12.,0.25,8000,|d,dir,travel,pose|expected.push((d,dir,travel,pose)));
+            assert_eq!(actual,expected);
+        }
+        points[0].pressure=0.9;
+        assert!(!stream.append(&points));
+    }
+    #[test]
+    fn dense_stream_preserves_pose_interpolation_and_travel(){
+        let mut stream=DenseDabStream::new(8.,0.3,8000).unwrap();
+        let mut points=Vec::new();
+        for (x,y,rotation) in [(4.,5.,350.),(4.,5.,355.),(19.,8.,10.),(21.,30.,90.),(7.,12.,180.)]{
+            let mut p=point(x,y,0.8);
+            p.pen=Some(crate::project::PenPose{tilt_x:Some(x),tilt_y:Some(y),rotation:Some(rotation),speed_px_s:Some(x*30.)});
+            points.push(p);
+            assert!(stream.append(&points));
+            let mut actual=stream.stable().to_vec();actual.extend(stream.endpoint());
+            let mut expected=Vec::new();
+            visit_pressure_dabs_with_pose(&points,8.,0.3,8000,|dab,dir,travel,pose|expected.push((dab,dir,travel,pose)));
+            assert_eq!(actual,expected);
+        }
+    }
+    #[test]
+    fn dense_stream_rejects_budget_stretch_without_mutating_previous_state(){
+        let mut stream=DenseDabStream::new(8.,0.1,10).unwrap();
+        let mut points=vec![point(0.,0.,1.),point(1.,0.,1.)];
+        assert!(stream.append(&points));
+        let stable=stream.stable().to_vec();
+        points.push(point(100.,0.,1.));
+        assert!(!stream.append(&points));
+        assert_eq!(stream.stable(),stable.as_slice());
+        points.pop();
+        assert!(stream.append(&points));
+    }
     #[test]
     fn six_tip_shapes_have_correct_vertex_counts() {
         let d = BrushDab {
@@ -604,6 +734,17 @@ mod tests {
         assert_eq!(dab_polygon(BrushTipShape::WideRectangle, d).len(), 4);
     }
 
+    #[test]
+    fn path_travel_is_monotonic_and_preserves_bent_distance(){
+        let points=[point(0.0,0.0,1.0),point(30.0,0.0,1.0),point(30.0,40.0,1.0)];
+        for budget in [2,8,100]{
+            let mut distances=Vec::new();
+            visit_pressure_dabs_with_travel(&points,10.0,0.2,budget,|_,_,distance|distances.push(distance));
+            assert_eq!(distances[0],0.0);
+            assert!((distances.last().unwrap()-70.0).abs()<1e-6);
+            assert!(distances.windows(2).all(|pair|pair[0]<=pair[1]));
+        }
+    }
     #[test]
     fn gpen_single_tap_generates_a_visible_dab() {
         let dabs = sample_pressure_dabs(&[point(4.0, 8.0, 0.5)], 10.0);

@@ -57,7 +57,7 @@ pub fn prepare_sculpt(strokes:&mut [Stroke],at:(f32,f32),radius:f32) {
             for k in 1..=subdivisions {
                 let t=k as f32/subdivisions as f32;
                 dense.push(StrokePoint{
-                    x:a.x+(b.x-a.x)*t,
+                    pen:crate::project::PenPose::interpolate(a.pen,b.pen,t),x:a.x+(b.x-a.x)*t,
                     y:a.y+(b.y-a.y)*t,
                     pressure:a.pressure+(b.pressure-a.pressure)*t,
                 });
@@ -128,9 +128,9 @@ mod tests {
     #[test]
     fn sculpt_deforms_filled_closed_contours_and_keeps_the_seam_closed(){
         let mut s=stroke(vec![
-            StrokePoint{x:0.,y:0.,pressure:1.},StrokePoint{x:100.,y:0.,pressure:1.},
-            StrokePoint{x:100.,y:100.,pressure:1.},StrokePoint{x:0.,y:100.,pressure:1.},
-            StrokePoint{x:0.,y:0.,pressure:1.}],Some([20,40,80,255]));
+            StrokePoint{pen:None,x:0.,y:0.,pressure:1.},StrokePoint{pen:None,x:100.,y:0.,pressure:1.},
+            StrokePoint{pen:None,x:100.,y:100.,pressure:1.},StrokePoint{pen:None,x:0.,y:100.,pressure:1.},
+            StrokePoint{pen:None,x:0.,y:0.,pressure:1.}],Some([20,40,80,255]));
         prepare_sculpt(std::slice::from_mut(&mut s),(50.,0.),35.);
         assert!(sculpt(std::slice::from_mut(&mut s),(50.,0.),(0.,20.),35.,1.0));
         assert_eq!(s.points.first(),s.points.last());
@@ -140,8 +140,8 @@ mod tests {
     #[test]
     fn finger_moves_local_midsegment_but_not_far_points(){
         let mut s=stroke(vec![
-            StrokePoint{x:0.,y:10.,pressure:1.},
-            StrokePoint{x:200.,y:10.,pressure:1.}],None);
+            StrokePoint{pen:None,x:0.,y:10.,pressure:1.},
+            StrokePoint{pen:None,x:200.,y:10.,pressure:1.}],None);
         prepare_sculpt(std::slice::from_mut(&mut s),(100.,10.),40.);
         assert!(s.points.len()>2);
         assert!(sculpt(std::slice::from_mut(&mut s),(100.,10.),(0.,30.),40.,0.8));
@@ -153,8 +153,8 @@ mod tests {
     #[test]
     fn pointer_moves_never_grow_topology_after_prepare(){
         let mut s=stroke(vec![
-            StrokePoint{x:0.,y:0.,pressure:1.},
-            StrokePoint{x:240.,y:0.,pressure:1.}],None);
+            StrokePoint{pen:None,x:0.,y:0.,pressure:1.},
+            StrokePoint{pen:None,x:240.,y:0.,pressure:1.}],None);
         prepare_sculpt(std::slice::from_mut(&mut s),(120.,0.),45.);
         let prepared=s.points.len();
         for x in 80..160 {

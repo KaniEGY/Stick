@@ -338,8 +338,8 @@ pub fn quick_edit_node_in_selection(
         let rendered=vector_centerline(stroke);
         let mut nearest_visible:Option<(f32,f32,f32)>=None;
         for pair in rendered.windows(2) {
-            let a=StrokePoint{x:pair[0].0,y:pair[0].1,pressure:1.0};
-            let b=StrokePoint{x:pair[1].0,y:pair[1].1,pressure:1.0};
+            let a=StrokePoint{pen:None,x:pair[0].0,y:pair[0].1,pressure:1.0};
+            let b=StrokePoint{pen:None,x:pair[1].0,y:pair[1].1,pressure:1.0};
             let Some((px,py,_,d))=segment_projection(&a,&b,x,y) else {continue};
             if nearest_visible.is_none_or(|(_,_,best)|d<best) {
                 nearest_visible=Some((px,py,d));
@@ -369,7 +369,8 @@ pub fn quick_edit_node_in_selection(
         a.pressure+(b.pressure-a.pressure)*t
     };
     let point=segment+1;
-    strokes[si].points.insert(point,StrokePoint{x:px,y:py,pressure});
+    let pen=crate::project::PenPose::interpolate(strokes[si].points[segment].pen,strokes[si].points[segment+1].pen,t);
+    strokes[si].points.insert(point,StrokePoint{pen,x:px,y:py,pressure});
     Some(QuickNodeEdit::Inserted{stroke:si,point})
 }
 
@@ -404,7 +405,7 @@ pub fn extend_square_caps(path: &mut [Point], width: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn p(x: f32, y: f32) -> StrokePoint { StrokePoint { x, y, pressure: 1.0 } }
+    fn p(x: f32, y: f32) -> StrokePoint { StrokePoint { pen:None,x, y, pressure: 1.0 } }
 
     fn vector(points:&[(f32,f32)]) -> Stroke {
         Stroke {

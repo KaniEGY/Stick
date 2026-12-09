@@ -7,12 +7,14 @@ use crate::cursor_sync::{CursorPosition, CursorSender, RemoteCursors};
 use crate::project_sync::{self, ProjectEdit};
 use crate::remote_access::{self, TailnetInfo};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use hmac::{Hmac, Mac};
+use pbkdf2::pbkdf2_hmac;
+use sha2::Sha256;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,10 +22,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const TCP_PORT: u16 = 47554;
 const DISCOVERY_PORT: u16 = 47553;
 const DISCOVER_REQUEST: &[u8] = b"STICK_STUDIO_LAN_DISCOVER_V1";
-// v5 adds transient cursor packets and the new brush presets.
-const PROTOCOL: u16 = 5;
+// v6 hardens room-password challenge authentication.
+// v7 supports embedded tiled raster strokes. A v6 peer cannot render
+// their texture IDs; reject mixed sessions instead of silently losing paint.
+const PROTOCOL: u16 = 7;
 const MAX_PACKET: usize = 8 * 1024 * 1024;
 const MAX_MEMBERS: usize = 12;
+const MAX_CONNECTION_SLOTS: usize = 32;
+const MAX_HANDSHAKE_PACKET_BYTES: usize = 4 * 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const WELCOME_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_AUTH_FAILURES_PER_IP: u8 = 5;
+const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+const MAX_TRACKED_AUTH_IPS: usize = 1024;
 const MAX_FRAME: usize = 20_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
@@ -105,13 +116,49 @@ pub enum OnlineEvent {
     Notice(String),
 }
 
-fn proof(password: &str, nonce: &str) -> String {
-    format!("{:x}", Sha256::digest(format!("{}:{}", nonce, password).as_bytes()))
+const ROOM_PASSWORD_KDF_ROUNDS: u32 = 100_000;
+
+type HmacSha256 = Hmac<Sha256>;
+
+fn hmac_sha256(key:&[u8],message:&[u8])->[u8;32]{
+    let mut mac=HmacSha256::new_from_slice(key).expect("HMAC accepts arbitrary key lengths");
+    mac.update(message);
+    let digest=mac.finalize().into_bytes();
+    let mut output=[0u8;32];
+    output.copy_from_slice(&digest);
+    output
 }
-fn nonce() -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    format!("{:x}-{:x}", t, NEXT.fetch_add(1, Ordering::Relaxed))
+
+fn pbkdf2_sha256_rounds(password:&[u8],salt:&[u8],rounds:u32)->[u8;32]{
+    let mut output=[0u8;32];
+    pbkdf2_hmac::<Sha256>(password,salt,rounds,&mut output);
+    output
+}
+
+fn pbkdf2_sha256(password:&[u8],salt:&[u8])->[u8;32]{
+    pbkdf2_sha256_rounds(password,salt,ROOM_PASSWORD_KDF_ROUNDS)
+}
+
+fn proof(password: &str, nonce: &str) -> String {
+    let derived = pbkdf2_sha256(password.as_bytes(), nonce.as_bytes());
+    let digest = hmac_sha256(&derived, b"stick-online-room-auth-v2");
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn constant_time_eq(left: &str, right: &str) -> bool {
+    if left.len() != right.len() { return false; }
+    let mut difference = 0u8;
+    for (a, b) in left.bytes().zip(right.bytes()) {
+        difference |= a ^ b;
+    }
+    difference == 0
+}
+
+fn nonce() -> io::Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn packet_write(stream: &mut TcpStream, msg: &Packet) -> io::Result<()> {
@@ -138,6 +185,59 @@ fn read_exact_running(stream: &mut TcpStream, buf: &mut [u8], running: &AtomicBo
     }
     Ok(())
 }
+fn read_exact_until(
+    stream:&mut TcpStream,
+    buf:&mut [u8],
+    running:&AtomicBool,
+    deadline:Instant,
+)->io::Result<()>{
+    let mut pos=0;
+    while pos<buf.len(){
+        if !running.load(Ordering::Relaxed){
+            return Err(io::Error::new(io::ErrorKind::Interrupted,"Session closed"));
+        }
+        if Instant::now()>=deadline{
+            return Err(io::Error::new(io::ErrorKind::TimedOut,"Handshake timed out"));
+        }
+        match stream.read(&mut buf[pos..]){
+            Ok(0)=>return Err(io::Error::new(io::ErrorKind::UnexpectedEof,"Peer disconnected")),
+            Ok(n)=>pos+=n,
+            Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut|io::ErrorKind::Interrupted)=>{
+                if Instant::now()>=deadline{
+                    return Err(io::Error::new(io::ErrorKind::TimedOut,"Handshake timed out"));
+                }
+            }
+            Err(e)=>return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn packet_read_until(
+    stream:&mut TcpStream,
+    running:&AtomicBool,
+    max_packet_bytes:usize,
+    deadline:Instant,
+)->io::Result<Packet>{
+    let mut header=[0u8;4];
+    read_exact_until(stream,&mut header,running,deadline)?;
+    let len=u32::from_be_bytes(header) as usize;
+    if len==0||len>max_packet_bytes{
+        return Err(io::Error::new(io::ErrorKind::InvalidData,"Invalid packet length"));
+    }
+    let mut body=vec![0u8;len];
+    read_exact_until(stream,&mut body,running,deadline)?;
+    serde_json::from_slice(&body).map_err(|e|io::Error::new(io::ErrorKind::InvalidData,e))
+}
+
+fn valid_hex_digest(value:&str)->bool{
+    value.len()==64&&value.bytes().all(|byte|byte.is_ascii_hexdigit())
+}
+
+fn valid_challenge_nonce(value:&str)->bool{
+    valid_hex_digest(value)
+}
+
 fn packet_read(stream: &mut TcpStream, running: &AtomicBool) -> io::Result<Packet> {
     let mut header = [0u8; 4];
     read_exact_running(stream, &mut header, running)?;
@@ -185,8 +285,62 @@ fn local_address() -> String {
         .unwrap_or_else(|| format!("127.0.0.1:{}", TCP_PORT))
 }
 
+#[derive(Default)]
+struct AuthFailureLimiter {
+    attempts:Mutex<HashMap<IpAddr,(Instant,u8)>>,
+}
+
+impl AuthFailureLimiter {
+    fn is_limited(&self,ip:IpAddr)->bool{
+        let Ok(mut attempts)=self.attempts.lock() else{return true;};
+        let now=Instant::now();
+        attempts.retain(|_,(started,_)|now.saturating_duration_since(*started)<AUTH_FAILURE_WINDOW);
+        match attempts.get(&ip).copied(){
+            Some((started,count)) if now.saturating_duration_since(started)<AUTH_FAILURE_WINDOW=>
+                count>=MAX_AUTH_FAILURES_PER_IP,
+            Some(_)=>{attempts.remove(&ip);false},
+            None=>attempts.len()>=MAX_TRACKED_AUTH_IPS,
+        }
+    }
+
+    fn record_failure(&self,ip:IpAddr){
+        let Ok(mut attempts)=self.attempts.lock() else{return;};
+        let now=Instant::now();
+        attempts.retain(|_,(started,_)|now.saturating_duration_since(*started)<AUTH_FAILURE_WINDOW);
+        if !attempts.contains_key(&ip)&&attempts.len()>=MAX_TRACKED_AUTH_IPS{return;}
+        let entry=attempts.entry(ip).or_insert((now,0));
+        if now.saturating_duration_since(entry.0)>=AUTH_FAILURE_WINDOW{
+            *entry=(now,1);
+        }else{
+            entry.1=entry.1.saturating_add(1);
+        }
+    }
+
+    fn clear(&self,ip:IpAddr){
+        if let Ok(mut attempts)=self.attempts.lock(){attempts.remove(&ip);}
+    }
+}
+
+struct ConnectionSlot(Arc<AtomicUsize>);
+
+impl ConnectionSlot {
+    fn try_acquire(counter:Arc<AtomicUsize>)->Option<Self>{
+        counter.fetch_update(Ordering::AcqRel,Ordering::Acquire,|current|{
+            (current<MAX_CONNECTION_SLOTS).then_some(current+1)
+        }).ok().map(|_|Self(counter))
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self){
+        self.0.fetch_sub(1,Ordering::AcqRel);
+    }
+}
+
 struct HostShared {
     running: Arc<AtomicBool>,
+    connection_slots:Arc<AtomicUsize>,
+    auth_failures:AuthFailureLimiter,
     peers: Mutex<HashMap<u64, (mpsc::Sender<Packet>, Participant, IpAddr)>>,
     local: Participant,
     local_color: Mutex<[u8; 3]>,
@@ -252,7 +406,10 @@ fn host_peer(mut stream: TcpStream, host: Arc<HostShared>) -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_millis(300)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-    let (name, level, protocol, mode) = match packet_read(&mut stream, &host.running)? {
+    let guest_ip=stream.peer_addr()?.ip();
+    let (name, level, protocol, mode) = match packet_read_until(
+        &mut stream,&host.running,MAX_HANDSHAKE_PACKET_BYTES,Instant::now()+HANDSHAKE_TIMEOUT
+    )? {
         Packet::Hello { name, level, protocol, mode } => (name, level, protocol, mode),
         _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Handshake required")),
     };
@@ -260,20 +417,30 @@ fn host_peer(mut stream: TcpStream, host: Arc<HostShared>) -> io::Result<()> {
         packet_write(&mut stream, &Packet::Rejected { reason: "Invalid name or client protocol".into() })?;
         return Ok(());
     }
+    if host.auth_failures.is_limited(guest_ip){
+        packet_write(&mut stream,&Packet::Rejected{
+            reason:"Too many incorrect passwords from this address. Try again later.".into()
+        })?;
+        return Ok(());
+    }
     // Each connection gets a fresh nonce; the raw password is never transmitted.
-    let challenge = nonce();
+    let challenge = nonce()?;
     packet_write(&mut stream, &Packet::Challenge { nonce: challenge.clone() })?;
-    let supplied = match packet_read(&mut stream, &host.running)? {
+    let supplied = match packet_read_until(
+        &mut stream,&host.running,MAX_HANDSHAKE_PACKET_BYTES,Instant::now()+HANDSHAKE_TIMEOUT
+    )? {
         Packet::Auth { proof } => proof,
         _ => String::new(),
     };
-    if supplied != proof(&host.password, &challenge) {
+    if !valid_hex_digest(&supplied)
+        || !constant_time_eq(&supplied, &proof(&host.password, &challenge)) {
+        host.auth_failures.record_failure(guest_ip);
         packet_write(&mut stream, &Packet::Rejected { reason: "Incorrect room password".into() })?;
         return Ok(());
     }
+    host.auth_failures.clear(guest_ip);
     // Serialize admission and snapshot under the peer lock to enforce capacity.
     let id = host.peer_ids.fetch_add(1, Ordering::Relaxed);
-    let guest_ip = stream.peer_addr()?.ip();
     let (out_tx, out_rx) = mpsc::channel();
     {
         // Admission must share the edit ordering gate: Welcome cannot
@@ -396,7 +563,8 @@ impl OnlineSession {
             .unwrap_or_else(new_room_code);
         let cursor_wake = CursorWake::default();
         let host = Arc::new(HostShared {
-            running: running.clone(), peers: Mutex::new(HashMap::new()),
+            running: running.clone(), connection_slots:Arc::new(AtomicUsize::new(0)),
+            auth_failures:AuthFailureLimiter::default(), peers: Mutex::new(HashMap::new()),
             local: Participant { id: 0, name: nickname, level, color: member_color(0) },
             local_color: Mutex::new(member_color(0)),
             room_code: room_code.clone(),
@@ -409,8 +577,13 @@ impl OnlineSession {
             while host_accept.running.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let shared = host_accept.clone();
-                        thread::spawn(move || { let _ = host_peer(stream, shared); });
+                        if let Some(slot)=ConnectionSlot::try_acquire(host_accept.connection_slots.clone()){
+                            let shared=host_accept.clone();
+                            thread::spawn(move || {
+                                let _slot=slot;
+                                let _=host_peer(stream,shared);
+                            });
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(100)),
                     Err(_) => break,
@@ -508,13 +681,18 @@ impl OnlineSession {
                 stream.set_read_timeout(Some(Duration::from_millis(300))).map_err(|e| e.to_string())?;
                 stream.set_write_timeout(Some(Duration::from_secs(3))).map_err(|e| e.to_string())?;
                 packet_write(&mut stream, &Packet::Hello { name: nickname, level: level.min(1000), protocol: PROTOCOL, mode }).map_err(|e| e.to_string())?;
-                let nonce = match packet_read(&mut stream, &running_worker).map_err(|e| e.to_string())? {
-                    Packet::Challenge { nonce } => nonce,
+                let nonce = match packet_read_until(
+                    &mut stream,&running_worker,MAX_HANDSHAKE_PACKET_BYTES,Instant::now()+HANDSHAKE_TIMEOUT
+                ).map_err(|e|e.to_string())? {
+                    Packet::Challenge { nonce } if valid_challenge_nonce(&nonce) => nonce,
+                    Packet::Challenge { .. } => return Err("Room sent an invalid authentication challenge.".into()),
                     Packet::Rejected { reason } => return Err(reason),
                     _ => return Err("Unexpected room handshake".into()),
                 };
                 packet_write(&mut stream, &Packet::Auth { proof: proof(&password, &nonce) }).map_err(|e| e.to_string())?;
-                match packet_read(&mut stream, &running_worker).map_err(|e| e.to_string())? {
+                match packet_read_until(
+                    &mut stream,&running_worker,MAX_PACKET,Instant::now()+WELCOME_TIMEOUT
+                ).map_err(|e|e.to_string())? {
                     Packet::Welcome { project } => { let _ = event_tx.send(OnlineEvent::Connected(*project)); }
                     Packet::Rejected { reason } => return Err(reason),
                     _ => return Err("Room rejected the connection".into()),
@@ -804,10 +982,99 @@ mod tests {
         assert!(find_room_by_code(&listings,"123").is_none());
     }
     #[test]
+    fn hmac_and_pbkdf2_match_standard_sha256_vectors(){
+        let hmac=hmac_sha256(b"key",b"The quick brown fox jumps over the lazy dog");
+        let hmac_hex:String=hmac.iter().map(|byte|format!("{byte:02x}")).collect();
+        assert_eq!(hmac_hex,"f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8");
+        let derived=pbkdf2_sha256_rounds(b"password",b"salt",1);
+        let derived_hex:String=derived.iter().map(|byte|format!("{byte:02x}")).collect();
+        assert_eq!(derived_hex,"120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+    }
+
+    #[test]
     fn challenge_changes_proof_and_does_not_contain_password() {
         let a = proof("private-pass", "challenge-a");
         assert_ne!(a, proof("private-pass", "challenge-b"));
+        assert_ne!(a, proof("different-pass", "challenge-a"));
         assert!(!a.contains("private-pass"));
+        assert!(constant_time_eq(&a, &a));
+        assert!(valid_hex_digest(&a));
+        assert!(!valid_hex_digest("short"));
+        assert!(!valid_hex_digest(&"g".repeat(64)));
+        assert!(!constant_time_eq(&a, &proof("different-pass", "challenge-a")));
+    }
+    #[test]
+    fn handshake_reader_times_out_on_a_partial_header(){
+        let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();
+        let address=listener.local_addr().unwrap();
+        let sender=thread::spawn(move||{
+            let mut stream=TcpStream::connect(address).unwrap();
+            stream.write_all(&[0,0]).unwrap();
+            thread::sleep(Duration::from_millis(180));
+        });
+        let (mut stream,_)=listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+        let running=AtomicBool::new(true);
+        let result=packet_read_until(
+            &mut stream,&running,MAX_HANDSHAKE_PACKET_BYTES,
+            Instant::now()+Duration::from_millis(50)
+        );
+        assert_eq!(result.unwrap_err().kind(),io::ErrorKind::TimedOut);
+        sender.join().unwrap();
+    }
+
+    #[test]
+    fn handshake_reader_rejects_oversized_packet_before_body_allocation(){
+        let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();
+        let address=listener.local_addr().unwrap();
+        let sender=thread::spawn(move||{
+            let mut stream=TcpStream::connect(address).unwrap();
+            stream.write_all(&((MAX_HANDSHAKE_PACKET_BYTES as u32)+1).to_be_bytes()).unwrap();
+        });
+        let (mut stream,_)=listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let running=AtomicBool::new(true);
+        let result=packet_read_until(
+            &mut stream,&running,MAX_HANDSHAKE_PACKET_BYTES,
+            Instant::now()+Duration::from_secs(1)
+        );
+        assert_eq!(result.unwrap_err().kind(),io::ErrorKind::InvalidData);
+        sender.join().unwrap();
+    }
+
+    #[test]
+    fn auth_failure_limiter_blocks_repeated_wrong_passwords_per_ip(){
+        let limiter=AuthFailureLimiter::default();
+        let ip:IpAddr="127.0.0.1".parse().unwrap();
+        assert!(!limiter.is_limited(ip));
+        for _ in 0..MAX_AUTH_FAILURES_PER_IP{
+            limiter.record_failure(ip);
+        }
+        assert!(limiter.is_limited(ip));
+        limiter.clear(ip);
+        assert!(!limiter.is_limited(ip));
+    }
+
+    #[test]
+    fn connection_slots_are_bounded(){
+        let counter=Arc::new(AtomicUsize::new(0));
+        let mut slots=Vec::new();
+        for _ in 0..MAX_CONNECTION_SLOTS{
+            slots.push(ConnectionSlot::try_acquire(counter.clone()).expect("slot within limit"));
+        }
+        assert!(ConnectionSlot::try_acquire(counter.clone()).is_none());
+        assert_eq!(counter.load(Ordering::Acquire),MAX_CONNECTION_SLOTS);
+        drop(slots);
+        assert_eq!(counter.load(Ordering::Acquire),0);
+        assert!(ConnectionSlot::try_acquire(counter.clone()).is_some());
+    }
+
+    #[test]
+    fn room_challenge_uses_cryptographic_randomness() {
+        let a = nonce().expect("OS randomness should be available");
+        let b = nonce().expect("OS randomness should be available");
+        assert_eq!(a.len(), 64);
+        assert_ne!(a, b);
     }
     #[test]
     fn remote_strokes_reject_out_of_range_indices() {
@@ -830,7 +1097,7 @@ mod tests {
             format!("127.0.0.1:{}", TCP_PORT),
             "unique-test-password".into(), "Guest".into(), 5, OnlineMode::Drawing,
         ).expect("start local TCP join");
-        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
         let mut connected = false;
         while std::time::Instant::now() < deadline {
             for event in guest.events() {
@@ -848,7 +1115,7 @@ mod tests {
             format!("127.0.0.1:{}", TCP_PORT),
             "incorrect-password".into(), "Stranger".into(), 1, OnlineMode::Drawing,
         ).expect("start an unauthorized local guest");
-        let unauthorized_deadline = std::time::Instant::now() + Duration::from_secs(4);
+        let unauthorized_deadline = std::time::Instant::now() + Duration::from_secs(12);
         let mut rejected = false;
         while std::time::Instant::now() < unauthorized_deadline {
             for event in wrong_password.events() {
@@ -870,7 +1137,7 @@ mod tests {
             format!("127.0.0.1:{}", TCP_PORT),
             "unique-test-password".into(), "Guest Two".into(), 6, OnlineMode::Drawing,
         ).expect("start second guest");
-        let peer_deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let peer_deadline = std::time::Instant::now() + Duration::from_secs(12);
         let mut peer_connected = false;
         while std::time::Instant::now() < peer_deadline {
             for event in guest_two.events() {
@@ -935,7 +1202,7 @@ mod tests {
         guest_project.layers[0].keyframes.insert(4, Default::default());
         guest_project.total_frames = 4;
         guest.sync_local_changes(&guest_project).expect("send structural edits");
-        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
         let mut received_edits = false;
         while std::time::Instant::now() < deadline {
             for event in host.events() {
@@ -948,7 +1215,7 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
         assert!(received_edits, "the host must see layer/frame changes");
-        let peer_deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let peer_deadline = std::time::Instant::now() + Duration::from_secs(12);
         let mut forwarded = false;
         while std::time::Instant::now() < peer_deadline {
             for event in guest_two.events() {

@@ -5,7 +5,17 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
   workflow_dispatch:
+    inputs:
+      publish_stable:
+        description: "Publish stable release (main only; complete release QA first)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -13,6 +23,11 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    env:
+      # Draft development PRs run tests/lints without a release build.
+      # The existing release-freeze PR #102 is an explicit full-CI exception.
+      # Ready PRs, main pushes, and manual runs always get the full gate.
+      FULL_CI: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.event.pull_request.number == 102 }}
 
     steps:
       - name: Checkout code
@@ -20,6 +35,14 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Rust dependency build cache
+        # Verified immutable commit behind Swatinem/rust-cache v2.
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-workspace-crates: "false"
+          cache-bin: "false"
+          cache-on-failure: "false"
 
       - name: Extract Unified APP_VERSION from Cargo.toml
         id: meta
@@ -40,6 +63,7 @@ jobs:
         run: cargo clippy
 
       - name: Build Release EXE
+        if: env.FULL_CI == 'true'
         env:
           STICK_BUILD_VERSION: ${{ steps.meta.outputs.version }}.${{ github.run_number }}
           # Desktop OAuth Client ID is public, never a client secret.
@@ -47,11 +71,32 @@ jobs:
           STICK_GOOGLE_CLIENT_ID: ${{ vars.STICK_GOOGLE_CLIENT_ID }}
         run: cargo build --release
 
+      - name: Measure raster performance (full CI)
+        if: env.FULL_CI == 'true'
+        env:
+          STICK_BUILD_VERSION: ${{ steps.meta.outputs.version }}.${{ github.run_number }}
+        shell: pwsh
+        run: |
+          cargo test --release raster_perf -- --ignored --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Probe experimental GPU brush arithmetic (full CI)
+        if: env.FULL_CI == 'true'
+        timeout-minutes: 5
+        env:
+          STICK_BUILD_VERSION: ${{ steps.meta.outputs.version }}.${{ github.run_number }}
+        shell: pwsh
+        run: |
+          cargo test --release gpu_compute_probe -- --ignored --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Package Clean Folder
+        if: env.FULL_CI == 'true'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist
           Copy-Item target/release/Stick.exe dist/Stick.exe
+          Copy-Item licenses/PROCRAFT-MIT.txt dist/PROCRAFT-MIT.txt
           "${{ steps.meta.outputs.version }}.${{ github.run_number }}" | Out-File -FilePath dist/version.txt -Encoding ascii -NoNewline
 
           # The public updater downloads this compressed package instead of the
@@ -78,11 +123,13 @@ jobs:
           } | ConvertTo-Json -Depth 4 | Set-Content dist/update-manifest.json -Encoding utf8NoBOM
 
       - name: Verify installable update package
+        if: env.FULL_CI == 'true'
         env:
           STICK_BUILD_VERSION: ${{ steps.meta.outputs.version }}.${{ github.run_number }}
         run: cargo test packaged_release_stages_the_exact_built_executable -- --ignored
 
       - name: Upload Artifact
+        if: env.FULL_CI == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: Stick-Windows
@@ -93,9 +140,11 @@ jobs:
             dist/Stick.exe
             dist/version.txt
             dist/SHA256SUMS.txt
+            dist/PROCRAFT-MIT.txt
+            Cargo.lock
 
       - name: Publish Direct Release
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_stable == true))
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.meta.outputs.version }}.${{ github.run_number }}
@@ -110,9 +159,10 @@ jobs:
             dist/update-manifest.json
             dist/version.txt
             dist/SHA256SUMS.txt
+            dist/PROCRAFT-MIT.txt
 
       - name: Verify upgrade from the published 4.1.1.432 updater
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_stable == true))
         shell: pwsh
         env:
           STICK_BUILD_VERSION: '4.1.1.432'

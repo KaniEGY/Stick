@@ -275,7 +275,7 @@ mod tests {
     fn dab() -> Stroke {
         Stroke {
             points: vec![StrokePoint {
-                x: 15.0,
+                pen:None,x: 15.0,
                 y: 20.0,
                 pressure: 1.0,
             }],

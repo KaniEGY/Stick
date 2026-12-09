@@ -1,3 +1,25 @@
+# Stick — Brush engine and reliability update
+
+## Drawing and brush tools
+- Expanded brush import and rendering: native MyPaint/Hokusai presets, bounded Photoshop ABR parsing with ProCraft attribution, and selected Procreate brush and library settings. Proprietary brush engines are not fully interchangeable; some settings are approximated.
+- Brush Studio supports editing normalized stamp brush parameters, including pressure curves, grain, secondary tips and selected color dynamics.
+- Improved raster selection, reference-layer sampling, paint blending and natural-media simulations; improved large-canvas previews and export memory bounds.
+- Magic Wand and Raster Bucket can use selected reference sources, including supported mixed raster/vector content, unrotated text and bounded imported images. Large-document sampling rejects unsupported or over-budget combinations instead of flattening reference objects.
+- Expanded stylus input and raster cache handling. GPU brush compute remains experimental; CPU is the production fallback.
+
+## Reliability and compatibility
+- Hardened FFmpeg installation and verification, bounded process waits and diagnostics, and background video-frame extraction.
+- Collaboration authentication uses fresh challenges and password-derived HMAC proofs with connection and handshake limits. TCP traffic is not application-encrypted; use a trusted encrypted private network and a long unique room password.
+- Project persistence, undo/redo and raster-state handling have expanded regression coverage. The new project schema is version 7: keep backups of older projects before saving with the new build.
+- Windows packages retain the verified update ZIP, SHA-256 manifest and ProCraft MIT attribution.
+
+## Known limits
+- Advanced vendor-specific brush fidelity, transformed media/text/symbol reference sampling and very long mixed-vector spans are incomplete.
+- No claim of real GPU performance or full Krita/Photoshop parity. Hardware pressure-tablet, long-video, and two-PC collaboration QA must be recorded before stable promotion.
+- See docs/RELEASE_FREEZE.md for the release gate and docs/BRUSH_ENGINE_RESEARCH.md for technical details.
+
+---
+
 # Stick — Animation timeline, brush audio and perspective tools
 
 - Supporters dialog now displays Coming soon without a donation link or named donor.

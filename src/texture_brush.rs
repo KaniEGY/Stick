@@ -475,8 +475,8 @@ mod tests {
         ] {
             let stroke = Stroke {
                 points: vec![
-                    crate::project::StrokePoint { x: 12.0, y: 24.0, pressure: 1.0 },
-                    crate::project::StrokePoint { x: 116.0, y: 24.0, pressure: 1.0 },
+                    crate::project::StrokePoint { pen:None,x: 12.0, y: 24.0, pressure: 1.0 },
+                    crate::project::StrokePoint { pen:None,x: 116.0, y: 24.0, pressure: 1.0 },
                 ],
                 color: [28, 154, 232, 255],
                 fill_color: None,
@@ -524,10 +524,10 @@ mod tests {
     fn textured_curve_sampling_uses_fitted_raster_centerline(){
         let stroke=Stroke{
             points:vec![
-                crate::project::StrokePoint{x:0.,y:0.,pressure:1.},
-                crate::project::StrokePoint{x:30.,y:2.,pressure:1.},
-                crate::project::StrokePoint{x:55.,y:28.,pressure:1.},
-                crate::project::StrokePoint{x:60.,y:70.,pressure:1.},
+                crate::project::StrokePoint{pen:None,x:0.,y:0.,pressure:1.},
+                crate::project::StrokePoint{pen:None,x:30.,y:2.,pressure:1.},
+                crate::project::StrokePoint{pen:None,x:55.,y:28.,pressure:1.},
+                crate::project::StrokePoint{pen:None,x:60.,y:70.,pressure:1.},
             ],
             color:[0,0,0,255],fill_color:None,base_width:12.,
             is_vector:false,brush_preset:KritaBrushPreset::GraphitePencil,
@@ -571,8 +571,8 @@ mod tests {
     fn graphite_pressure_builds_from_light_to_dark() {
         let stroke=Stroke {
             points:vec![
-                crate::project::StrokePoint{x:0.0,y:0.0,pressure:0.15},
-                crate::project::StrokePoint{x:80.0,y:0.0,pressure:1.0},
+                crate::project::StrokePoint{pen:None,x:0.0,y:0.0,pressure:0.15},
+                crate::project::StrokePoint{pen:None,x:80.0,y:0.0,pressure:1.0},
             ],
             color:[0,0,0,255],fill_color:None,base_width:10.0,is_vector:false,
             brush_preset:KritaBrushPreset::GraphitePencil,opacity:0.62,

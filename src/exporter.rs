@@ -2,11 +2,14 @@ use crate::project::{AniProject, BrushTipShape};
 use image::codecs::gif::{GifEncoder, Repeat};
 use image::{Delay, Frame, ImageFormat, RgbaImage};
 use rayon::prelude::*;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use std::thread;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -80,14 +83,116 @@ impl ImageExportFormat {
     }
 }
 
+const MAX_FFMPEG_ARCHIVE_BYTES: usize = 180 * 1024 * 1024;
+const MAX_FFMPEG_STDERR_CAPTURE_BYTES: usize = 256 * 1024;
+const FFMPEG_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const FFMPEG_FRAME_EXTRACT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const FFMPEG_EXPORT_FINALIZE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const MAX_FFMPEG_EXE_BYTES: u64 = 350 * 1024 * 1024;
+const MAX_FFMPEG_ZIP_ENTRIES: usize = 20_000;
+
+fn hide_ffmpeg_console(command:&mut Command){
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
+// Retain only a bounded diagnostic prefix while continuing to drain the pipe.
+// Stopping at the cap could block FFmpeg once the OS pipe fills.
+fn read_capped_and_drain<R:Read>(mut reader:R,limit:usize)->Vec<u8>{
+    let mut retained=Vec::with_capacity(limit.min(64*1024));
+    let mut buffer=[0u8;8192];
+    loop{
+        match reader.read(&mut buffer){
+            Ok(0)|Err(_)=>break,
+            Ok(read)=>{
+                let remaining=limit.saturating_sub(retained.len());
+                if remaining>0{retained.extend_from_slice(&buffer[..read.min(remaining)]);}
+            }
+        }
+    }
+    retained
+}
+
+fn wait_child_with_timeout(child:&mut Child,timeout:Duration,label:&str)->Result<ExitStatus,String>{
+    let deadline=Instant::now()+timeout;
+    loop{
+        match child.try_wait(){
+            Ok(Some(status))=>return Ok(status),
+            Ok(None) if Instant::now()<deadline=>thread::sleep(Duration::from_millis(50)),
+            Ok(None)=>{
+                let _=child.kill();
+                let _=child.wait();
+                return Err(format!("{label} exceeded its time limit."));
+            }
+            Err(error)=>{
+                let _=child.kill();
+                let _=child.wait();
+                return Err(format!("{label} could not be monitored: {error}"));
+            }
+        }
+    }
+}
+
+fn ffmpeg_on_path_responds()->bool{
+    let mut command=Command::new("ffmpeg");
+    command.arg("-version").stdout(Stdio::null()).stderr(Stdio::null());
+    hide_ffmpeg_console(&mut command);
+    let Ok(mut child)=command.spawn() else{return false;};
+    let deadline=Instant::now()+FFMPEG_VERSION_PROBE_TIMEOUT;
+    loop{
+        match child.try_wait(){
+            Ok(Some(status))=>return status.success(),
+            Ok(None) if Instant::now()<deadline=>thread::sleep(Duration::from_millis(40)),
+            _=>{
+                let _=child.kill();
+                let _=child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+fn parse_sha256_checksum(text: &str) -> Option<[u8; 32]> {
+    let token = text.split_whitespace().next()?;
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut digest = [0u8; 32];
+    for (i, pair) in token.as_bytes().chunks_exact(2).enumerate() {
+        let pair = std::str::from_utf8(pair).ok()?;
+        digest[i] = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(digest)
+}
+
+fn is_valid_pe_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
+        return false;
+    }
+    let offset = u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
+    bytes.get(offset..offset.saturating_add(4)) == Some(&b"PE\0\0"[..])
+}
+
+fn is_valid_pe_file(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else { return false };
+    let mut header = [0u8; 4096];
+    let Ok(read) = file.read(&mut header) else { return false };
+    is_valid_pe_bytes(&header[..read])
+}
+
 pub fn find_ffmpeg_executable() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         let local_ffmpeg = exe.with_file_name("ffmpeg.exe");
-        if local_ffmpeg.exists() {
+        if is_valid_pe_file(&local_ffmpeg) {
             return Some(local_ffmpeg);
         }
     }
-    if Command::new("ffmpeg").arg("-version").output().is_ok() {
+    if ffmpeg_on_path_responds() {
         return Some(PathBuf::from("ffmpeg"));
     }
     let common_paths = [
@@ -96,9 +201,9 @@ pub fn find_ffmpeg_executable() -> Option<PathBuf> {
         r"C:\Program Files (x86)\ffmpeg\bin\ffmpeg.exe",
     ];
     for p in common_paths {
-        let pb = PathBuf::from(p);
-        if pb.exists() {
-            return Some(pb);
+        let path = PathBuf::from(p);
+        if is_valid_pe_file(&path) {
+            return Some(path);
         }
     }
     None
@@ -110,41 +215,137 @@ pub fn ensure_ffmpeg_installed(target_dir: &Path) -> Result<PathBuf, String> {
     }
     let target_exe = target_dir.join("ffmpeg.exe");
     if target_exe.exists() {
+        return if is_valid_pe_file(&target_exe) {
+            Ok(target_exe)
+        } else {
+            Err("The existing ffmpeg.exe failed Windows PE validation. Move it aside and retry.".into())
+        };
+    }
+
+    const ARCHIVE_URL: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+    const CHECKSUM_URL: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256";
+
+    let checksum_response = ureq::get(CHECKSUM_URL)
+        .set("User-Agent", "Stick-Studio")
+        .timeout(Duration::from_secs(30))
+        .call()
+        .map_err(|e| format!("تعذر جلب بصمة FFmpeg الرسمية: {e}"))?;
+    let mut checksum_text = String::new();
+    checksum_response.into_reader().take(1024)
+        .read_to_string(&mut checksum_text)
+        .map_err(|e| format!("تعذر قراءة بصمة FFmpeg: {e}"))?;
+    let expected_digest = parse_sha256_checksum(&checksum_text)
+        .ok_or("The FFmpeg provider returned an invalid SHA-256 checksum.")?;
+
+    let response = ureq::get(ARCHIVE_URL)
+        .set("User-Agent", "Stick-Studio")
+        .timeout(Duration::from_secs(120))
+        .call()
+        .map_err(|e| format!("فشل الاتصال لتحميل FFmpeg: {e}"))?;
+    let mut zip_bytes = Vec::new();
+    response.into_reader()
+        .take(MAX_FFMPEG_ARCHIVE_BYTES as u64 + 1)
+        .read_to_end(&mut zip_bytes)
+        .map_err(|e| format!("خطأ أثناء تحميل FFmpeg: {e}"))?;
+    if zip_bytes.len() > MAX_FFMPEG_ARCHIVE_BYTES {
+        return Err("FFmpeg archive exceeds the 180 MiB download limit.".into());
+    }
+
+    let actual_digest = Sha256::digest(&zip_bytes);
+    if actual_digest[..] != expected_digest[..] {
+        return Err("FFmpeg archive SHA-256 verification failed; the download was rejected.".into());
+    }
+
+    let cursor = Cursor::new(zip_bytes);
+    let mut archive = zip::ZipArchive::new(cursor)
+        .map_err(|e| format!("فشل فتح أرشيف FFmpeg: {e}"))?;
+    if archive.len() > MAX_FFMPEG_ZIP_ENTRIES {
+        return Err("FFmpeg archive contains too many entries.".into());
+    }
+
+    for index in 0..archive.len() {
+        let Ok(file) = archive.by_index(index) else { continue };
+        let normalized_name = file.name().replace('\\', "/");
+        let components: Vec<&str> = normalized_name.split('/').collect();
+        if components.len() < 2
+            || components[components.len() - 2] != "bin"
+            || components.last().copied() != Some("ffmpeg.exe")
+        {
+            continue;
+        }
+        let expected_size = file.size();
+        if expected_size == 0 || expected_size > MAX_FFMPEG_EXE_BYTES {
+            return Err("The FFmpeg executable entry exceeds the safe extraction limit.".into());
+        }
+        let mut exe_bytes = Vec::with_capacity(expected_size.min(32 * 1024 * 1024) as usize);
+        file.take(MAX_FFMPEG_EXE_BYTES + 1)
+            .read_to_end(&mut exe_bytes)
+            .map_err(|e| format!("تعذر فك ملف FFmpeg التنفيذي: {e}"))?;
+        if exe_bytes.len() as u64 != expected_size || exe_bytes.len() as u64 > MAX_FFMPEG_EXE_BYTES {
+            return Err("The extracted FFmpeg executable has an unexpected size.".into());
+        }
+        if !is_valid_pe_bytes(&exe_bytes) {
+            return Err("The extracted FFmpeg file is not a valid Windows PE executable.".into());
+        }
+
+        fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_nanos();
+        let temp_path = target_dir.join(format!(".ffmpeg-{}-{nonce}.tmp", std::process::id()));
+        let write_result = (|| -> Result<(), String> {
+            let mut output = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)
+                .map_err(|e| format!("تعذر إنشاء ملف FFmpeg المؤقت: {e}"))?;
+            output.write_all(&exe_bytes).map_err(|e| e.to_string())?;
+            output.sync_all().map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            return Err(error);
+        }
+
+        if target_exe.exists() {
+            let _ = fs::remove_file(&temp_path);
+            if is_valid_pe_file(&target_exe) {
+                return Ok(target_exe);
+            }
+            return Err("A conflicting ffmpeg.exe appeared and failed PE validation.".into());
+        }
+        if let Err(error) = fs::rename(&temp_path, &target_exe) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(format!("تعذر تثبيت FFmpeg بعد التحقق: {error}"));
+        }
         return Ok(target_exe);
     }
 
-    let url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
-    let resp = ureq::get(url)
-        .set("User-Agent", "Stick-Studio")
-        .call()
-        .map_err(|e| format!("فشل الاتصال لتحميل FFmpeg: {}", e))?;
-
-    let mut zip_bytes = Vec::new();
-    resp.into_reader()
-        .read_to_end(&mut zip_bytes)
-        .map_err(|e| format!("خطأ أثناء تحميل FFmpeg: {}", e))?;
-
-    let cursor = Cursor::new(zip_bytes);
-    let mut archive = zip::ZipArchive::new(cursor).map_err(|e| format!("فشل فك ضغط FFmpeg: {}", e))?;
-
-    fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
-    for i in 0..archive.len() {
-        if let Ok(mut file) = archive.by_index(i) {
-            if file.name().ends_with("bin/ffmpeg.exe") || file.name().ends_with("bin\\ffmpeg.exe") {
-                let mut out_file = fs::File::create(&target_exe).map_err(|e| format!("فشل حفظ ffmpeg.exe: {}", e))?;
-                std::io::copy(&mut file, &mut out_file).map_err(|e| e.to_string())?;
-                return Ok(target_exe);
-            }
-        }
-    }
-
-    Err("لم يتم العثور على ffmpeg.exe داخل الحزمة المحملة.".to_string())
+    Err("لم يتم العثور على ffmpeg.exe داخل حزمة FFmpeg الموثقة.".into())
+}
+pub fn render_frame_pixmap(project: &AniProject, frame_idx: usize, transparent_bg: bool, bg_rgba: [u8; 4]) -> Pixmap {
+    // A late invalid compressed tile or allocation failure must never
+    // leave a partially composed layer in the returned frame.
+    render_frame_pixmap_impl(project,frame_idx,transparent_bg,bg_rgba,true)
+        .or_else(||render_frame_pixmap_impl(project,frame_idx,transparent_bg,bg_rgba,false))
+        .expect("Canvas dimensions already checked")
+}
+fn render_frame_pixmap_impl(project:&AniProject,frame_idx:usize,transparent_bg:bool,bg_rgba:[u8;4],banded:bool)->Option<Pixmap>{
+    render_filtered_frame(project,frame_idx,transparent_bg,bg_rgba,banded,&|_|true)
 }
 
-pub fn render_frame_pixmap(project: &AniProject, frame_idx: usize, transparent_bg: bool, bg_rgba: [u8; 4]) -> Pixmap {
+/// Read-only subset, with the same composition as export and no project clone.
+pub(crate) fn render_reference_frame(project:&AniProject,frame_idx:usize,
+    include:&impl Fn(usize)->bool)->Option<Pixmap>{
+    render_filtered_frame(project,frame_idx,project.background_transparent,project.background_color,true,include)
+        .or_else(||render_filtered_frame(project,frame_idx,project.background_transparent,project.background_color,false,include))
+}
+fn render_filtered_frame(project:&AniProject,frame_idx:usize,transparent_bg:bool,bg_rgba:[u8;4],
+    banded:bool,include:&impl Fn(usize)->bool)->Option<Pixmap>{
     let w = project.width.max(1);
     let h = project.height.max(1);
-    let mut pixmap = Pixmap::new(w, h).unwrap();
+    let mut pixmap = Pixmap::new(w, h)?;
 
     if !transparent_bg {
         pixmap.fill(Color::from_rgba8(bg_rgba[0], bg_rgba[1], bg_rgba[2], 255));
@@ -152,8 +353,8 @@ pub fn render_frame_pixmap(project: &AniProject, frame_idx: usize, transparent_b
 
     // Composite every layer only once with its opacity. This ensures that
     // overlapping strokes in a layer are not individually dimmed again.
-    for layer in project.layers.iter().rev() {
-        if !layer.visible || layer.is_guide {
+    for (index,layer) in project.layers.iter().enumerate().rev() {
+        if !include(index) || !layer.visible || layer.is_guide {
             continue;
         }
         let layer_alpha = if layer.opacity.is_finite() {
@@ -170,10 +371,21 @@ pub fn render_frame_pixmap(project: &AniProject, frame_idx: usize, transparent_b
             && fd.text_items.is_empty() && fd.symbol_instances.is_empty() {
             continue;
         }
-        // Fully opaque layers can be drawn directly onto the destination.
-        // Only partially transparent layers need a separate full-canvas buffer.
-        let mut layer_buffer = (layer_alpha < 1.0)
-            .then(|| Pixmap::new(w, h).expect("Canvas dimensions already checked"));
+        // Large eligible raster groups use a bounded full-width band
+        // instead of a second canvas-sized Pixmap. Other artwork retains
+        // the original renderer and group-opacity behavior.
+        if banded&&layer_alpha<1.&&u64::from(w)*u64::from(h)>4*1024*1024&&
+            layer.background.is_none()&&layer.effect==crate::project::LayerEffectPreset::None&&
+            fd.media_items.is_empty()&&fd.text_items.is_empty()&&fd.symbol_instances.is_empty()&&
+            !fd.motion_tween&&fd.tween_mode==crate::project::TweenMode::None{
+            if let Some(group)=crate::raster_patch::BandedRasterGroup::prepare(&fd.strokes,w,h){
+                group.composite(&mut pixmap,layer_alpha).ok()?;
+                continue;
+            }
+        }
+        // Fully opaque layers draw directly; other translucent groups
+        // use the original full-size intermediate.
+        let mut layer_buffer = if layer_alpha<1.{Some(Pixmap::new(w,h)?)}else{None};
         let layer_pixmap = layer_buffer.as_mut().unwrap_or(&mut pixmap);
 
         render_layer_contents(project, layer, &fd, frame_idx, layer_pixmap);
@@ -192,7 +404,7 @@ pub fn render_frame_pixmap(project: &AniProject, frame_idx: usize, transparent_b
             );
         }
     }
-    pixmap
+    Some(pixmap)
 }
 
 // Shared layer rasterization for export and the editor's group-opacity preview.
@@ -213,28 +425,8 @@ fn render_layer_contents(
     }
     for m in &fd.media_items {
         if let Ok(img) = image::open(&m.path) {
-            let mut resized = img
-                .resize_exact(
-                    m.width.max(1.0) as u32,
-                    m.height.max(1.0) as u32,
-                    image::imageops::FilterType::Triangle,
-                )
-                .to_rgba8();
-            if layer.effect != crate::project::LayerEffectPreset::None {
-                for pixel in resized.pixels_mut() {
-                    pixel.0=layer.effect.apply_rgba(pixel.0);
-                }
-            }
-            if let Some(mut sub_pix) = Pixmap::new(resized.width(), resized.height()) {
-                copy_straight_rgba_to_pixmap(&resized, &mut sub_pix);
-                let w = resized.width() as f32;
-                let h = resized.height() as f32;
-                let x_scale = if m.flip_h { -1.0 } else { 1.0 };
-                let y_scale = if m.flip_v { -1.0 } else { 1.0 };
-                let transform = Transform::from_translate(-w * 0.5, -h * 0.5)
-                    .post_scale(x_scale, y_scale)
-                    .post_rotate(m.rotation_deg)
-                    .post_translate(m.x + m.width * 0.5, m.y + m.height * 0.5);
+            if let Some(sub_pix) = prepare_export_media_pixmap(img,m,layer.effect) {
+                let transform=export_media_transform(m,sub_pix.width(),sub_pix.height());
                 layer_pixmap.draw_pixmap(
                     0,
                     0,
@@ -291,6 +483,88 @@ fn render_layer_contents(
 
 }
 
+// Shared media resize, tint, premultiplication and transform semantics.
+// The bounded reference path validates source and destination separately.
+fn prepare_export_media_pixmap(img:image::DynamicImage,m:&crate::project::MediaItem,
+    effect:crate::project::LayerEffectPreset)->Option<Pixmap>{
+    let mut resized=img.resize_exact(m.width.max(1.) as u32,m.height.max(1.) as u32,
+        image::imageops::FilterType::Triangle).to_rgba8();
+    if effect!=crate::project::LayerEffectPreset::None{
+        for pixel in resized.pixels_mut(){pixel.0=effect.apply_rgba(pixel.0);}
+    }
+    let mut pix=Pixmap::new(resized.width(),resized.height())?;
+    copy_straight_rgba_to_pixmap(&resized,&mut pix);
+    Some(pix)
+}
+fn export_media_transform(m:&crate::project::MediaItem,w:u32,h:u32)->Transform{
+    Transform::from_translate(-(w as f32)*0.5,-(h as f32)*0.5)
+        .post_scale(if m.flip_h{-1.}else{1.},if m.flip_v{-1.}else{1.})
+        .post_rotate(m.rotation_deg)
+        .post_translate(m.x+m.width*0.5,m.y+m.height*0.5)
+}
+
+/// A single-operation immutable media snapshot, not a new project format.
+pub(crate) struct ReferenceMedia{pix:Pixmap,transform:Transform,rect:(i64,i64,i64,i64)}
+pub(crate) struct ReferenceMediaBudget{remaining_bytes:u64,remaining_source:u64,remaining_target:u64}
+impl Default for ReferenceMediaBudget{
+    fn default()->Self{Self{remaining_bytes:32*1024*1024,remaining_source:32*1024*1024,remaining_target:4*1024*1024}}
+}
+impl ReferenceMedia{
+    pub(crate) fn prepare(m:&crate::project::MediaItem,effect:crate::project::LayerEffectPreset,
+        budget:&mut ReferenceMediaBudget)->Result<Self,String>{
+        if m.rotation_deg!=0.||[m.x,m.y,m.width,m.height].iter().any(|v|!v.is_finite()||v.fract()!=0.||v.abs()>32768.)||
+            m.width<1.||m.height<1.||m.width>8192.||m.height>8192.{
+            return Err("Reference media requires bounded integer-aligned unrotated geometry".into());
+        }
+        let target=u64::from(m.width as u32)*u64::from(m.height as u32);
+        if target>budget.remaining_target{return Err("Reference media target pixel budget exceeded".into());}
+        let format=ImageFormat::from_path(&m.path).map_err(|_|"Unsupported reference media format")?;
+        if !matches!(format,ImageFormat::Png|ImageFormat::Jpeg){return Err("Reference media supports PNG and JPEG only".into());}
+        let mut file=fs::File::open(&m.path).map_err(|_|"Reference media file is unavailable")?;
+        let metadata=file.metadata().map_err(|_|"Could not inspect reference media")?;
+        let limit=budget.remaining_bytes.min(16*1024*1024);
+        if !metadata.is_file()||metadata.len()==0||metadata.len()>limit{return Err("Reference media file budget exceeded".into());}
+        // Read a bounded snapshot; header inspection and decode use the
+        // same bytes even if the original file changes during selection.
+        let mut bytes=Vec::new();
+        (&mut file).take(limit+1).read_to_end(&mut bytes).map_err(|_|"Could not read reference media")?;
+        if bytes.is_empty()||bytes.len() as u64>limit{return Err("Reference media file budget exceeded".into());}
+        let (sw,sh)=image::ImageReader::with_format(Cursor::new(bytes.as_slice()),format)
+            .into_dimensions().map_err(|_|"Invalid reference media header")?;
+        let source=u64::from(sw)*u64::from(sh);
+        if sw==0||sh==0||sw>8192||sh>8192||source>8*1024*1024||source>budget.remaining_source{
+            return Err("Reference media source pixel budget exceeded".into());
+        }
+        let mut reader=image::ImageReader::with_format(Cursor::new(bytes.as_slice()),format);
+        let mut limits=image::Limits::default();
+        limits.max_image_width=Some(8192);limits.max_image_height=Some(8192);
+        limits.max_alloc=Some(128*1024*1024);
+        reader.limits(limits);
+        let img=reader.decode().map_err(|_|"Could not decode bounded reference media")?;
+        if (img.width(),img.height())!=(sw,sh){return Err("Reference media dimensions changed".into());}
+        let pix=prepare_export_media_pixmap(img,m,effect).ok_or("Could not allocate reference media")?;
+        let transform=export_media_transform(m,pix.width(),pix.height());
+        let rect=(m.x as i64,m.y as i64,m.x as i64+i64::from(pix.width()),m.y as i64+i64::from(pix.height()));
+        budget.remaining_bytes-=bytes.len() as u64;
+        budget.remaining_source-=source;
+        budget.remaining_target-=target;
+        Ok(Self{pix,transform,rect})
+    }
+    pub(crate) fn draw_rows(&self,dst:&mut Pixmap,top:u32,work:&mut u64,limit:u64)->Result<(),String>{
+        let (l,t,r,b)=self.rect;
+        let width=(r.min(i64::from(dst.width()))-l.max(0)).max(0) as u64;
+        let height=(b.min(i64::from(top)+i64::from(dst.height()))-t.max(i64::from(top))).max(0) as u64;
+        let cells=width*height;
+        *work=work.saturating_add(cells).saturating_add(1);
+        if *work>limit{return Err("Reference media replay budget exceeded".into());}
+        if cells>0{
+            dst.draw_pixmap(0,0,self.pix.as_ref(),&tiny_skia::PixmapPaint::default(),
+                self.transform.post_translate(0.,-(top as f32)),None);
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn render_layer_rgba(
     project: &AniProject,
     layer: &crate::project::Layer,
@@ -333,29 +607,82 @@ fn draw_export_text_unrotated(pixmap: &mut Pixmap, item: &crate::project::TextIt
         ..LayoutSettings::default()
     });
     layout.append(&[font], &TextStyle::new(&shaped, item.font_size.clamp(4.0, 512.0), 0));
-    let (width, height) = (pixmap.width() as i32, pixmap.height() as i32);
-    let bytes = pixmap.data_mut();
     for glyph in layout.glyphs() {
         let (metrics, bitmap) = font.rasterize_config(glyph.key);
-        for y in 0..metrics.height {
-            let py = glyph.y.floor() as i32 + y as i32;
-            if py < 0 || py >= height { continue; }
-            for x in 0..metrics.width {
-                let px = glyph.x.floor() as i32 + x as i32;
-                if px < 0 || px >= width { continue; }
-                let coverage = bitmap[y * metrics.width + x] as f32 / 255.0;
-                let src_alpha = coverage * (item.color[3] as f32 / 255.0);
-                if src_alpha <= 0.0 { continue; }
-                let target = (py as usize * width as usize + px as usize) * 4;
-                let retain = 1.0 - src_alpha;
-                for channel in 0..3 {
-                    bytes[target + channel] = (item.color[channel] as f32 * src_alpha
-                        + bytes[target + channel] as f32 * retain).round().clamp(0.0, 255.0) as u8;
-                }
-                bytes[target + 3] = (255.0 * src_alpha
-                    + bytes[target + 3] as f32 * retain).round().clamp(0.0, 255.0) as u8;
-            }
+        blend_export_glyph(pixmap,0,(glyph.x.floor() as i32,glyph.y.floor() as i32),
+            (metrics.width,metrics.height),&bitmap,item.color);
+    }
+}
+
+// Keep absolute glyph layout and identical source-over rounding for both
+// full exports and cropped reference strips. Never shift fontdue layout
+// itself: fractional positions and Arabic shaping must remain unchanged.
+fn blend_export_glyph(pixmap:&mut Pixmap,top:u32,origin:(i32,i32),size:(usize,usize),bitmap:&[u8],color:[u8;4]){
+    let (width,height)=(pixmap.width() as i64,pixmap.height() as i64);
+    let (gw,gh)=size;
+    let (ox,oy)=(i64::from(origin.0),i64::from(origin.1)-i64::from(top));
+    let a=(-oy).clamp(0,gh as i64) as usize;
+    let b=(height-oy).clamp(0,gh as i64) as usize;
+    let l=(-ox).clamp(0,gw as i64) as usize;
+    let r=(width-ox).clamp(0,gw as i64) as usize;
+    let bytes=pixmap.data_mut();
+    for y in a..b{for x in l..r{
+        let coverage=bitmap[y*gw+x] as f32/255.0;
+        let src_alpha=coverage*(color[3] as f32/255.0);
+        if src_alpha<=0.0{continue;}
+        let target=(((oy+y as i64)*width+ox+x as i64)*4) as usize;
+        let retain=1.0-src_alpha;
+        for channel in 0..3{
+            bytes[target+channel]=(color[channel] as f32*src_alpha+
+                bytes[target+channel] as f32*retain).round().clamp(0.0,255.0) as u8;
         }
+        bytes[target+3]=(255.0*src_alpha+bytes[target+3] as f32*retain).round().clamp(0.0,255.0) as u8;
+    }}
+}
+struct ReferenceGlyph{origin:(i32,i32),size:(usize,usize),bitmap:Vec<u8>}
+pub(crate) struct ReferenceText{glyphs:Vec<ReferenceGlyph>,color:[u8;4]}
+impl ReferenceText{
+    // Layout and rasterize once, then sample the immutable glyph masks
+    // in authored order on every pass. No canvas-sized text surface.
+    pub(crate) fn prepare(item:&crate::project::TextItem,remaining:&mut u64)->Result<Self,String>{
+        if item.content.len()>4096||!item.x.is_finite()||!item.y.is_finite()||
+            item.x.abs()>32768.||item.y.abs()>32768.||!item.font_size.is_finite()||
+            !item.rotation_deg.is_finite()||item.rotation_deg.abs()>=0.001{
+            return Err("Unsupported or oversized reference text".into());
+        }
+        let mut result=Self{glyphs:Vec::new(),color:item.color};
+        if item.content.trim().is_empty()||item.color[3]==0{return Ok(result);}
+        let font=export_text_font().ok_or("Reference text requires the export font")?;
+        use fontdue::layout::{CoordinateSystem,Layout,LayoutSettings,TextStyle};
+        let shaped=crate::fix_ar(&item.content);
+        let mut layout=Layout::new(CoordinateSystem::PositiveYDown);
+        layout.reset(&LayoutSettings{x:item.x,y:item.y,..LayoutSettings::default()});
+        layout.append(&[font],&TextStyle::new(&shaped,item.font_size.clamp(4.0,512.0),0));
+        if layout.glyphs().len()>4096{return Err("Reference glyph count exceeded".into());}
+        for glyph in layout.glyphs(){
+            let cells=(glyph.width as u64).saturating_mul(glyph.height as u64);
+            if cells>*remaining{return Err("Reference glyph bitmap budget exceeded".into());}
+            let (metrics,bitmap)=font.rasterize_config(glyph.key);
+            if bitmap.len() as u64!=cells||metrics.width!=glyph.width||metrics.height!=glyph.height{
+                return Err("Reference glyph dimensions differ".into());
+            }
+            *remaining-=cells;
+            result.glyphs.push(ReferenceGlyph{origin:(glyph.x.floor() as i32,glyph.y.floor() as i32),
+                size:(metrics.width,metrics.height),bitmap});
+        }
+        Ok(result)
+    }
+    pub(crate) fn draw_rows(&self,dst:&mut Pixmap,top:u32,work:&mut u64,limit:u64)->Result<(),String>{
+        let bottom=i64::from(top)+i64::from(dst.height());
+        for glyph in &self.glyphs{
+            let a=i64::from(glyph.origin.1).max(i64::from(top));
+            let b=(i64::from(glyph.origin.1)+glyph.size.1 as i64).min(bottom);
+            let cells=(b-a).max(0) as u64*(glyph.size.0 as u64);
+            *work=work.saturating_add(cells).saturating_add(1);
+            if *work>limit{return Err("Reference text replay budget exceeded".into());}
+            if cells>0{blend_export_glyph(dst,top,glyph.origin,glyph.size,&glyph.bitmap,self.color);}
+        }
+        Ok(())
     }
 }
 
@@ -371,6 +698,96 @@ fn draw_export_text(pixmap: &mut Pixmap, item: &crate::project::TextItem) {
         .post_rotate(angle)
         .post_translate(item.x, item.y);
     pixmap.draw_pixmap(0, 0, temp.as_ref(), &tiny_skia::PixmapPaint::default(), transform, None);
+}
+
+#[cfg(test)]
+mod reference_text_tests{
+    use super::*;
+
+    #[test]
+    fn prepared_media_matches_export_and_survives_source_removal(){
+        use crate::project::{MediaItem,MediaType,LayerEffectPreset};
+        let root=std::env::temp_dir().join(format!("stick-reference-media-{}-{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&root).unwrap();
+        let path=root.join("reference.png");
+        let mut source=RgbaImage::new(31,23);
+        for (x,y,p) in source.enumerate_pixels_mut(){
+            *p=image::Rgba([(x*7) as u8,(y*11) as u8,180,((x+y)*4) as u8]);
+        }
+        source.save(&path).unwrap();
+        let item=MediaItem{path:path.to_string_lossy().into_owned(),media_type:MediaType::Image,
+            x:-5.,y:239.,width:95.,height:43.,rotation_deg:0.,flip_h:true,flip_v:true};
+        let (w,h)=(129,519);
+        let mut project=AniProject::default();
+        project.width=w;project.height=h;project.background_transparent=false;project.background_color=[40,50,60,255];
+        let layer=&mut project.layers[0];layer.opacity=0.63;layer.effect=LayerEffectPreset::Cool;
+        layer.background=Some([90,40,120,125]);
+        let frame=layer.keyframes.entry(1).or_default();
+        frame.media_items.push(item.clone());
+        let mut second=item.clone();second.x=25.;second.y=251.;second.flip_h=false;
+        frame.media_items.push(second);
+        let mut patch=Pixmap::new(10,7).unwrap();patch.fill(Color::from_rgba8(20,150,210,180));
+        frame.strokes.push(crate::raster_patch::from_pixmap_tiled(&patch,(35,255)).unwrap());
+        let full=render_reference_frame(&project,1,&|_|true).unwrap();
+        let layer=&project.layers[0];let frame=&layer.keyframes[&1];
+        let mut reference=crate::raster_patch::BandedColorReference::prepare_content(
+            [(frame.media_items.as_slice(),frame.strokes.as_slice(),frame.text_items.as_slice(),layer.opacity,layer.background,layer.effect)],
+            w,h,Some(project.background_color)).unwrap();
+        let mut invalid=item.clone();invalid.rotation_deg=5.;
+        assert!(ReferenceMedia::prepare(&invalid,LayerEffectPreset::None,&mut ReferenceMediaBudget::default()).is_err());
+        invalid.rotation_deg=0.;invalid.width=8192.;invalid.height=8192.;
+        assert!(ReferenceMedia::prepare(&invalid,LayerEffectPreset::None,&mut ReferenceMediaBudget::default()).is_err());
+        let mut tiny=ReferenceMediaBudget{remaining_bytes:1,..Default::default()};
+        assert!(ReferenceMedia::prepare(&item,LayerEffectPreset::None,&mut tiny).is_err());
+        fs::remove_dir_all(&root).unwrap();
+        assert!(ReferenceMedia::prepare(&item,LayerEffectPreset::None,&mut ReferenceMediaBudget::default()).is_err());
+        for (a,b) in [(0,256),(256,512),(512,h),(255,513),(256,257)]{
+            let strip=reference.render_rows(a,b).unwrap();
+            for (i,(actual,want)) in strip.data().chunks_exact(4).zip(full.data()[(a*w*4) as usize..(b*w*4) as usize].chunks_exact(4)).enumerate(){
+                assert_eq!(actual,want,"media pixel {},{}",i%w as usize,a as usize+i/w as usize);
+            }
+        }
+    }
+    #[test]
+    fn prepared_text_matches_export_across_strips_and_preserves_effect_order(){
+        let (w,h)=(321,519);
+        let mut project=AniProject::default();
+        project.width=w;project.height=h;project.background_transparent=false;
+        project.background_color=[40,50,60,255];
+        let layer=&mut project.layers[0];
+        layer.opacity=0.73;layer.effect=crate::project::LayerEffectPreset::Monochrome;
+        layer.background=Some([90,40,120,125]);
+        let frame=layer.keyframes.entry(1).or_default();
+        let mut p=Pixmap::new(180,28).unwrap();p.fill(Color::from_rgba8(10,190,60,180));
+        frame.strokes.push(crate::raster_patch::from_pixmap_tiled(&p,(40,246)).unwrap());
+        let mut vector=frame.strokes[0].clone();vector.brush_texture_id=None;vector.is_vector=true;
+        vector.color=[0,0,255,255];vector.base_width=4.;
+        vector.points=vec![crate::project::StrokePoint{x:25.,y:251.,pressure:1.,pen:None},crate::project::StrokePoint{x:290.,y:251.,pressure:1.,pen:None}];
+        frame.strokes.push(vector);
+        if export_text_font().is_some(){
+            frame.text_items.push(crate::project::TextItem{content:"Stick نص".into(),x:50.25,y:235.5,font_size:42.,color:[250,110,20,190],rotation_deg:0.});
+            frame.text_items.push(crate::project::TextItem{content:"Overlap".into(),x:80.5,y:249.25,font_size:28.,color:[20,180,240,210],rotation_deg:0.});
+        }
+        let full=render_reference_frame(&project,1,&|_|true).unwrap();
+        let layer=&project.layers[0];let frame=&layer.keyframes[&1];
+        let mut reference=crate::raster_patch::BandedColorReference::prepare_content(
+            [(frame.media_items.as_slice(),frame.strokes.as_slice(),frame.text_items.as_slice(),layer.opacity,layer.background,layer.effect)],w,h,Some(project.background_color)).unwrap();
+        for (a,b) in [(0,256),(256,512),(512,h),(255,513),(256,257)]{
+            let strip=reference.render_rows(a,b).unwrap();
+            for (i,(actual,want)) in strip.data().chunks_exact(4).zip(full.data()[(a*w*4) as usize..(b*w*4) as usize].chunks_exact(4)).enumerate(){
+                assert_eq!(actual,want,"mixed text pixel {},{}",i%w as usize,a as usize+i/w as usize);
+            }
+        }
+        let mut bad=crate::project::TextItem{content:"A".into(),x:0.,y:0.,font_size:32.,color:[0,0,0,255],rotation_deg:45.};
+        assert!(ReferenceText::prepare(&bad,&mut 4096).is_err());
+        bad.rotation_deg=0.;bad.content="x".repeat(4097);
+        assert!(ReferenceText::prepare(&bad,&mut 4096).is_err());
+        if export_text_font().is_some(){
+            bad.content="A".into();
+            assert!(ReferenceText::prepare(&bad,&mut 0).is_err());
+        }
+    }
 }
 
 fn fill_skia_polygon(
@@ -785,6 +1202,7 @@ pub fn export_video_multi_format(
     // Stream raw frames directly to the encoder: no intermediate PNG
     // compression/decompression, no temporary frame directory.
     let mut cmd = Command::new(&ffmpeg_bin);
+    hide_ffmpeg_console(&mut cmd);
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo",
         "-pixel_format", "rgba", "-video_size", &size, "-framerate", &fps,
         "-i", "pipe:0", "-an"]);
@@ -819,10 +1237,8 @@ pub fn export_video_multi_format(
     let mut stdin = child.stdin.take().ok_or("FFmpeg stdin unavailable")?;
     let mut stderr = child.stderr.take().ok_or("FFmpeg stderr unavailable")?;
     // Drain stderr concurrently so an encoder error can never block the pipe.
-    let stderr_reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stderr.read_to_end(&mut bytes);
-        bytes
+    let stderr_reader = thread::spawn(move || {
+        read_capped_and_drain(stderr,MAX_FFMPEG_STDERR_CAPTURE_BYTES)
     });
 
     let write_result: Result<(), String> = (|| {
@@ -846,7 +1262,9 @@ pub fn export_video_multi_format(
     })();
     drop(stdin);
     if write_result.is_err() { let _ = child.kill(); }
-    let status = child.wait().map_err(|e| format!("FFmpeg wait error: {e}"))?;
+    let status = wait_child_with_timeout(
+        &mut child,FFMPEG_EXPORT_FINALIZE_TIMEOUT,"FFmpeg export finalization"
+    ).map_err(|e|format!("FFmpeg wait error: {e}"))?;
     let stderr = stderr_reader.join().unwrap_or_default();
     if !status.success() {
         let detail = String::from_utf8_lossy(&stderr);
@@ -874,7 +1292,7 @@ fn new_video_import_dir(root: &Path) -> Result<PathBuf, String> {
     Err("Could not create a unique video import directory.".into())
 }
 
-pub fn extract_video_frames(video_path: &Path, fps: u32, max_frames: usize) -> Result<Vec<PathBuf>, String> {
+pub fn extract_video_frames(video_path: &Path, fps: u32, max_frames: usize) -> Result<(Vec<PathBuf>,bool), String> {
     if max_frames == 0 { return Err("The timeline has no room for this video.".into()); }
     let exe_dir = std::env::current_exe()
         .ok()
@@ -887,26 +1305,91 @@ pub fn extract_video_frames(video_path: &Path, fps: u32, max_frames: usize) -> R
     let out_dir = new_video_import_dir(&root)?;
     let result = (|| {
         let pattern = out_dir.join("vid_%08d.png");
-        let status = Command::new(&ffmpeg_bin)
-            .args(["-y", "-i"]).arg(video_path)
+        let mut command=Command::new(&ffmpeg_bin);
+        hide_ffmpeg_console(&mut command);
+        command.args(["-hide_banner","-loglevel","error","-nostats","-nostdin","-y","-i"])
+            .arg(video_path)
             .args(["-vf", &format!("fps={}", fps.max(1)), "-frames:v",
                 &max_frames.saturating_add(1).to_string()])
             .arg(&pattern)
-            .status().map_err(|e| format!("Failed to execute FFmpeg: {e}"))?;
-        if !status.success() { return Err("Failed to extract video frames.".into()); }
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut child=command.spawn().map_err(|e|format!("Failed to execute FFmpeg: {e}"))?;
+        let stderr=child.stderr.take().ok_or("FFmpeg stderr unavailable")?;
+        let stderr_reader=thread::spawn(move||read_capped_and_drain(stderr,MAX_FFMPEG_STDERR_CAPTURE_BYTES));
+        let status=wait_child_with_timeout(&mut child,FFMPEG_FRAME_EXTRACT_TIMEOUT,"FFmpeg video import")?;
+        let stderr=stderr_reader.join().unwrap_or_default();
+        if !status.success(){
+            let detail=String::from_utf8_lossy(&stderr);
+            return Err(if detail.trim().is_empty(){
+                "Failed to extract video frames.".into()
+            }else{
+                format!("Failed to extract video frames: {}",detail.trim())
+            });
+        }
         let mut files: Vec<PathBuf> = fs::read_dir(&out_dir)
             .map_err(|e| e.to_string())?
             .filter_map(|e| e.ok().map(|entry| entry.path()))
             .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("png"))
             .collect();
-        if files.is_empty() || files.len() > max_frames {
-            return Err("Video is empty or exceeds the remaining timeline capacity.".into());
+        if files.is_empty() {
+            return Err("Video contains no decodable frames.".into());
         }
         files.sort();
-        Ok(files)
+        let truncated=files.len()>max_frames;
+        if truncated {
+            if let Some(extra)=files.pop(){let _=fs::remove_file(extra);}
+        }
+        Ok((files,truncated))
     })();
     if result.is_err() { let _ = fs::remove_dir_all(&out_dir); }
     result
+}
+
+fn is_generated_video_frame_name(name:&str)->bool{
+    let bytes=name.as_bytes();
+    bytes.len()==16&&&bytes[..4]==b"vid_"&&
+        bytes[4..12].iter().all(u8::is_ascii_digit)&&&bytes[12..]==b".png"
+}
+
+fn validated_video_import_dir(frames:&[PathBuf])->Option<PathBuf>{
+    let parent=frames.first()?.parent()?;
+    if frames.iter().any(|path|{
+        path.parent()!=Some(parent)||
+        !path.file_name().and_then(|name|name.to_str()).is_some_and(is_generated_video_frame_name)
+    }){return None;}
+    let root=std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir).join("Stick").join("ImportedVideo");
+    let root=fs::canonicalize(root).ok()?;
+    let directory=fs::canonicalize(parent).ok()?;
+    if !directory.starts_with(&root)||directory.parent()!=Some(root.as_path())||
+        !directory.file_name().and_then(|name|name.to_str()).is_some_and(|name|name.starts_with("video_")){
+        return None;
+    }
+    // Do not recursively delete a directory if anything other than generated
+    // frame files has appeared inside it.
+    for entry in fs::read_dir(&directory).ok()?{
+        let entry=entry.ok()?;
+        if !entry.file_type().ok()?.is_file()||
+            !entry.file_name().to_str().is_some_and(is_generated_video_frame_name){
+            return None;
+        }
+    }
+    Some(directory)
+}
+
+/// Remove selected generated frames without touching the frames retained by a partial import.
+pub fn discard_imported_video_frame_files(frames:&[PathBuf]){
+    let Some(directory)=validated_video_import_dir(frames) else{return;};
+    for path in frames{
+        if let Some(name)=path.file_name(){let _=fs::remove_file(directory.join(name));}
+    }
+}
+
+/// Remove only a video-import directory created by Stick. Every file must be
+/// one of the generated frame names and the canonical directory must remain
+/// under Stick's dedicated ImportedVideo root.
+pub fn discard_imported_video_frames(frames:&[PathBuf]){
+    if let Some(directory)=validated_video_import_dir(frames){let _=fs::remove_dir_all(directory);}
 }
 
 #[cfg(test)]
@@ -953,7 +1436,7 @@ mod layer_opacity_tests {
             .unwrap()
             .strokes
             .push(ProjectStroke {
-                points: vec![StrokePoint { x: 24.0, y: 24.0, pressure: 1.0 }],
+                points: vec![StrokePoint { pen:None,x: 24.0, y: 24.0, pressure: 1.0 }],
                 color: [240, 30, 20, 255],
                 fill_color: None,
                 base_width: 16.0,
@@ -982,7 +1465,7 @@ mod layer_opacity_tests {
             stroke.brush_preset = preset;
             stroke.opacity = preset.default_opacity();
             stroke.points = [(8.,32.,0.35),(24.,12.,0.7),(40.,32.,1.)].into_iter()
-                .map(|(x,y,pressure)| StrokePoint { x,y,pressure }).collect();
+                .map(|(x,y,pressure)| StrokePoint { pen:None,x,y,pressure }).collect();
             let render = |p: &AniProject| render_frame_pixmap(p, 1, true, [0;4]);
             let pixels = render(&project);
             assert!(pixels.data().chunks_exact(4).any(|rgba| rgba[3] > 0), "{preset:?} was empty");
@@ -1007,7 +1490,7 @@ mod layer_opacity_tests {
             &[(92.,25.), (12.,25.)],
             &[(12.,42.), (92.,42.), (92.,57.), (12.,57.)],
         ] {
-            marker.points = path.iter().map(|&(x,y)| StrokePoint { x, y, pressure: 1.0 }).collect();
+            marker.points = path.iter().map(|&(x,y)| StrokePoint { pen:None,x, y, pressure: 1.0 }).collect();
             strokes.push(marker.clone());
         }
         let image = render_frame_pixmap(&project, 1, true, [0;4]);
@@ -1033,7 +1516,7 @@ mod layer_opacity_tests {
             stroke.brush_preset = preset;
             stroke.points[0].x = 8.0;
             stroke.points[0].pressure = 0.35;
-            stroke.points.push(StrokePoint { x: 210.0, y: 24.0, pressure: 1.0 });
+            stroke.points.push(StrokePoint { pen:None,x: 210.0, y: 24.0, pressure: 1.0 });
             let image = render_frame_pixmap(&project, 1, true, [0;4]);
             for x in 8..210 {
                 assert!((12..36).any(|y| image.pixel(x,y).unwrap().alpha() > 0),
@@ -1069,7 +1552,7 @@ mod layer_opacity_tests {
             stroke.brush_preset = preset;
             stroke.points[0].x = 10.0;
             stroke.points[0].y = 36.0;
-            stroke.points.push(StrokePoint { x: 118.0, y: 36.0, pressure: 1.0 });
+            stroke.points.push(StrokePoint { pen:None,x: 118.0, y: 36.0, pressure: 1.0 });
 
             let rendered = render_frame_pixmap(&project, 1, true, [0; 4]);
             let rgba = pixmap_to_rgba_image(&rendered);
@@ -1094,7 +1577,7 @@ mod layer_opacity_tests {
             let stroke = &mut project.layers[0].keyframes.get_mut(&1).unwrap().strokes[0];
             stroke.brush_preset = preset;
             stroke.points[0].x = 6.0;
-            stroke.points.push(StrokePoint { x: 42.0, y: 24.0, pressure: 1.0 });
+            stroke.points.push(StrokePoint { pen:None,x: 42.0, y: 24.0, pressure: 1.0 });
             let rendered = render_frame_pixmap(&project, 1, true, [0;4]);
             let halo = rendered.pixel(24,33).unwrap().alpha();
             assert!(halo > 0 && halo < rendered.pixel(24,24).unwrap().alpha());
@@ -1168,6 +1651,75 @@ mod layer_opacity_tests {
     }
 
     #[test]
+    #[ignore = "run explicitly with --release --ignored --nocapture"]
+    fn raster_perf_banded_dense_group(){
+        use std::{hint::black_box,time::Instant};
+        for (w,h) in [(3840u32,2160u32),(7680,4320)]{
+            let mut project=AniProject::default();project.width=w;project.height=h;
+            project.layers[0].opacity=0.64;
+            let mut src=Pixmap::new(w/2,h/2).unwrap();
+            src.fill(Color::from_rgba8(120,70,190,200));
+            let patch=crate::raster_patch::from_pixmap_tiled(&src,(0,0)).unwrap();
+            drop(src);
+            let mut strokes=Vec::new();
+            for (x,y) in [(0,0),(w/2,0),(0,h/2),(w/2,h/2)]{
+                let mut s=patch.clone();
+                for p in &mut s.points{p.x+=x as f32;p.y+=y as f32;}
+                strokes.push(s);
+            }
+            let mut overlay=Pixmap::new(140,160).unwrap();
+            overlay.fill(Color::from_rgba8(20,160,90,160));
+            strokes.push(crate::raster_patch::from_pixmap_tiled(&overlay,(w/2-70,h/2-80)).unwrap());
+            project.layers[0].keyframes.get_mut(&1).unwrap().strokes=strokes;
+            let start=Instant::now();
+            let actual=render_frame_pixmap_impl(&project,1,true,[0;4],true).unwrap();
+            let banded=start.elapsed();
+            let start=Instant::now();
+            let expected=render_frame_pixmap_impl(&project,1,true,[0;4],false).unwrap();
+            let dense=start.elapsed();
+            assert_eq!(actual.data(),expected.data());
+            black_box(&actual);
+            eprintln!("raster_perf dense group {}x{}: banded {:.3}ms full {:.3}ms band scratch {} bytes full group scratch {} bytes",
+                w,h,banded.as_secs_f64()*1000.,dense.as_secs_f64()*1000.,
+                u64::from(w)*u64::from(h.min(256))*4,u64::from(w)*u64::from(h)*4);
+        }
+    }
+
+    #[test]
+    fn banded_export_matches_legacy_and_restarts_on_late_corruption(){
+        use base64::{Engine as _,engine::general_purpose::STANDARD};
+        let mut project=AniProject::default();
+        // Above the production threshold, with an odd final band.
+        project.width=2112;project.height=2049;
+        project.layers[0].opacity=0.63;
+        let mut p=Pixmap::new(130,390).unwrap();
+        p.fill(Color::from_rgba8(130,80,200,190));
+        let first=crate::raster_patch::from_pixmap_tiled(&p,(17,243)).unwrap();
+        let second=crate::raster_patch::from_pixmap(&p,(31,370)).unwrap();
+        project.layers[0].keyframes.get_mut(&1).unwrap().strokes=vec![first.clone(),second];
+        let mut lower=project.layers[0].clone();lower.opacity=1.;
+        lower.keyframes.get_mut(&1).unwrap().strokes.clear();
+        lower.background=Some([30,140,90,150]);
+        project.layers.push(lower);
+        let expected=render_frame_pixmap_impl(&project,1,true,[0;4],false).unwrap();
+        let actual=render_frame_pixmap_impl(&project,1,true,[0;4],true).unwrap();
+        assert_eq!(actual.data(),expected.data());
+        drop(actual);drop(expected);
+        // Corrupt a zlib checksum in the final record but preserve
+        // structural lengths, so the error occurs during band replay.
+        let mut invalid=first;
+        let prefix="stick-raster-tiles-v1:";
+        let mut bytes=STANDARD.decode(invalid.brush_texture_id.as_deref().unwrap().strip_prefix(prefix).unwrap()).unwrap();
+        let last=bytes.len()-1;bytes[last]^=1;
+        invalid.brush_texture_id=Some(format!("{prefix}{}",STANDARD.encode(bytes)));
+        project.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(invalid);
+        assert!(render_frame_pixmap_impl(&project,1,true,[0;4],true).is_none());
+        let actual=render_frame_pixmap(&project,1,true,[0;4]);
+        let legacy=render_frame_pixmap_impl(&project,1,true,[0;4],false).unwrap();
+        assert_eq!(actual.data(),legacy.data());
+    }
+
+    #[test]
     fn layer_opacity_changes_export_alpha() {
         assert_eq!(center_alpha(&project_with_solid_dab(0.0)), 0);
         assert_eq!(center_alpha(&project_with_solid_dab(1.0)), 255);
@@ -1225,5 +1777,64 @@ mod layer_opacity_tests {
         project.layers[0].visible = true;
         project.layers[0].is_guide = true;
         assert_eq!(center_alpha(&project), 0);
+    }
+}
+
+
+#[cfg(test)]
+mod ffmpeg_security_tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn ffmpeg_child_wait_helper_observes_process_exit(){
+        let mut command=Command::new("cmd.exe");
+        command.args(["/C","exit","0"]);
+        hide_ffmpeg_console(&mut command);
+        let mut child=command.spawn().expect("Windows command shell should be available");
+        let status=wait_child_with_timeout(&mut child,Duration::from_secs(5),"test child")
+            .expect("short-lived child should finish before the deadline");
+        assert!(status.success());
+    }
+
+    #[test]
+    fn imported_video_frame_names_are_strictly_generated_names(){
+        assert!(is_generated_video_frame_name("vid_00000001.png"));
+        assert!(is_generated_video_frame_name("vid_12345678.png"));
+        assert!(!is_generated_video_frame_name("vid_1.png"));
+        assert!(!is_generated_video_frame_name("vid_00000001.exe"));
+        assert!(!is_generated_video_frame_name("vid_00000001.png/../other"));
+        assert!(!is_generated_video_frame_name("other_00000001.png"));
+    }
+
+    #[test]
+    fn ffmpeg_stderr_capture_is_bounded_but_fully_drained(){
+        let payload=vec![b'x';MAX_FFMPEG_STDERR_CAPTURE_BYTES+32_768];
+        let mut source=Cursor::new(payload);
+        let retained=read_capped_and_drain(&mut source,MAX_FFMPEG_STDERR_CAPTURE_BYTES);
+        assert_eq!(retained.len(),MAX_FFMPEG_STDERR_CAPTURE_BYTES);
+        assert_eq!(source.position(),(MAX_FFMPEG_STDERR_CAPTURE_BYTES+32_768) as u64);
+        assert!(retained.iter().all(|&byte|byte==b'x'));
+    }
+
+    #[test]
+    fn checksum_parser_requires_64_hex_characters() {
+        let valid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  ffmpeg.zip";
+        assert!(parse_sha256_checksum(valid).is_some());
+        assert!(parse_sha256_checksum("not-a-checksum").is_none());
+        assert!(parse_sha256_checksum("0123").is_none());
+    }
+
+    #[test]
+    fn pe_validation_requires_both_mz_and_pe_headers() {
+        let mut bytes = vec![0u8; 256];
+        bytes[0..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&(0x80u32).to_le_bytes());
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        assert!(is_valid_pe_bytes(&bytes));
+        bytes[0x80..0x84].copy_from_slice(b"NOPE");
+        assert!(!is_valid_pe_bytes(&bytes));
+        bytes[0..2].copy_from_slice(b"NO");
+        assert!(!is_valid_pe_bytes(&bytes));
     }
 }

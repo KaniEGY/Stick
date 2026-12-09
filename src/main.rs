@@ -4,6 +4,9 @@ mod brushes;
 mod brush_engine;
 mod texture_brush;
 mod custom_brush;
+mod brush_studio;
+mod hokusai_engine;
+mod procraft_abr;
 mod stroke_geometry;
 mod sculpt_tools;
 mod stylus;
@@ -19,6 +22,9 @@ mod eraser_tools;
 mod selection_tools;
 mod pixel_selection;
 mod raster_patch;
+mod raster_tiles;
+#[cfg(test)]
+mod gpu_brush_compute;
 mod layer_ops;
 mod canvas_sizes;
 mod canvas_appearance;
@@ -129,6 +135,14 @@ enum ExportTaskState {
     Idle,
     Running(String),
     Done(String, PathBuf),
+    Failed(String),
+}
+
+#[derive(Clone, PartialEq)]
+enum VideoImportTaskState {
+    Idle,
+    Running,
+    Ready(Arc<Vec<PathBuf>>,bool),
     Failed(String),
 }
 
@@ -800,6 +814,10 @@ struct AppConfig {
     symmetry_axis_guide: bool,
     #[serde(default = "default_true_val")]
     tablet_pressure_enabled: bool,
+    #[serde(default)]
+    native_tablet_enabled:bool,
+    #[serde(default)]
+    wintab_persistent_enabled:bool,
     #[serde(default = "default_tablet_pressure_sensitivity")]
     tablet_pressure_sensitivity: f32,
     #[serde(default = "default_tablet_min_pressure")]
@@ -1024,6 +1042,8 @@ impl Default for AppConfig {
             ui_style_preset: 0,
             symmetry_axis_guide: false,
             tablet_pressure_enabled: true,
+            native_tablet_enabled:false,
+            wintab_persistent_enabled:false,
             tablet_pressure_sensitivity: 1.0,
             tablet_min_pressure: 0.02,
             autosave_interval_minutes: 5,
@@ -1913,8 +1933,55 @@ fn draw_stick_timeline_cell(painter: &egui::Painter, rect: egui::Rect, is_keyfra
     }
 }
 
+// Estimate the large owned payloads of a cloned history document. This
+// is a retention budget, not a process RSS limit or a serialized size.
+const HISTORY_PROJECT_BYTES:usize=128*1024*1024;
+fn history_project_bytes(p:&AniProject)->usize{
+    use std::mem::size_of;
+    fn stroke_bytes(strokes:&[Stroke])->usize{
+        strokes.iter().fold(strokes.len().saturating_mul(size_of::<Stroke>()),|n,s|
+            n.saturating_add(s.points.len().saturating_mul(size_of::<StrokePoint>()))
+                .saturating_add(s.brush_texture_id.as_ref().map_or(0,String::len)))
+    }
+    fn frame_bytes(f:&FrameData)->usize{
+        let mut n=stroke_bytes(&f.strokes).saturating_add(f.label.len());
+        for m in &f.media_items{n=n.saturating_add(size_of::<MediaItem>()).saturating_add(m.path.len());}
+        for t in &f.text_items{n=n.saturating_add(size_of::<TextItem>()).saturating_add(t.content.len());}
+        for s in &f.symbol_instances{n=n.saturating_add(size_of::<crate::project::SymbolInstance>()).saturating_add(s.symbol_name.len());}
+        n
+    }
+    let mut n=size_of::<AniProject>().saturating_add(p.xp_credited_frames.len().saturating_mul(size_of::<usize>()));
+    for l in &p.layers{
+        n=n.saturating_add(size_of::<Layer>()).saturating_add(l.name.len());
+        for f in l.keyframes.values(){n=n.saturating_add(size_of::<FrameData>()+64).saturating_add(frame_bytes(f));}
+    }
+    for a in &p.audio_tracks{
+        n=n.saturating_add(size_of::<crate::project::AudioTrack>()).saturating_add(a.name.len())
+            .saturating_add(a.file_path.len()).saturating_add(a.waveform_peaks.len().saturating_mul(size_of::<f32>()));
+    }
+    for (name,s) in &p.library_symbols{
+        n=n.saturating_add(name.len()).saturating_add(s.name.len()).saturating_add(size_of::<crate::project::Symbol>()+64)
+            .saturating_add(stroke_bytes(&s.strokes));
+        for strokes in s.nested_keyframes.values(){n=n.saturating_add(64).saturating_add(stroke_bytes(strokes));}
+    }
+    n
+}
+fn timeline_interaction_id(layer:Option<usize>,frame:usize)->egui::Id{
+    egui::Id::new(("stick_timeline_address",layer,frame))
+}
+
+#[derive(PartialEq, Eq)]
+struct FreehandTarget {
+    layer: usize,
+    frame: usize,
+    size: (u32,u32),
+    symbol: Option<String>,
+}
+
 struct HistorySnapshot {
     project: AniProject,
+    estimated_project_bytes:usize,
+    moisture:Option<custom_brush::MoistureHistorySnapshot>,
     timeline_length: usize,
     current_frame: usize,
     active_layer_idx: usize,
@@ -1926,15 +1993,15 @@ fn build_geometric_stroke(kind: GeometricShapeKind, p0: egui::Pos2, p1: egui::Po
     let mut pts = Vec::new();
     match kind {
         GeometricShapeKind::StraightLine => {
-            pts.push(StrokePoint { x: p0.x, y: p0.y, pressure: 1.0 });
-            pts.push(StrokePoint { x: p1.x, y: p1.y, pressure: 1.0 });
+            pts.push(StrokePoint { pen:None,x: p0.x, y: p0.y, pressure: 1.0 });
+            pts.push(StrokePoint { pen:None,x: p1.x, y: p1.y, pressure: 1.0 });
         }
         GeometricShapeKind::Circle => {
             let center = p0.lerp(p1, 0.5);
             let r = (p1 - p0).length() * 0.5;
             for i in 0..=36 {
                 let ang = (i as f32 / 36.0) * std::f32::consts::TAU;
-                pts.push(StrokePoint { x: center.x + ang.cos() * r, y: center.y + ang.sin() * r, pressure: 1.0 });
+                pts.push(StrokePoint { pen:None,x: center.x + ang.cos() * r, y: center.y + ang.sin() * r, pressure: 1.0 });
             }
         }
         GeometricShapeKind::Square => {
@@ -1944,12 +2011,12 @@ fn build_geometric_stroke(kind: GeometricShapeKind, p0: egui::Pos2, p1: egui::Po
             let sy_dir = if dy < 0.0 { -1.0 } else { 1.0 };
             let (sx, sy) = (p0.x + side * sx_dir, p0.y + side * sy_dir);
             for c in [egui::pos2(p0.x, p0.y), egui::pos2(sx, p0.y), egui::pos2(sx, sy), egui::pos2(p0.x, sy), egui::pos2(p0.x, p0.y)] {
-                pts.push(StrokePoint { x: c.x, y: c.y, pressure: 1.0 });
+                pts.push(StrokePoint { pen:None,x: c.x, y: c.y, pressure: 1.0 });
             }
         }
         GeometricShapeKind::Rectangle => {
             for c in [egui::pos2(p0.x, p0.y), egui::pos2(p1.x, p0.y), egui::pos2(p1.x, p1.y), egui::pos2(p0.x, p1.y), egui::pos2(p0.x, p0.y)] {
-                pts.push(StrokePoint { x: c.x, y: c.y, pressure: 1.0 });
+                pts.push(StrokePoint { pen:None,x: c.x, y: c.y, pressure: 1.0 });
             }
         }
         GeometricShapeKind::Triangle | GeometricShapeKind::Pentagon => {
@@ -1961,7 +2028,7 @@ fn build_geometric_stroke(kind: GeometricShapeKind, p0: egui::Pos2, p1: egui::Po
                 let theta = -std::f32::consts::FRAC_PI_2
                     + (i as f32 / count as f32) * std::f32::consts::TAU;
                 pts.push(StrokePoint {
-                    x: center.x + theta.cos() * rx,
+                    pen:None,x: center.x + theta.cos() * rx,
                     y: center.y + theta.sin() * ry,
                     pressure: 1.0,
                 });
@@ -1988,6 +2055,183 @@ struct LayerPreviewCacheEntry {
     data: FrameData,
     symbol_strokes: Vec<Option<Vec<Stroke>>>,
     texture: egui::TextureHandle,
+    raster: Option<raster_patch::IncrementalRasterLayer>,
+}
+
+// Only raster-only content with no additional compositing stage is
+// eligible. Mixed layers and transforms retain the full exporter path.
+fn raster_group_preview_eligible(layer:&Layer,data:&FrameData)->bool{
+    layer.background.is_none()&&layer.effect==LayerEffectPreset::None&&
+        data.media_items.is_empty()&&data.text_items.is_empty()&&data.symbol_instances.is_empty()&&
+        !data.motion_tween&&data.tween_mode==TweenMode::None&&data.strokes.iter().all(raster_patch::is_patch)
+}
+
+// Separate bounded cache for large sparse layers. Retain only the
+// sparse CPU plane, never a canvas-sized texture or dense CPU image.
+type LargeLayerPreviewTile=raster_patch::PreviewTextureChunk;
+struct LargeLayerPreviewEntry{
+    size:[u32;2],
+    data:FrameData,
+    tiles:Vec<LargeLayerPreviewTile>,
+    bytes:u64,
+    raster:raster_patch::LargeRasterPreviewCache,
+}
+const LARGE_LAYER_PREVIEW_BYTES:u64=32*1024*1024;
+fn large_layer_preview<'a>(
+    cache:&'a mut HashMap<usize,LargeLayerPreviewEntry>,layer_index:usize,
+    size:[u32;2],data:&FrameData,ctx:&egui::Context,budget:u64
+)->Option<&'a LargeLayerPreviewEntry>{
+    let unchanged=cache.get(&layer_index).is_some_and(|entry|entry.size==size&&entry.data==*data);
+    if unchanged{
+        return cache.get(&layer_index).filter(|entry|entry.bytes<=budget);
+    }
+    // Only exact history-prefix appends can reuse the old composite.
+    if let Some(entry)=cache.get_mut(&layer_index){
+        if entry.size==size&&data.strokes.starts_with(&entry.data.strokes){
+            if let Ok(update)=entry.raster.append(&data.strokes,budget){
+                entry.tiles.retain(|tile|!update.removed.contains(&tile.core));
+                for chunk in update.chunks{
+                    if let Some(tile)=entry.tiles.iter_mut().find(|tile|tile.core==chunk.core&&tile.sample==chunk.sample){
+                        tile.texture.set(chunk.image,egui::TextureOptions::LINEAR);
+                    }else{
+                        let texture=ctx.load_texture(format!("stick_large_layer_{layer_index}_{}_{}",chunk.core.0,chunk.core.1),
+                            chunk.image,egui::TextureOptions::LINEAR);
+                        entry.tiles.push(LargeLayerPreviewTile{core:chunk.core,sample:chunk.sample,texture});
+                    }
+                }
+                entry.tiles.sort_by_key(|tile|(tile.core.0,tile.core.1));
+                entry.bytes=update.bytes;entry.data=data.clone();
+                return cache.get(&layer_index);
+            }
+        }
+    }
+    let (raster,update)=raster_patch::LargeRasterPreviewCache::build(&data.strokes,size[0],size[1],budget).ok()?;
+    let bytes=update.bytes;
+    let mut tiles=Vec::with_capacity(update.chunks.len());
+    for chunk in update.chunks{
+        let texture=ctx.load_texture(format!("stick_large_layer_{layer_index}_{}_{}",chunk.core.0,chunk.core.1),
+            chunk.image,egui::TextureOptions::LINEAR);
+        tiles.push(LargeLayerPreviewTile{core:chunk.core,sample:chunk.sample,texture});
+    }
+    cache.insert(layer_index,LargeLayerPreviewEntry{size,data:data.clone(),tiles,bytes,raster});
+    cache.get(&layer_index)
+}
+type ViewportBounds=(u32,u32,u32,u32);
+struct DenseViewportPreview{
+    layer:usize,size:[u32;2],data:FrameData,region:ViewportBounds,
+    group:raster_patch::BandedRasterGroup,tiles:Vec<LargeLayerPreviewTile>,bytes:u64,
+    overview:Option<([u32;2],egui::TextureHandle)>,
+}
+fn overview_dimensions(size:[u32;2],budget:u64)->Option<[u32;2]>{
+    if size[0]==0||size[1]==0||size[0]>8192||size[1]>8192{return None;}
+    for step in [1,2,4,8,16,32]{
+        let dims=[size[0].div_ceil(step),size[1].div_ceil(step)];
+        if dims[0]<=2048&&dims[1]<=2048&&
+            u64::from(dims[0])*u64::from(dims[1])*4<=budget.min(raster_patch::LARGE_PREVIEW_LAYER_BYTES){
+            return Some(dims);
+        }
+    }
+    None
+}
+fn snapped_viewport(clip:egui::Rect,size:[u32;2],to_stage:&impl Fn(egui::Pos2)->egui::Pos2)->Option<ViewportBounds>{
+    if !clip.is_positive()||size[0]==0||size[1]==0{return None;}
+    let corners=[clip.left_top(),clip.right_top(),clip.right_bottom(),clip.left_bottom()].map(to_stage);
+    if corners.iter().any(|p|!p.x.is_finite()||!p.y.is_finite()){return None;}
+    let min_x=corners.iter().map(|p|p.x).fold(f32::INFINITY,f32::min);
+    let min_y=corners.iter().map(|p|p.y).fold(f32::INFINITY,f32::min);
+    let max_x=corners.iter().map(|p|p.x).fold(f32::NEG_INFINITY,f32::max);
+    let max_y=corners.iter().map(|p|p.y).fold(f32::NEG_INFINITY,f32::max);
+    if max_x<=0.||max_y<=0.||min_x>=size[0] as f32||min_y>=size[1] as f32{return None;}
+    let l=(min_x.max(0.).floor() as u32/256)*256;
+    let t=(min_y.max(0.).floor() as u32/256)*256;
+    let r=(max_x.min(size[0] as f32).ceil() as u32).div_ceil(256).saturating_mul(256).min(size[0]);
+    let b=(max_y.min(size[1] as f32).ceil() as u32).div_ceil(256).saturating_mul(256).min(size[1]);
+    // Quick conservative gate before preparing a compressed source.
+    if l>=r||t>=b||u64::from(r-l)*u64::from(b-t)*4>16*1024*1024{return None;}
+    Some((l,t,r,b))
+}
+fn dense_viewport_preview<'a>(cache:&'a mut Option<DenseViewportPreview>,layer:usize,size:[u32;2],
+    data:&FrameData,region:ViewportBounds,ctx:&egui::Context,budget:u64)->Option<&'a DenseViewportPreview>{
+    let same=cache.as_ref().is_some_and(|e|e.layer==layer&&e.size==size&&e.data==*data);
+    if same{
+        let e=cache.as_mut()?;
+        if e.overview.is_none()&&e.region==region{return (e.bytes<=budget).then_some(e);}
+        let old:Vec<_>=e.tiles.iter().map(|t|(t.core,t.sample)).collect();
+        let update=e.group.viewport_update(region,&old,budget).ok()?;
+        // All new pixels are staged before replacing the old cache.
+        // Retained cores need neither CPU reconstruction nor upload.
+        let mut tiles:Vec<_>=e.tiles.iter().filter(|t|!update.removed.contains(&t.core)).cloned().collect();
+        for c in update.chunks{
+            let texture=ctx.load_texture(format!("stick dense viewport {} {}",c.core.0,c.core.1),c.image,egui::TextureOptions::LINEAR);
+            tiles.push(LargeLayerPreviewTile{core:c.core,sample:c.sample,texture});
+        }
+        tiles.sort_by_key(|t|(t.core.1,t.core.0));
+        e.region=region;e.bytes=update.bytes;e.tiles=tiles;e.overview=None;
+        return Some(e);
+    }
+    let group=raster_patch::BandedRasterGroup::prepare(&data.strokes,size[0],size[1])?;
+    group.validate_preview_source().ok()?;
+    let update=group.viewport_chunks(region,budget).ok()?;
+    let tiles=update.chunks.into_iter().map(|c|{
+        let texture=ctx.load_texture(format!("stick dense viewport {} {}",c.core.0,c.core.1),c.image,egui::TextureOptions::LINEAR);
+        LargeLayerPreviewTile{core:c.core,sample:c.sample,texture}
+    }).collect();
+    *cache=Some(DenseViewportPreview{layer,size,data:data.clone(),region,group,tiles,bytes:update.bytes,overview:None});
+    cache.as_ref()
+}
+fn dense_overview_preview<'a>(cache:&'a mut Option<DenseViewportPreview>,layer:usize,size:[u32;2],
+    data:&FrameData,ctx:&egui::Context,budget:u64)->Option<&'a DenseViewportPreview>{
+    let dims=overview_dimensions(size,budget)?;
+    let bytes=u64::from(dims[0])*u64::from(dims[1])*4;
+    let same=cache.as_ref().is_some_and(|e|e.layer==layer&&e.size==size&&e.data==*data);
+    if same{
+        let entry=cache.as_mut()?;
+        if entry.overview.as_ref().is_some_and(|(old,_)|*old==dims){return Some(entry);}
+        let image=entry.group.overview(dims).ok()?;
+        let texture=ctx.load_texture("stick dense layer overview",image,egui::TextureOptions::LINEAR);
+        entry.tiles.clear();
+        entry.overview=Some((dims,texture));entry.bytes=bytes;
+        return Some(entry);
+    }
+    let group=raster_patch::BandedRasterGroup::prepare(&data.strokes,size[0],size[1])?;
+    group.validate_preview_source().ok()?;
+    let image=group.overview(dims).ok()?;
+    let texture=ctx.load_texture("stick dense layer overview",image,egui::TextureOptions::LINEAR);
+    *cache=Some(DenseViewportPreview{layer,size,data:data.clone(),region:(0,0,0,0),group,
+        tiles:Vec::new(),bytes,overview:Some((dims,texture))});
+    cache.as_ref()
+}
+fn paint_dense_overview(entry:&DenseViewportPreview,painter:&egui::Painter,opacity:f32,
+    to_screen:&impl Fn(egui::Pos2)->egui::Pos2){
+    let Some((_,texture))=&entry.overview else{return;};
+    let (w,h)=(entry.size[0] as f32,entry.size[1] as f32);
+    let mut mesh=egui::Mesh::with_texture(texture.id());
+    let tint=egui::Color32::from_white_alpha((opacity*255.).round() as u8);
+    for (x,y,u,v) in [(0.,0.,0.,0.),(w,0.,1.,0.),(w,h,1.,1.),(0.,h,0.,1.)]{
+        mesh.vertices.push(egui::epaint::Vertex{pos:to_screen(egui::pos2(x,y)),uv:egui::pos2(u,v),color:tint});
+    }
+    mesh.indices.extend_from_slice(&[0,1,2,0,2,3]);
+    painter.add(egui::Shape::mesh(mesh));
+}
+fn paint_large_layer_preview(tiles:&[LargeLayerPreviewTile],painter:&egui::Painter,opacity:f32,
+    to_screen:&impl Fn(egui::Pos2)->egui::Pos2){
+    let tint=egui::Color32::from_white_alpha((opacity*255.).round() as u8);
+    for tile in tiles{
+        let (l,t,r,b)=tile.core;
+        let (sl,st,sr,sb)=tile.sample;
+        let (sw,sh)=((sr-sl) as f32,(sb-st) as f32);
+        let mut mesh=egui::Mesh::with_texture(tile.texture.id());
+        // Draw only each disjoint core. The surrounding texels are
+        // sampled by linear filtering, never painted as overlapping quads.
+        for (x,y) in [(l,t),(r,t),(r,b),(l,b)]{
+            mesh.vertices.push(egui::epaint::Vertex{
+                pos:to_screen(egui::pos2(x as f32,y as f32)),
+                uv:egui::pos2((x-sl) as f32/sw,(y-st) as f32/sh),color:tint,
+            });
+        }
+        mesh.indices.extend_from_slice(&[0,1,2,0,2,3]);
+        painter.add(egui::Shape::mesh(mesh));
+    }
 }
 
 fn composited_layer_preview(
@@ -2000,7 +2244,7 @@ fn composited_layer_preview(
     ctx: &egui::Context,
 ) -> Option<egui::TextureHandle> {
     let size = [project.width.max(1), project.height.max(1)];
-    if let Some(entry) = cache.get(&layer_index) {
+    if let Some(entry) = cache.get_mut(&layer_index) {
         let symbols_match = entry.symbol_strokes.len() == data.symbol_instances.len()
             && entry.symbol_strokes.iter().zip(&data.symbol_instances).all(|(cached, instance)| {
                 cached.as_deref() == project.library_symbols.get(&instance.symbol_name)
@@ -2010,20 +2254,59 @@ fn composited_layer_preview(
             return Some(entry.texture.clone());
         }
     }
-    let rgba = exporter::render_layer_rgba(project, layer, data, frame_index)?;
-    let texture = ctx.load_texture(
-        format!("stick_composited_layer_{layer_index}"),
-        egui::ColorImage::from_rgba_unmultiplied([size[0] as usize, size[1] as usize], rgba.as_raw()),
-        egui::TextureOptions::LINEAR,
-    );
+    let eligible=raster_group_preview_eligible(layer,data);
+    if eligible{
+        if let Some(entry)=cache.get_mut(&layer_index){
+            if entry.size==size&&entry.effect==layer.effect&&entry.background==layer.background&&
+                raster_group_preview_eligible(layer,&entry.data)&&data.strokes.starts_with(&entry.data.strokes){
+                if let Some(raster)=entry.raster.as_mut(){
+                    if let Ok(updates)=raster.append(&data.strokes){
+                        for ((x,y),image) in updates{
+                            entry.texture.set_partial([x,y],image,egui::TextureOptions::LINEAR);
+                        }
+                        entry.data=data.clone();
+                        return Some(entry.texture.clone());
+                    }
+                }
+            }
+        }
+    }
+    // Build a fresh sparse cache only for eligible input. A failed
+    // append or unsupported geometry uses the established full renderer.
+    let sparse=if eligible{
+        raster_patch::IncrementalRasterLayer::build(&data.strokes,size[0],size[1]).ok()
+            .and_then(|r|r.full_image().ok().map(|image|(r,image)))
+    }else{None};
+    let (raster,image)=if let Some((r,image))=sparse{(Some(r),image)}else{
+        let rgba=exporter::render_layer_rgba(project,layer,data,frame_index)?;
+        (None,egui::ColorImage::from_rgba_unmultiplied([size[0] as usize,size[1] as usize],rgba.as_raw()))
+    };
+    let texture=ctx.load_texture(format!("stick_composited_layer_{layer_index}"),image,egui::TextureOptions::LINEAR);
     let symbol_strokes = data.symbol_instances.iter().map(|instance| {
         project.library_symbols.get(&instance.symbol_name)
             .map(|symbol| project.evaluate_symbol_strokes(symbol, frame_index).to_vec())
     }).collect();
     cache.insert(layer_index, LayerPreviewCacheEntry {
-        size, effect: layer.effect, background: layer.background, data: data.clone(), symbol_strokes, texture: texture.clone()
+        size, effect: layer.effect, background: layer.background, data: data.clone(), symbol_strokes, texture: texture.clone(), raster
     });
     Some(texture)
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum ColorReferenceSource{Current,Marked,Visible}
+impl ColorReferenceSource{
+    fn includes(self,index:usize,active:usize,layer:&Layer)->bool{
+        layer.visible&&!layer.is_guide&&!layer.is_pose_rig
+            && (!layer.opacity.is_finite()||layer.opacity>0.)
+            && match self{Self::Current=>index==active,Self::Marked=>layer.is_reference,Self::Visible=>true}
+    }
+    fn controls(&mut self,ui:&mut egui::Ui,lang:AppLang){
+        ui.horizontal_wrapped(|ui|{
+            ui.selectable_value(self,Self::Current,tr(lang,"Current layer","اللير الحالي"));
+            ui.selectable_value(self,Self::Marked,tr(lang,"Reference layers","ليرات المرجع"));
+            ui.selectable_value(self,Self::Visible,tr(lang,"All visible","كل الليرات الظاهرة"));
+        });
+    }
 }
 
 struct StickApp {
@@ -2086,7 +2369,14 @@ struct StickApp {
     active_tool_ui: ActiveToolUI,
     active_krita_brush: KritaBrushPreset,
     custom_brushes: Vec<custom_brush::CustomBrushMeta>,
+    custom_brush_search:String,
+    custom_brush_group:Option<String>,
+    custom_brush_format:Option<String>,
+    custom_brush_favorites_only:bool,
+    custom_brush_page:usize,
+    custom_brush_group_input:String,
     active_custom_brush: Option<String>,
+    brush_studio: Option<brush_studio::BrushStudio>,
     pending_brush_imports: Vec<custom_brush::ImportedBrushDraft>,
     pending_brush_name: String,
     pending_brush_icon_path: Option<PathBuf>,
@@ -2114,6 +2404,7 @@ struct StickApp {
     stabilizer_strength: f32,
     vector_stabilizer_strength: f32,
     stabilized_cursor: Option<egui::Pos2>,
+    frame_velocity:input_sampling::FrameVelocity,
     shape_drag_start: Option<egui::Pos2>,
     shape_drag_current: Option<egui::Pos2>,
     selected_stroke_indices: Vec<usize>,
@@ -2139,6 +2430,7 @@ struct StickApp {
     lasso_dragging_selection: bool,
     selection_mode: u8,
     smart_selection_tolerance: u8,
+    wand_reference_source: ColorReferenceSource,
     pixel_selection: Option<pixel_selection::PixelSelection>,
     pixel_selection_preview: Option<egui::TextureHandle>,
     pixel_selection_context: Option<(usize,usize,u32,u32)>,
@@ -2199,6 +2491,7 @@ struct StickApp {
     selected_export_format: VideoExportFormat,
     selected_image_format: ImageExportFormat,
     export_task_state: Arc<Mutex<ExportTaskState>>,
+    video_import_task_state: Arc<Mutex<VideoImportTaskState>>,
     text_input_buf: String,
     text_font_size: f32,
     pending_text_pos: egui::Pos2,
@@ -2229,9 +2522,17 @@ struct StickApp {
     new_symbol_name: String,
     allow_close: bool,
     current_stroke: Option<Stroke>,
+    current_stroke_target: Option<FreehandTarget>,
+    wet_preview_cache:custom_brush::WetPreviewCache,
+    wet_session:custom_brush::WetSession,
+    save_project_moisture:bool,
+    displacement_preview_cache:raster_patch::DisplacementPreviewCache,
     stylus_tracker: TouchPressureTracker,
+    native_pen:stylus::NativePenMonitor,
     texture_cache: HashMap<String, egui::TextureHandle>,
     layer_preview_cache: HashMap<usize, LayerPreviewCacheEntry>,
+    large_layer_preview_cache: HashMap<usize, LargeLayerPreviewEntry>,
+    dense_viewport_preview_cache: Option<DenseViewportPreview>,
     status_message: String,
     audio_sink: Option<(OutputStream, Vec<Sink>)>,
     audio_scrub_output: Option<(OutputStream, OutputStreamHandle)>,
@@ -2318,7 +2619,14 @@ impl StickApp {
             active_tool_ui: ActiveToolUI::Brush,
             active_krita_brush: KritaBrushPreset::GPenInk,
             custom_brushes: custom_brush::load_saved_library(),
+            custom_brush_search:String::new(),
+            custom_brush_group:None,
+            custom_brush_format:None,
+            custom_brush_favorites_only:false,
+            custom_brush_page:0,
+            custom_brush_group_input:String::new(),
             active_custom_brush: None,
+            brush_studio: None,
             pending_brush_imports: Vec::new(),
             pending_brush_name: String::new(),
             pending_brush_icon_path: None,
@@ -2346,6 +2654,7 @@ impl StickApp {
             stabilizer_strength: 0.18,
             vector_stabilizer_strength: 0.20,
             stabilized_cursor: None,
+            frame_velocity:Default::default(),
             shape_drag_start: None,
             shape_drag_current: None,
             selected_stroke_indices: Vec::new(),
@@ -2371,6 +2680,7 @@ impl StickApp {
             lasso_dragging_selection: false,
             selection_mode: 0,
             smart_selection_tolerance: 16,
+            wand_reference_source: ColorReferenceSource::Visible,
             pixel_selection: None,
             pixel_selection_preview: None,
             pixel_selection_context: None,
@@ -2431,6 +2741,7 @@ impl StickApp {
             selected_export_format: VideoExportFormat::GifInstant,
             selected_image_format: ImageExportFormat::PngTransparent,
             export_task_state: Arc::new(Mutex::new(ExportTaskState::Idle)),
+            video_import_task_state: Arc::new(Mutex::new(VideoImportTaskState::Idle)),
             text_input_buf: String::new(),
             text_font_size: 36.0,
             pending_text_pos: egui::pos2(200.0, 200.0),
@@ -2461,9 +2772,17 @@ impl StickApp {
             new_symbol_name: "Symbol_1".to_string(),
             allow_close: false,
             current_stroke: None,
+            current_stroke_target: None,
+            wet_preview_cache:Default::default(),
+            wet_session:Default::default(),
+            save_project_moisture:false,
+            displacement_preview_cache:Default::default(),
             stylus_tracker: TouchPressureTracker::default(),
+            native_pen:Default::default(),
             texture_cache: HashMap::new(),
             layer_preview_cache: HashMap::new(),
+            large_layer_preview_cache: HashMap::new(),
+            dense_viewport_preview_cache: None,
             status_message: "Stick Studio Ready".to_string(),
             audio_sink: None,
             audio_scrub_output: None,
@@ -2559,6 +2878,7 @@ impl StickApp {
                             continue;
                         }
                     }
+                    self.wet_session.clear();
                     self.project = project;
                     self.layer_settings_window = None;
                     self.layer_effect_window = None;
@@ -2605,6 +2925,7 @@ impl StickApp {
                                     let _ = persistence::atomic_save::write_recovery_snapshot(
                                         &self.project, "online_before_host_transfer");
                                 }
+                                self.wet_session.clear();
                                 self.project = snapshot;
                                 self.refresh_online_timeline();
                                 self.undo_stack.clear();
@@ -2912,6 +3233,7 @@ impl StickApp {
                                         id: 0, name: nickname, level, color: [64,185,250],
                                     }];
                                     self.online_code_input = session.room_code.clone();
+                                    self.clear_portable_moisture_for_room();
                                     self.online_session = Some(session);
                                     self.online_members = 1;
                                     self.online_message.clear();
@@ -3010,6 +3332,7 @@ impl StickApp {
                                                         Ok(mut session)=>{
                                                             session.title=room.title.clone();
                                                             session.room_code=room.room_code.clone();
+                                                            self.clear_portable_moisture_for_room();
                                                             self.online_session=Some(session);
                                                             self.online_message=tr(lang,
                                                                 "Connecting to room...","جاري الاتصال بالغرفة...").to_owned();
@@ -3052,6 +3375,7 @@ impl StickApp {
                                             if nickname.is_empty() {"Artist".into()} else {nickname},
                                             level,self.online_mode) {
                                             Ok(session) => {
+                                                self.clear_portable_moisture_for_room();
                                                 self.online_session=Some(session);
                                                 self.online_message=tr(lang,
                                                     "Connecting using invite...","جاري الاتصال برابط الدعوة...").into();
@@ -3088,6 +3412,7 @@ impl StickApp {
                                 Ok(mut session)=>{
                                     session.title=self.online_room_name.clone();
                                     session.room_code=self.online_code_input.clone();
+                                    self.clear_portable_moisture_for_room();
                                     self.online_session=Some(session);
                                     self.online_message=tr(lang,"Connecting to host...",
                                         "جاري الاتصال بجهاز الهوست...").to_owned();
@@ -3328,11 +3653,13 @@ impl StickApp {
 
     fn record_frame_drawn_activity(&mut self, now_time: f64) {
         let mut award = 0u64;
+        let mut changed = false;
         // Count a unique frame only once within the same project, even if
         // artists redraw it many times. Persist the marker in the project.
         if !self.project.xp_credited_frames.contains(&self.current_frame) {
             self.project.xp_credited_frames.push(self.current_frame);
             self.user_profile.total_frames_drawn += 1;
+            changed = true;
             if self.user_profile.total_frames_drawn % 20 == 0 { award += 50; }
             self.has_unsaved_changes = true;
         }
@@ -3342,18 +3669,33 @@ impl StickApp {
             if !layer.xp_first_paint_rewarded {
                 layer.xp_first_paint_rewarded = true;
                 self.user_profile.total_painted_layers += 1;
+                changed = true;
                 if self.user_profile.total_painted_layers % 5 == 0 { award += 20; }
                 self.has_unsaved_changes = true;
             }
         }
-        if award > 0 { self.grant_xp(award, now_time); }
-        else { self.user_profile.save(); }
-        self.profile_sync_pending = true;
+        // Repeated painting on an already credited frame/layer changes
+        // artwork, not profile counters. Avoid synchronous profile JSON/disk
+        // writes and redundant cloud scheduling on every brush release.
+        if changed {
+            if award > 0 { self.grant_xp(award, now_time); }
+            else { self.user_profile.save(); }
+            self.profile_sync_pending = true;
+        }
+    }
+
+    fn capture_history_moisture(&self) -> Option<custom_brush::MoistureHistorySnapshot> {
+        self.wet_session_context().and_then(|context|{
+            let frame=self.project.layers.get(context.0)?.keyframes.get(&context.1)?;
+            self.wet_session.history_snapshot(context,&frame.strokes)
+        })
     }
 
     fn take_snapshot(&self) -> HistorySnapshot {
         HistorySnapshot {
             project: self.project.clone(),
+            estimated_project_bytes:history_project_bytes(&self.project),
+            moisture:self.capture_history_moisture(),
             timeline_length: self.timeline_length,
             current_frame: self.current_frame,
             active_layer_idx: self.active_layer_idx,
@@ -3362,8 +3704,27 @@ impl StickApp {
         }
     }
 
-    fn restore_snapshot(&mut self, snap: HistorySnapshot) {
-        self.project = snap.project;
+    // Undo/redo already own the incoming project. Move the outgoing one
+    // into the opposite stack instead of cloning all its strokes/assets.
+    // Capture the matching moisture and editor metadata before the move.
+    fn exchange_snapshot(&mut self, snap: HistorySnapshot) -> HistorySnapshot {
+        let moisture=self.capture_history_moisture();
+        let estimated_project_bytes=history_project_bytes(&self.project);
+        let previous=HistorySnapshot {
+            project:std::mem::replace(&mut self.project,snap.project),
+            estimated_project_bytes,
+            moisture,
+            timeline_length:self.timeline_length,
+            current_frame:self.current_frame,
+            active_layer_idx:self.active_layer_idx,
+            loop_start_frame:self.loop_start_frame,
+            loop_end_frame:self.loop_end_frame,
+        };
+        self.wet_session.clear();
+        self.wet_preview_cache.clear();
+        self.displacement_preview_cache.clear();
+        self.current_stroke=None;
+        self.current_stroke_target=None;
         self.canvas_width_edit = self.project.width;
         self.canvas_height_edit = self.project.height;
         self.timeline_length = snap.timeline_length.max(1);
@@ -3378,9 +3739,15 @@ impl StickApp {
         self.layer_effect_window = None;
         self.pending_delete_layer = None;
         self.layer_rename_index = None;
-        self.layer_preview_cache.clear();
+        self.layer_preview_cache.clear();self.large_layer_preview_cache.clear();self.dense_viewport_preview_cache=None;
         self.pose_drag_joint = None;
         self.pose_edit_mode = self.project.pose_guide.visible && !self.pose_rig_locked();
+        // Restore only the immutable field paired with this exact project
+        // snapshot, after all context/selection changes have completed.
+        let context=self.wet_session_context();
+        let history=context.and_then(|(l,f,_,_)|self.project.layers.get(l)?.keyframes.get(&f).map(|f|f.strokes.as_slice()));
+        self.wet_session.restore_history(snap.moisture,context,history);
+        previous
     }
 
     fn clear_cel_selection(&mut self) {
@@ -3420,6 +3787,18 @@ impl StickApp {
             2 => tr(lang,"Manual selection","تحديد يدوي"),
             _ => tr(lang,"Free selection","تحديد حر"),
         }
+    }
+
+    fn wet_session_context(&self)->Option<(usize,usize,u32,u32)>{
+        if self.editing_symbol_name.is_some()||self.pixel_selection.is_some()||
+            !matches!(self.symmetry_mode,SymmetryMode::Off)||self.is_active_layer_locked(){return None;}
+        let layer=self.project.layers.get(self.active_layer_idx)?;
+        let frame=layer.keyframes.get(&self.current_frame)?;
+        if !layer.visible||layer.is_guide||layer.is_pose_rig||layer.background.is_some()||
+            layer.effect!=LayerEffectPreset::None||!frame.media_items.is_empty()||
+            !frame.text_items.is_empty()||!frame.symbol_instances.is_empty()||frame.motion_tween||
+            frame.tween_mode!=TweenMode::None{return None;}
+        Some(self.selection_context())
     }
 
     fn selection_context(&self) -> (usize,usize,u32,u32) {
@@ -3493,29 +3872,180 @@ impl StickApp {
         self.refresh_pixel_selection_preview(ctx);
     }
 
+    fn clear_selected_raster_pixels(&mut self){
+        let lang=self.config.lang;
+        if self.is_active_layer_locked()||self.editing_symbol_name.is_some()||
+            self.pixel_selection_context!=Some(self.selection_context()){return;}
+        let Some(mask)=self.pixel_selection.as_ref() else{return;};
+        let Some(layer)=self.project.layers.get(self.active_layer_idx) else{return;};
+        let Some(frame)=layer.keyframes.get(&self.current_frame) else{
+            self.status_message=tr(lang,"Select an authored raster keyframe first","اختر فريم راستر أصلي أولًا");return;
+        };
+        if layer.is_guide||layer.background.is_some()||layer.effect!=LayerEffectPreset::None||
+            !frame.media_items.is_empty()||!frame.text_items.is_empty()||!frame.symbol_instances.is_empty()||
+            frame.motion_tween||frame.tween_mode!=crate::project::TweenMode::None{
+            self.status_message=tr(lang,"Replacement requires an ordinary raster-only keyframe without effects or tweening",
+                "الاستبدال يتطلب فريم راستر فقط بدون مؤثرات أو تحريك تلقائي");return;
+        }
+        let replacement=match raster_patch::clear_composited_selection(&frame.strokes,self.project.width,self.project.height,mask){
+            Ok(Some(strokes))=>strokes,
+            Ok(None)=>return,
+            Err(e)=>{self.status_message=e;return;}
+        };
+        self.save_undo_state();
+        if let Some(frame)=self.project.layers.get_mut(self.active_layer_idx)
+            .and_then(|l|l.keyframes.get_mut(&self.current_frame)){
+            frame.strokes=replacement;
+            frame.timeline_marker=FrameMarkerKind::Legacy;
+            self.has_unsaved_changes=true;
+        }
+        self.clear_cel_selection();
+        self.layer_preview_cache.clear();self.large_layer_preview_cache.clear();self.dense_viewport_preview_cache=None;
+        self.wet_preview_cache.clear();
+        self.status_message=tr(lang,"Selected pixels cleared; raster frame baked. Undo restores original patches.",
+            "تم مسح البكسلات المحددة ودمج فريم الراستر. التراجع يعيد الضربات الأصلية.");
+    }
+
+    fn bucket_reference_source(&self)->ColorReferenceSource{
+        if self.bucket_reference_only{ColorReferenceSource::Marked}
+        else if self.bucket_reference_all_layers{ColorReferenceSource::Visible}
+        else{ColorReferenceSource::Current}
+    }
+    fn validate_color_reference(&self,source:ColorReferenceSource)->Result<(),String>{
+        if self.editing_symbol_name.is_some(){return Err("Color reference sampling is unavailable while editing a symbol".into());}
+        if !self.project.layers.iter().enumerate().any(|(i,l)|source.includes(i,self.active_layer_idx,l)){
+            return Err(tr(self.config.lang,"No visible layers in the selected reference source",
+                "لا توجد طبقات ظاهرة في مصدر المرجع المحدد"));
+        }
+        Ok(())
+    }
+    fn dense_color_reference(&self,source:ColorReferenceSource)->Result<tiny_skia::Pixmap,String>{
+        self.validate_color_reference(source)?;
+        exporter::render_reference_frame(&self.project,self.current_frame,&|i|
+            source.includes(i,self.active_layer_idx,&self.project.layers[i]))
+            .ok_or_else(||"Could not render color reference".into())
+    }
+    fn sparse_color_reference(&self,source:ColorReferenceSource)->Result<raster_tiles::RgbaTiles,String>{
+        self.validate_color_reference(source)?;
+        if !self.project.background_transparent{return Err("Large sparse reference sampling requires a transparent canvas".into());}
+        let mut frames=Vec::new();
+        for (i,layer) in self.project.layers.iter().enumerate().rev(){
+            if !source.includes(i,self.active_layer_idx,layer){continue;}
+            if layer.background.is_some()||layer.effect!=LayerEffectPreset::None{
+                return Err("Large reference sampling requires raster-only layers without backgrounds or effects".into());
+            }
+            let Some((_,frame))=layer.keyframes.iter().filter(|(k,_)|**k<=self.current_frame).max_by_key(|(k,_)|**k) else{continue;};
+            if !frame.media_items.is_empty()||!frame.text_items.is_empty()||!frame.symbol_instances.is_empty()||
+                frame.motion_tween||frame.tween_mode!=TweenMode::None{
+                return Err("Large reference sampling does not support media, symbols, text or tweening".into());
+            }
+            if !frame.strokes.is_empty(){
+                if frames.len()>=32{return Err("Sparse reference layer budget exceeded".into());}
+                let alpha=if layer.opacity.is_finite(){layer.opacity.clamp(0.,1.)}else{1.};
+                frames.push((frame.strokes.as_slice(),alpha));
+            }
+        }
+        raster_patch::sparse_reference_composite(frames,self.project.width,self.project.height)
+    }
+    fn banded_color_reference(&self,source:ColorReferenceSource)->Result<raster_patch::BandedColorReference,String>{
+        self.validate_color_reference(source)?;
+        let mut frames=Vec::new();
+        for (i,layer) in self.project.layers.iter().enumerate().rev(){
+            if !source.includes(i,self.active_layer_idx,layer){continue;}
+            let frame=layer.keyframes.iter().filter(|(k,_)|**k<=self.current_frame).max_by_key(|(k,_)|**k).map(|(_,f)|f);
+            if frame.is_some_and(|f|!f.symbol_instances.is_empty()||f.motion_tween||f.tween_mode!=TweenMode::None){
+                return Err("Banded color reference supports bounded media, raster, ordinary vector strokes and unrotated text; symbols and tweening are not supported yet".into());
+            }
+            let strokes=frame.map_or(&[][..],|f|f.strokes.as_slice());
+            let texts=frame.map_or(&[][..],|f|f.text_items.as_slice());
+            let media=frame.map_or(&[][..],|f|f.media_items.as_slice());
+            if media.is_empty()&&strokes.is_empty()&&texts.is_empty()&&layer.background.is_none(){continue;}
+            if frames.len()>=32{return Err("Banded reference layer budget exceeded".into());}
+            let alpha=if layer.opacity.is_finite(){layer.opacity.clamp(0.,1.)}else{1.};
+            frames.push((media,strokes,texts,alpha,layer.background,layer.effect));
+        }
+        let mut background=self.project.background_color;background[3]=255;
+        raster_patch::BandedColorReference::prepare_content(frames,self.project.width,self.project.height,
+            (!self.project.background_transparent).then_some(background))
+    }
+    fn banded_color_selection(&self,source:ColorReferenceSource,seed:(u32,u32),tolerance:u8,
+        connected:bool,correct_composite:bool)->Result<pixel_selection::PixelSelection,String>{
+        let mut image=self.banded_color_reference(source)?;
+        let mut mask=pixel_selection::PixelSelection::empty(self.project.width,self.project.height).ok_or("Could not allocate banded selection")?;
+        mask.select_banded_color(seed,tolerance,connected,correct_composite,|a,b|image.render_rows(a,b))?;
+        Ok(mask)
+    }
+    fn wand_color_selection(&self,seed:(u32,u32))->Result<pixel_selection::PixelSelection,String>{
+        let (w,h)=(self.project.width,self.project.height);
+        let source=self.wand_reference_source;
+        // Subset sampling uses coverage-only clipping, never composite RGB reconstruction.
+        let correct_composite=source==ColorReferenceSource::Visible
+            && self.project.layers.get(self.active_layer_idx)
+                .is_some_and(|layer|layer.visible&&!layer.is_guide&&!layer.is_pose_rig
+                    && layer.opacity>=0.999&&layer.effect==LayerEffectPreset::None)
+            && !self.project.layers.iter().take(self.active_layer_idx)
+                .any(|l|ColorReferenceSource::Visible.includes(0,0,l));
+        if !pixel_selection::PixelSelection::supports_dense(w,h){
+            return match self.sparse_color_reference(source){
+                Ok(image)=>raster_patch::smart_selection_from_sparse_reference(&image,seed,self.smart_selection_tolerance,correct_composite),
+                Err(_)=>self.banded_color_selection(source,seed,self.smart_selection_tolerance,false,correct_composite),
+            };
+        }
+        let image=self.dense_color_reference(source)?;
+        let mut mask=pixel_selection::PixelSelection::empty(w,h).ok_or("Could not allocate color selection")?;
+        if !mask.select_smart_color(image.data(),seed,self.smart_selection_tolerance,correct_composite){
+            return Err("Invalid color selection seed".into());
+        }
+        Ok(mask)
+    }
     fn raster_bucket_fill(&mut self,seed:egui::Pos2) {
         let (w,h)=(self.project.width,self.project.height);
-        if seed.x<0. || seed.y<0. || seed.x>=w as f32 || seed.y>=h as f32 {return;}
-        let Some(mut region)=pixel_selection::PixelSelection::empty(w,h) else {
-            self.status_message=tr(self.config.lang,"Canvas too large for raster fill","الكانفا كبيرة على التعبئة الراستر");return;
-        };
-        let mut reference=self.project.clone();
-        for (index,layer) in reference.layers.iter_mut().enumerate() {
-            if self.bucket_reference_only {layer.visible &= layer.is_reference;}
-            else if !self.bucket_reference_all_layers {layer.visible &= index==self.active_layer_idx;}
+        if !seed.x.is_finite()||!seed.y.is_finite()||seed.x<0.||seed.y<0.||seed.x>=w as f32||seed.y>=h as f32{return;}
+        if self.is_active_layer_locked()||self.project.layers.get(self.active_layer_idx).is_none()||self.brush_color[3]==0{return;}
+        if self.pixel_selection.is_some()&&self.pixel_selection_context!=Some(self.selection_context()){
+            self.status_message="Pixel selection is stale".into();return;
         }
-        let image=exporter::render_frame_pixmap(&reference,self.current_frame,
-            reference.background_transparent,reference.background_color);
-        if !region.select_connected_color(image.data(),(seed.x.floor() as u32,seed.y.floor() as u32),12) {return;}
-        if let Some(mask)=self.pixel_selection.as_ref() {region.intersect(mask);}
-        let Some(mut paint)=tiny_skia::Pixmap::new(w,h) else {return;};
-        region.paint_color(paint.data_mut(),self.brush_color);
-        let Some(patch)=raster_patch::from_pixmap(&paint,(0,0)) else {return;};
-        self.save_undo_state();
-        self.ensure_editable_keyframe();
-        if let Some(frame)=self.project.layers.get_mut(self.active_layer_idx)
-            .and_then(|l|l.keyframes.get_mut(&self.current_frame)) {
-            frame.strokes.push(patch);self.has_unsaved_changes=true;
+        let source=self.bucket_reference_source();
+        let seed=(seed.x.floor() as u32,seed.y.floor() as u32);
+        let result=(||->Result<Vec<Stroke>,String>{
+            if !pixel_selection::PixelSelection::supports_dense(w,h){
+                return match self.sparse_color_reference(source){
+                    Ok(image)=>raster_patch::bucket_from_sparse_reference(image,seed,self.pixel_selection.as_ref(),self.brush_color),
+                    Err(_)=>{
+                        let mut region=self.banded_color_selection(source,seed,12,true,false)?;
+                        if let Some(mask)=self.pixel_selection.as_ref(){
+                            if !region.intersect_geometry(mask){return Err("Fill selection dimensions differ".into());}
+                        }
+                        raster_patch::sparse_paint_selection(&region,w,h,self.brush_color)
+                    }
+                };
+            }
+            let mut region=pixel_selection::PixelSelection::empty(w,h).ok_or("Canvas too large for raster fill")?;
+            let image=self.dense_color_reference(source)?;
+            if !region.select_connected_color(image.data(),seed,12){return Err("Invalid raster fill seed".into());}
+            drop(image);
+            if let Some(mask)=self.pixel_selection.as_ref(){
+                if !region.intersect_geometry(mask){return Err("Fill selection dimensions differ".into());}
+            }
+            if region.count()==0{return Ok(Vec::new());}
+            let mut paint=tiny_skia::Pixmap::new(w,h).ok_or("Could not allocate raster paint")?;
+            region.paint_color(paint.data_mut(),self.brush_color);
+            let patch=raster_patch::from_pixmap(&paint,(0,0)).ok_or("Could not encode raster fill")?;
+            Ok(vec![patch])
+        })();
+        match result{
+            Ok(patches) if !patches.is_empty()=>{
+                self.save_undo_state();
+                self.ensure_editable_keyframe();
+                if let Some(frame)=self.project.layers.get_mut(self.active_layer_idx)
+                    .and_then(|l|l.keyframes.get_mut(&self.current_frame)){
+                    frame.strokes.extend(patches);self.has_unsaved_changes=true;
+                }
+                self.layer_preview_cache.clear();self.large_layer_preview_cache.clear();self.dense_viewport_preview_cache=None;
+                self.wet_preview_cache.clear();
+            }
+            Ok(_)=>{},
+            Err(e)=>self.status_message=e,
         }
     }
 
@@ -3523,25 +4053,88 @@ impl StickApp {
         self.push_undo_snapshot(self.take_snapshot());
     }
 
+    // Independent budget for retained moisture fields across BOTH stacks.
+    // Arc-shared payload is counted conservatively per history entry.
+    // Never remove a project snapshot just to release optional wetness.
+    fn trim_moisture_history(&mut self){
+        const MAX_HISTORY_MOISTURE_BYTES:u64=8*1024*1024;
+        let mut total=self.undo_stack.iter().chain(self.redo_stack.iter())
+            .filter_map(|s|s.moisture.as_ref()).fold(0u64,|n,s|n.saturating_add(s.logical_payload_bytes()));
+        if total<=MAX_HISTORY_MOISTURE_BYTES{return;}
+        // Preserve nearest undo/redo steps over remote entries. Both
+        // stacks pop from their ends; index zero is the farthest.
+        let (mut u,mut r)=(0,0);
+        while total>MAX_HISTORY_MOISTURE_BYTES{
+            let ud=self.undo_stack.len().saturating_sub(u);
+            let rd=self.redo_stack.len().saturating_sub(r);
+            if ud==0&&rd==0{break;}
+            let slot=if ud>=rd{
+                let s=&mut self.undo_stack[u];u+=1;&mut s.moisture
+            }else{
+                let s=&mut self.redo_stack[r];r+=1;&mut s.moisture
+            };
+            if let Some(snapshot)=slot.take(){total=total.saturating_sub(snapshot.logical_payload_bytes());}
+        }
+    }
+
+    fn trim_project_history(&mut self){
+        let mut total=self.undo_stack.iter().chain(self.redo_stack.iter())
+            .fold(0usize,|n,s|n.saturating_add(s.estimated_project_bytes));
+        // Retain at least the nearest step in each nonempty direction.
+        // A single huge project may exceed the target; never silently
+        // disable the immediately available Undo/Redo.
+        while total>HISTORY_PROJECT_BYTES{
+            let undo=self.undo_stack.len();
+            let redo=self.redo_stack.len();
+            let removed=if undo>1&&undo>=redo{self.undo_stack.remove(0)}
+                else if redo>1{self.redo_stack.remove(0)}
+                else if undo>1{self.undo_stack.remove(0)}
+                else{break;};
+            total=total.saturating_sub(removed.estimated_project_bytes);
+        }
+    }
+
     fn push_undo_snapshot(&mut self, snapshot: HistorySnapshot) {
         if self.undo_stack.len() >= 60 { self.undo_stack.remove(0); }
         self.undo_stack.push(snapshot);
         self.redo_stack.clear();
+        self.trim_project_history();
+        self.trim_moisture_history();
+    }
+
+    // An uncommitted contact is not a history step. Cancel it without
+    // consuming the preceding authored undo entry or disturbing redo.
+    fn cancel_live_freehand(&mut self) -> bool {
+        if self.current_stroke.take().is_none() {return false;}
+        self.current_stroke_target=None;
+        self.stabilized_cursor=None;
+        self.frame_velocity.reset();
+        self.canvas_primary_capture=false;
+        self.last_pointer_pos=None;
+        self.wet_preview_cache.clear();
+        self.displacement_preview_cache.clear();
+        true
     }
 
     fn undo(&mut self) {
+        if self.cancel_live_freehand() {return;}
         if let Some(prev) = self.undo_stack.pop() {
-            self.redo_stack.push(self.take_snapshot());
-            self.restore_snapshot(prev);
+            let current=self.exchange_snapshot(prev);
+            self.redo_stack.push(current);
+            self.trim_project_history();
+            self.trim_moisture_history();
             self.play_sfx(SfxType::UiClick);
             self.status_message = tr(self.config.lang, "Undo", "تراجع");
         }
     }
 
     fn redo(&mut self) {
+        if self.current_stroke.is_some() {return;}
         if let Some(next) = self.redo_stack.pop() {
-            self.undo_stack.push(self.take_snapshot());
-            self.restore_snapshot(next);
+            let current=self.exchange_snapshot(next);
+            self.undo_stack.push(current);
+            self.trim_project_history();
+            self.trim_moisture_history();
             self.play_sfx(SfxType::UiClick);
             self.status_message = tr(self.config.lang, "Redo", "إعادة");
         }
@@ -4123,15 +4716,17 @@ impl StickApp {
     }
 
     fn symmetry_strokes(&self, stroke: Stroke) -> Vec<Stroke> {
+        // The ordinary one-stroke path owns its input already.
+        if matches!(self.symmetry_mode,SymmetryMode::Off) { return vec![stroke]; }
         let (stage_w,stage_h)=(self.project.width as f32,self.project.height as f32);
         let mirror_x=|source:&Stroke| {
             let mut s=source.clone();
-            for p in &mut s.points {p.x=stage_w-p.x;}
+            for p in &mut s.points {p.x=stage_w-p.x;p.pen=p.pen.and_then(|pose|pose.document_axes(0.0,1.0,true,false));}
             s
         };
         let mirror_y=|source:&Stroke| {
             let mut s=source.clone();
-            for p in &mut s.points {p.y=stage_h-p.y;}
+            for p in &mut s.points {p.y=stage_h-p.y;p.pen=p.pen.and_then(|pose|pose.document_axes(0.0,1.0,false,true));}
             s
         };
         let different=|a:&Stroke,b:&Stroke| a.points.iter().zip(&b.points)
@@ -4387,7 +4982,7 @@ impl StickApp {
     }
 
     fn append_freehand_sample(&mut self, raw: egui::Pos2, previous_raw: Option<egui::Pos2>,
-                              pressure: f32, stabilization: f32) {
+                              pressure: f32, stabilization: f32,pen:Option<crate::project::PenPose>) {
         let filtered = self.stabilized_cursor.map_or(raw, |previous| {
             let (x, y) = stroke_geometry::adaptive_stabilized_xy(
                 (previous.x, previous.y), previous_raw.map(|p| (p.x, p.y)),
@@ -4397,7 +4992,7 @@ impl StickApp {
         let position = self.current_stroke.as_ref().and_then(|s| s.points.last())
             .map_or(filtered, |p| self.snap_drawing_point(egui::pos2(p.x, p.y), filtered));
         self.stabilized_cursor = Some(position);
-        let point = StrokePoint { x: position.x, y: position.y, pressure };
+        let point = StrokePoint { pen,x: position.x, y: position.y, pressure };
         // Sample in screen-space units at high zoom.
         let sample_spacing = if self.active_tool_ui==ActiveToolUI::Brush {
             self.active_custom_brush.as_deref().and_then(|id|self.custom_brushes.iter().find(|b|b.id==id))
@@ -4419,7 +5014,9 @@ impl StickApp {
             }
             return;
         }
-        self.save_undo_state();
+        self.current_stroke_target=Some(self.freehand_target());
+        self.wet_preview_cache.clear();
+        self.displacement_preview_cache.clear();
         let vector = self.active_tool_ui == ActiveToolUI::VectorPen;
         self.current_stroke = Some(Stroke {
             points: vec![point], color: self.brush_color, fill_color: None, is_vector: vector,
@@ -4427,23 +5024,41 @@ impl StickApp {
             opacity: if vector { self.vector_pen_opacity } else { self.brush_opacity },
             brush_preset: if vector { KritaBrushPreset::SmoothInk } else { self.active_krita_brush },
             brush_texture_id: if vector { None } else {
-                self.active_custom_brush.as_ref().map(|id| format!("custom:{id}"))
+                self.active_custom_brush.as_ref().map(|id| custom_brush::stroke_reference(id))
             },
             tip_shape: if vector { self.vector_pen_cap } else { self.brush_tip_shape },
         });
     }
 
+    fn freehand_target(&self) -> FreehandTarget {
+        FreehandTarget {
+            layer:self.active_layer_idx,frame:self.current_frame,
+            size:(self.project.width,self.project.height),
+            symbol:self.editing_symbol_name.clone(),
+        }
+    }
+
     fn finish_freehand_stroke(&mut self, endpoint: Option<egui::Pos2>, now_time: f64) {
         self.stabilized_cursor = None;
+        self.frame_velocity.reset();
+        self.wet_preview_cache.clear();
+        self.displacement_preview_cache.clear();
+        let target=self.current_stroke_target.take();
         let Some(mut stroke) = self.current_stroke.take() else { return };
+        // A contact begun on another cel/symbol/canvas must not land in
+        // the newly selected drawing when the pointer is released.
+        if target.as_ref()!=Some(&self.freehand_target()) {
+            self.status_message=tr(self.config.lang,"Stroke cancelled: drawing target changed","تم إلغاء الخط: تغيّر مكان الرسم");
+            return;
+        }
         if let (Some(raw), Some(last)) = (endpoint.filter(|_| !stroke.is_vector), stroke.points.last()) {
             let end = self.snap_drawing_point(egui::pos2(last.x, last.y), raw);
             if (last.x - end.x).hypot(last.y - end.y) > 0.75 {
-                stroke.points.push(StrokePoint { x: end.x, y: end.y, pressure: last.pressure });
+                stroke.points.push(StrokePoint { pen:last.pen,x: end.x, y: end.y, pressure: last.pressure });
             }
         }
         let lang = self.config.lang;
-        let smart_shape=if self.config.smart_shape_enabled {
+        let smart_shape=if self.config.smart_shape_enabled && custom_brush::displacement_for_stroke(&stroke).is_none() {
             drawing_power::recognize_smart_shape(&stroke.points)
         } else {None};
         if let Some(recognized)=smart_shape {
@@ -4465,30 +5080,127 @@ impl StickApp {
     }
 
     fn commit_stroke_with_symmetry(&mut self, stroke: Stroke, now_time: f64) {
-        if let Some(ref sym_name) = self.editing_symbol_name.clone() {
+        // Prepare and validate before touching history. Rejected gestures
+        // must not erase redo or evict an older undo entry.
+        if stroke.points.is_empty() {return;}
+        if let Some(sym_name) = self.editing_symbol_name.clone() {
+            if custom_brush::wet_mix_for_stroke(&stroke){self.status_message="Wet mix is not yet supported in symbol editing.".into();return;}
             if self.pixel_selection.is_some() {
                 self.status_message=tr(self.config.lang,"Pixel selection is available on canvas layers, not symbol editing","تحديد البكسلات متاح في طبقات الكانفا، مش تحرير الرموز");
-                self.undo_stack.pop();
                 return;
             }
-            if let Some(sym) = self.project.library_symbols.get_mut(sym_name) {
+            if !self.project.library_symbols.contains_key(&sym_name) {
+                self.status_message="Drawing symbol no longer exists.".into();
+                return;
+            }
+            self.save_undo_state();
+            if let Some(sym) = self.project.library_symbols.get_mut(&sym_name) {
                 let kf_strokes = sym.nested_keyframes.entry(self.current_frame).or_insert_with(|| sym.strokes.clone());
-                kf_strokes.push(stroke.clone());
+                kf_strokes.push(stroke);
                 if self.current_frame == 1 { sym.strokes = kf_strokes.clone(); }
                 self.has_unsaved_changes = true;
                 self.record_frame_drawn_activity(now_time);
-                return;
+            }
+            return;
+        }
+        if self.project.layers.get(self.active_layer_idx).is_none() || self.is_active_layer_locked() {
+            self.status_message=tr(self.config.lang,"Drawing layer unavailable or locked","طبقة الرسم غير متاحة أو مقفولة");
+            return;
+        }
+        if self.pixel_selection.is_some() && self.pixel_selection_context!=Some(self.selection_context()) {
+            self.status_message="Pixel selection is stale".into();
+            return;
+        }
+        let displacement=custom_brush::displacement_for_stroke(&stroke);
+        let wet=custom_brush::wet_mix_for_stroke(&stroke);
+        let mut strokes_to_add=self.symmetry_strokes(stroke);
+        if let Some(settings)=displacement{
+            let result=(||->Result<Option<Vec<Stroke>>,String>{
+                if self.is_active_layer_locked(){return Err("Layer is locked".into());}
+                let layer=self.project.layers.get(self.active_layer_idx).ok_or("No active layer")?;
+                let frame=layer.keyframes.get(&self.current_frame).ok_or("Displacement requires an authored raster keyframe")?;
+                if layer.is_guide||layer.background.is_some()||layer.effect!=LayerEffectPreset::None||
+                    !frame.media_items.is_empty()||!frame.text_items.is_empty()||!frame.symbol_instances.is_empty()||
+                    frame.motion_tween||frame.tween_mode!=crate::project::TweenMode::None{
+                    return Err("Displacement requires a raster-only keyframe without effects or tweening".into());
+                }
+                if self.pixel_selection.is_some()&&self.pixel_selection_context!=Some(self.selection_context()){
+                    return Err("Pixel selection is stale".into());
+                }
+                raster_patch::displace_composited_strokes(&frame.strokes,&strokes_to_add,self.project.width,
+                    self.project.height,self.pixel_selection.as_ref(),settings)
+            })();
+            match result{
+                Ok(Some(replacement))=>{
+                    self.save_undo_state();
+                    self.wet_session.clear();
+                    if let Some(frame)=self.project.layers.get_mut(self.active_layer_idx)
+                        .and_then(|l|l.keyframes.get_mut(&self.current_frame)){
+                        frame.strokes=replacement;
+                        frame.timeline_marker=FrameMarkerKind::Legacy;
+                        self.has_unsaved_changes=true;
+                    }
+                    self.selected_stroke_indices.clear();
+                    self.selected_vector_nodes.clear();
+                    self.selected_vector_node=None;
+                    self.layer_preview_cache.clear();self.large_layer_preview_cache.clear();self.dense_viewport_preview_cache=None;
+                    self.wet_preview_cache.clear();
+                    self.record_frame_drawn_activity(now_time);
+                    self.status_message=tr(self.config.lang,"Displacement applied; undo restores original raster patches.",
+                        "تم تطبيق إزاحة البكسلات؛ التراجع يعيد ضربات الراستر الأصلية.");
+                }
+                Ok(None)=>{},
+                Err(e)=>{self.status_message=e;}
+            }
+            return;
+        }
+        let session_context=self.wet_session_context();
+        let mut next_moisture=None;
+        if wet {
+            let result=(||->Result<Vec<Stroke>,String>{
+                let layer=self.project.layers.get(self.active_layer_idx).ok_or("No active layer")?;
+                let mut frame=self.project.layer_frame_view(layer,self.current_frame);
+                if layer.background.is_some() || layer.effect!=crate::project::LayerEffectPreset::None ||
+                    !frame.media_items.is_empty()||!frame.text_items.is_empty()||!frame.symbol_instances.is_empty(){
+                    return Err("Wet mix currently supports ordinary stroke-only layers.".into());
+                }
+                let mut baked=Vec::new();
+                for (index,s) in strokes_to_add.iter().enumerate(){
+                    let patch=if let Some(context)=session_context.filter(|_|strokes_to_add.len()==1){
+                        let (patch,state)=custom_brush::wet_mix_session_patch(&self.wet_session,context,s,&frame.strokes,self.project.width,self.project.height)?;
+                        next_moisture=state;patch
+                    }else{custom_brush::wet_mix_patch(s,&frame.strokes,self.project.width,self.project.height)?};
+                    let Some(patch)=patch else{continue;};
+                    let patch=if let Some(mask)=self.pixel_selection.as_ref(){
+                        let Some(clipped)=raster_patch::clipped(&patch,self.project.width,self.project.height,mask) else{continue;};
+                        clipped
+                    }else{patch};
+                    // Only a following symmetry stroke needs the modified
+                    // reference. The ordinary single wet stroke borrows it.
+                    if index+1<strokes_to_add.len() {frame.to_mut().strokes.push(patch.clone());}
+                    baked.push(patch);
+                }
+                Ok(baked)
+            })();
+            match result{
+                Ok(baked) if !baked.is_empty()=>strokes_to_add=baked,
+                Ok(_)=>{return;},
+                Err(err)=>{self.status_message=err;return;}
             }
         }
-        let mut strokes_to_add=self.symmetry_strokes(stroke);
-        if let Some(mask)=self.pixel_selection.as_ref() {
+        if let Some(mask)=self.pixel_selection.as_ref().filter(|_|!wet) {
             strokes_to_add=strokes_to_add.iter().filter_map(|s|
                 raster_patch::clipped(s,self.project.width,self.project.height,mask)).collect();
-            if strokes_to_add.is_empty() {self.undo_stack.pop();return;}
         }
+        if strokes_to_add.is_empty() {return;}
+        self.save_undo_state();
         self.ensure_editable_keyframe();
         if let Some(layer) = self.project.layers.get_mut(self.active_layer_idx) {
-            layer.keyframes.entry(self.current_frame).or_default().strokes.extend(strokes_to_add);
+            let frame=layer.keyframes.entry(self.current_frame).or_default();
+            frame.strokes.extend(strokes_to_add);
+            if let Some(context)=session_context{
+                self.wet_session.remember(context,&frame.strokes,next_moisture);
+            }else{self.wet_session.clear();}
             self.has_unsaved_changes = true;
             self.record_frame_drawn_activity(now_time);
             // Document-level sync at the end of update also covers new strokes.
@@ -4496,8 +5208,12 @@ impl StickApp {
     }
 
     fn selected_canvas_bounds(&self) -> Option<egui::Rect> {
+        if self.selected_stroke_indices.is_empty() && self.selected_text_item_index.is_none()
+            && self.selected_media_idx.is_none() {
+            return None;
+        }
         let layer = self.project.layers.get(self.active_layer_idx)?;
-        let frame = self.project.evaluate_layer_at_frame(layer, self.current_frame);
+        let frame = self.project.layer_frame_view(layer, self.current_frame);
         let mut min = egui::pos2(f32::INFINITY, f32::INFINITY);
         let mut max = egui::pos2(f32::NEG_INFINITY, f32::NEG_INFINITY);
         let mut found = false;
@@ -4538,7 +5254,7 @@ impl StickApp {
     fn propagate_video_media(&mut self) {
         let Some(index) = self.selected_media_idx else { return; };
         let Some(layer) = self.project.layers.get(self.active_layer_idx) else { return; };
-        let Some(item) = self.project.evaluate_layer_at_frame(layer, self.current_frame)
+        let Some(item) = self.project.layer_frame_view(layer, self.current_frame)
             .media_items.get(index).cloned() else { return; };
         if item.media_type != MediaType::VideoFrame { return; }
         let Some(layer) = self.project.layers.get_mut(self.active_layer_idx) else { return; };
@@ -4795,6 +5511,7 @@ impl StickApp {
                 }
             }
             self.save_undo_state();
+            self.wet_session.clear();
             self.project = next;
             self.advanced_selected_cels.clear();
             self.clear_cel_selection();
@@ -5075,10 +5792,37 @@ impl StickApp {
         self.config.save();
     }
 
+    fn project_moisture_for_save(&self)->Option<custom_brush::SavedMoisture>{
+        if !self.save_project_moisture||self.online_session.is_some()||self.current_stroke.is_some(){return None;}
+        self.wet_session.archive_for_project(&self.project,self.wet_session_context()?)
+    }
+
+    fn restore_project_moisture(&mut self,archive:Option<custom_brush::SavedMoisture>){
+        if self.online_session.is_some()||!matches!(self.symmetry_mode,SymmetryMode::Off){return;}
+        if let Some(archive)=archive{
+            if let Some((layer,frame,_,_))=self.wet_session.restore_archive(&self.project,&archive){
+                self.active_layer_idx=layer;
+                self.current_frame=frame;
+                self.last_scrubbed_frame=frame;
+                self.save_project_moisture=true;
+            }
+        }
+    }
+
+    fn clear_portable_moisture_for_room(&mut self){
+        self.save_project_moisture=false;
+        self.wet_session.clear();
+        self.wet_preview_cache.clear();
+        for snapshot in self.undo_stack.iter_mut().chain(self.redo_stack.iter_mut()){
+            snapshot.moisture=None;
+        }
+    }
+
     fn trigger_save(&mut self) -> bool {
         if let Some(existing_path) = self.current_project_path.clone() {
             self.project.total_frames = self.timeline_length;
-            match persistence::save_project_safe(&self.project, &existing_path) {
+            let moisture=self.project_moisture_for_save();
+            match persistence::save_project_with_moisture(&self.project,&existing_path,moisture.as_ref()) {
                 Ok(_) => {
                     self.has_unsaved_changes = false;
                     self.remember_recent_project(&existing_path);
@@ -5108,7 +5852,8 @@ impl StickApp {
             if path.extension().is_none() {
                 path.set_extension("stick");
             }
-            match persistence::save_project_safe(&self.project, &path) {
+            let moisture=self.project_moisture_for_save();
+            match persistence::save_project_with_moisture(&self.project,&path,moisture.as_ref()) {
                 Ok(_) => {
                     self.remember_recent_project(&path);
                     self.current_project_path = Some(path);
@@ -5169,6 +5914,8 @@ impl StickApp {
         self.advanced_selected_cels.clear();
         self.timeline_cel_drag = None;
         self.current_stroke = None;
+        self.current_stroke_target = None;
+        self.displacement_preview_cache.clear();
         self.shape_drag_start = None;
         self.shape_drag_current = None;
         self.selected_audio_idx = None;
@@ -5178,8 +5925,11 @@ impl StickApp {
         self.layer_settings_window = None;
         self.layer_effect_window = None;
         self.texture_cache.clear();
-        self.layer_preview_cache.clear();
+        self.layer_preview_cache.clear();self.large_layer_preview_cache.clear();self.dense_viewport_preview_cache=None;
         self.current_project_path = None;
+        self.wet_session.clear();
+        self.wet_preview_cache.clear();
+        self.save_project_moisture=false;
         self.project = project;
         self.canvas_width_edit = self.project.width;
         self.canvas_height_edit = self.project.height;
@@ -5195,6 +5945,7 @@ impl StickApp {
                 Ok(outcome) => {
                     self.remember_recent_project(&p);
                     self.replace_document(outcome.project);
+                    self.restore_project_moisture(outcome.moisture);
                     self.has_unsaved_changes = false;
                     self.play_sfx(SfxType::NewFrame);
 
@@ -5295,43 +6046,169 @@ impl StickApp {
         }
     }
 
-    fn import_video_dialog(&mut self) {
-        if let Some(path) = rfd::FileDialog::new().add_filter("Videos", &["mp4", "mov", "avi", "mkv", "webm"]).pick_file() {
-            let available = timeline_ops::MAX_TIMELINE_FRAMES.saturating_sub(self.current_frame).saturating_add(1);
-            let frames = match exporter::extract_video_frames(&path, self.project.fps, available) {
-                Ok(frames) => frames,
-                Err(err) => {
-                    self.project_notice_title = tr(self.config.lang,"Video import failed","تعذر استيراد الفيديو").to_string();
-                    self.project_notice_body = err;
-                    self.show_project_notice = true;
-                    return;
-                }
+    fn start_background_video_import(&mut self,path:PathBuf,ctx:egui::Context){
+        let available=timeline_ops::MAX_TIMELINE_FRAMES.saturating_sub(self.current_frame.saturating_sub(1));
+        if available==0{
+            self.project_notice_title=tr(self.config.lang,"Video import failed","تعذر استيراد الفيديو").to_string();
+            self.project_notice_body=tr(self.config.lang,"The timeline has no remaining frame capacity.","لا توجد مساحة إطارات متبقية في الخط الزمني.").to_string();
+            self.show_project_notice=true;
+            return;
+        }
+        let fps=self.project.fps.max(1);
+        let state_arc=Arc::clone(&self.video_import_task_state);
+        *state_arc.lock().unwrap_or_else(|poison|poison.into_inner())=VideoImportTaskState::Running;
+        std::thread::spawn(move||{
+            let result=exporter::extract_video_frames(&path,fps,available);
+            let mut state=state_arc.lock().unwrap_or_else(|poison|poison.into_inner());
+            *state=match result{
+                Ok((frames,truncated))=>VideoImportTaskState::Ready(Arc::new(frames),truncated),
+                Err(error)=>VideoImportTaskState::Failed(error),
             };
-            {
-                self.save_undo_state();
-                let needed_len = self.current_frame + frames.len().saturating_sub(1);
-                if needed_len > self.timeline_length {
-                    self.timeline_length = needed_len;
-                    self.project.total_frames = needed_len;
+            ctx.request_repaint();
+        });
+    }
+
+    fn apply_imported_video_frames(&mut self,frames:&[PathBuf],source_truncated:bool){
+        if frames.is_empty(){
+            self.project_notice_title=tr(self.config.lang,"Video import failed","تعذر استيراد الفيديو").to_string();
+            self.project_notice_body=tr(self.config.lang,"FFmpeg did not produce any frames.","لم ينتج FFmpeg أي إطارات.").to_string();
+            self.show_project_notice=true;
+            return;
+        }
+        let available=timeline_ops::MAX_TIMELINE_FRAMES.saturating_sub(self.current_frame.saturating_sub(1));
+        let count=frames.len().min(available);
+        if count==0{
+            exporter::discard_imported_video_frames(frames);
+            self.project_notice_title=tr(self.config.lang,"Video import failed","تعذر استيراد الفيديو").to_string();
+            self.project_notice_body=tr(self.config.lang,"The timeline has no remaining frame capacity.","لا توجد مساحة إطارات متبقية في الخط الزمني.").to_string();
+            self.show_project_notice=true;
+            return;
+        }
+        let timeline_truncated=source_truncated||count<frames.len();
+        if count<frames.len(){
+            exporter::discard_imported_video_frame_files(&frames[count..]);
+        }
+        self.save_undo_state();
+        let needed_len=self.current_frame.saturating_add(count.saturating_sub(1));
+        if needed_len>self.timeline_length{
+            self.timeline_length=needed_len;
+            self.project.total_frames=needed_len;
+        }
+        let mut keyframes=HashMap::new();
+        for (index,path) in frames.iter().take(count).enumerate(){
+            let mut frame=FrameData::default();
+            frame.media_items.push(MediaItem{
+                path:path.to_string_lossy().to_string(),media_type:MediaType::VideoFrame,
+                x:0.0,y:0.0,width:self.project.width as f32,height:self.project.height as f32,
+                rotation_deg:0.0,flip_h:false,flip_v:false,
+            });
+            keyframes.insert(self.current_frame+index,frame);
+        }
+        self.advanced_selected_cels.clear();
+        self.project.layers.insert(0,Layer{
+            name:"Video_Layer".to_string(),visible:true,locked:false,is_guide:false,is_pose_rig:false,
+            background:None,is_reference:false,xp_first_paint_rewarded:false,opacity:1.0,
+            effect:LayerEffectPreset::None,keyframes,
+        });
+        self.active_layer_idx=0;
+        self.clear_cel_selection();
+        self.selected_media_idx=Some(0);
+        self.selected_audio_idx=None;
+        self.right_panel_tab=2;
+        self.config.show_right_dock=true;
+        self.active_tool_ui=ActiveToolUI::FreeTransform;
+        self.has_unsaved_changes=true;
+        self.play_sfx(SfxType::NewFrame);
+        if timeline_truncated{
+            self.project_notice_title=tr(self.config.lang,"Video partially imported","تم استيراد جزء من الفيديو").to_string();
+            self.project_notice_body=format!(
+                "{} {}",
+                count,tr(self.config.lang,
+                    "frames imported; the source continues beyond the available timeline.",
+                    "إطار تم استيرادها؛ الفيديو الأصلي أطول من المساحة المتاحة في الخط الزمني.")
+            );
+            self.show_project_notice=true;
+        }else{
+            self.status_message=format!("{} {}",count,tr(self.config.lang,"video frames imported.","إطار فيديو تم استيرادها."));
+        }
+    }
+
+    fn poll_video_import_task(&mut self,ctx:&egui::Context){
+        let state=self.video_import_task_state.lock()
+            .unwrap_or_else(|poison|poison.into_inner()).clone();
+        match state{
+            VideoImportTaskState::Idle=>{},
+            VideoImportTaskState::Running=>{
+                egui::Window::new(tr(self.config.lang,"Importing video","استيراد الفيديو"))
+                    .id(egui::Id::new("stick_video_import_progress"))
+                    .collapsible(false).resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER,[0.0,0.0])
+                    .show(ctx,|ui|{
+                        ui.horizontal(|ui|{
+                            ui.spinner();
+                            ui.label(tr(self.config.lang,
+                                "Preparing video frames in the background. You can keep working.",
+                                "يتم تجهيز إطارات الفيديو في الخلفية. تقدر تكمل شغلك."));
+                        });
+                    });
+                ctx.request_repaint_after(Duration::from_millis(250));
+            },
+            VideoImportTaskState::Ready(frames,source_truncated)=>{
+                let mut action=0u8;
+                egui::Window::new(tr(self.config.lang,"Video ready","الفيديو جاهز"))
+                    .id(egui::Id::new("stick_video_import_ready"))
+                    .collapsible(false).resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER,[0.0,0.0])
+                    .show(ctx,|ui|{
+                        ui.label(format!("{} {}",frames.len(),tr(self.config.lang,
+                            "frames are ready. Insert them at the current frame?",
+                            "إطار جاهز. هل تريد إضافتها عند الإطار الحالي؟")));
+                        ui.horizontal(|ui|{
+                            if ui.button(tr(self.config.lang,"Insert video","إضافة الفيديو")).clicked(){action=1;}
+                            if ui.button(tr(self.config.lang,"Discard","تجاهل")).clicked(){action=2;}
+                        });
+                    });
+                if action!=0{
+                    *self.video_import_task_state.lock()
+                        .unwrap_or_else(|poison|poison.into_inner())=VideoImportTaskState::Idle;
+                    if action==1{
+                        self.apply_imported_video_frames(frames.as_slice(),source_truncated);
+                    }else{
+                        exporter::discard_imported_video_frames(frames.as_slice());
+                    }
                 }
-                let mut kf = HashMap::new();
-                for (i, f_path) in frames.iter().enumerate() {
-                    let mut fd = FrameData::default();
-                    fd.media_items.push(MediaItem { path: f_path.to_string_lossy().to_string(), media_type: MediaType::VideoFrame, x: 0.0, y: 0.0, width: self.project.width as f32, height: self.project.height as f32, rotation_deg: 0.0, flip_h: false, flip_v: false });
-                    kf.insert(self.current_frame + i, fd);
+            },
+            VideoImportTaskState::Failed(error)=>{
+                let mut close=false;
+                egui::Window::new(tr(self.config.lang,"Video import failed","تعذر استيراد الفيديو"))
+                    .id(egui::Id::new("stick_video_import_failed"))
+                    .collapsible(false).resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER,[0.0,0.0])
+                    .show(ctx,|ui|{
+                        ui.label(fix_ar(&error));
+                        if ui.button(tr(self.config.lang,"Close","إغلاق")).clicked(){close=true;}
+                    });
+                if close{
+                    *self.video_import_task_state.lock()
+                        .unwrap_or_else(|poison|poison.into_inner())=VideoImportTaskState::Idle;
                 }
-                self.advanced_selected_cels.clear();
-                self.project.layers.insert(0, Layer { name: "Video_Layer".to_string(), visible: true, locked: false, is_guide: false, is_pose_rig: false, background: None, is_reference: false, xp_first_paint_rewarded: false, opacity: 1.0, effect: LayerEffectPreset::None, keyframes: kf });
-                self.active_layer_idx = 0;
-                self.clear_cel_selection();
-                self.selected_media_idx = Some(0);
-                self.selected_audio_idx = None;
-                self.right_panel_tab = 2;
-                self.config.show_right_dock = true;
-                self.active_tool_ui = ActiveToolUI::FreeTransform;
-                self.has_unsaved_changes = true;
-                self.play_sfx(SfxType::NewFrame);
-            }
+            },
+        }
+    }
+
+    fn import_video_dialog(&mut self,ctx:&egui::Context){
+        let busy={
+            let state=self.video_import_task_state.lock()
+                .unwrap_or_else(|poison|poison.into_inner());
+            !matches!(&*state,VideoImportTaskState::Idle)
+        };
+        if busy{
+            self.status_message=tr(self.config.lang,"A video import is already running.","هناك عملية استيراد فيديو جارية بالفعل.").to_string();
+            return;
+        }
+        if let Some(path)=rfd::FileDialog::new()
+            .add_filter("Videos",&["mp4","mov","avi","mkv","webm"]).pick_file(){
+            self.start_background_video_import(path,ctx.clone());
         }
     }
 
@@ -5780,7 +6657,7 @@ impl StickApp {
         if self.right_panel_tab == 2 {
             if let Some(index) = self.selected_media_idx {
                 let source = self.project.layers.get(self.active_layer_idx).and_then(|layer|
-                    self.project.evaluate_layer_at_frame(layer, self.current_frame)
+                    self.project.layer_frame_view(layer, self.current_frame)
                         .media_items.get(index).cloned());
                 if let Some(previous) = source {
                     let mut item = previous.clone();
@@ -5976,6 +6853,8 @@ impl StickApp {
                     if self.selection_mode==1 {
                         ui.add(egui::Slider::new(&mut self.smart_selection_tolerance,0..=80)
                             .text(tr(lang,"Color tolerance","حساسية اللون")));
+                        ui.strong(tr(lang,"Color reference source","مصدر مرجع اللون"));
+                        self.wand_reference_source.controls(ui,lang);
                         ui.small(tr(lang,
                             "Smart edges recover mixed anti-aliased pixels while protecting the outline. Tolerance applies on the next click.",
                             "الحواف الذكية بتستعيد البكسلات المختلطة وتحافظ على الحدود. الحساسية بتتطبق مع التحديد التالي."));
@@ -6096,6 +6975,84 @@ impl StickApp {
                 let mut add_brush_requested=false;
                 let mut delete_custom_brush:Option<String>=None;
                 let mut delete_selected_custom_brushes=false;
+                let mut organization_change:Option<(String,custom_brush::LibraryEdit)>=None;
+                let mut import_pack=false;
+                let mut export_pack:Option<Vec<String>>=None;
+                let groups=custom_brush::library_groups(&self.custom_brushes);
+                let formats=custom_brush::library_formats(&self.custom_brushes);
+                let mut filter_changed=false;
+                if self.custom_brush_group.as_ref().is_some_and(|g|!g.is_empty()&&!groups.contains(g)){
+                    self.custom_brush_group=None;filter_changed=true;
+                }
+                if self.custom_brush_format.as_ref().is_some_and(|f|!formats.contains(f)){
+                    self.custom_brush_format=None;filter_changed=true;
+                }
+                if !self.custom_brushes.is_empty(){
+                    ui.collapsing(tr(lang,"Imported brush library","مكتبة الفرش المستوردة"),|ui|{
+                        filter_changed|=ui.add(egui::TextEdit::singleline(&mut self.custom_brush_search)
+                            .hint_text(tr(lang,"Search name, group or format","ابحث بالاسم أو المجموعة أو النوع"))
+                            .char_limit(128).desired_width(f32::INFINITY)).changed();
+                        let group_label=match self.custom_brush_group.as_deref(){
+                            None=>tr(lang,"All groups","كل المجموعات"),
+                            Some("")=>tr(lang,"Ungrouped","بدون مجموعة"),
+                            Some(g)=>g.to_owned(),
+                        };
+                        egui::ComboBox::from_id_salt("custom_brush_group_filter").selected_text(group_label).show_ui(ui,|ui|{
+                            filter_changed|=ui.selectable_value(&mut self.custom_brush_group,None,tr(lang,"All groups","كل المجموعات")).changed();
+                            filter_changed|=ui.selectable_value(&mut self.custom_brush_group,Some(String::new()),tr(lang,"Ungrouped","بدون مجموعة")).changed();
+                            for group in &groups{
+                                filter_changed|=ui.selectable_value(&mut self.custom_brush_group,Some(group.clone()),group).changed();
+                            }
+                        });
+                        let format_label=self.custom_brush_format.clone().unwrap_or_else(||tr(lang,"All formats","كل الأنواع"));
+                        egui::ComboBox::from_id_salt("custom_brush_format_filter").selected_text(format_label).show_ui(ui,|ui|{
+                            filter_changed|=ui.selectable_value(&mut self.custom_brush_format,None,tr(lang,"All formats","كل الأنواع")).changed();
+                            for format in &formats{
+                                filter_changed|=ui.selectable_value(&mut self.custom_brush_format,Some(format.clone()),format).changed();
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui|{
+                            filter_changed|=ui.checkbox(&mut self.custom_brush_favorites_only,tr(lang,"Favorites only","المفضلة فقط")).changed();
+                            if ui.small_button(tr(lang,"Clear filters","مسح الفلاتر")).clicked(){
+                                self.custom_brush_search.clear();self.custom_brush_group=None;
+                                self.custom_brush_format=None;self.custom_brush_favorites_only=false;filter_changed=true;
+                            }
+                        });
+                    });
+                }
+                if filter_changed{self.custom_brush_page=0;self.custom_brush_delete_selection.clear();}
+                let matching:Vec<usize>=self.custom_brushes.iter().enumerate().filter_map(|(i,b)|
+                    custom_brush::library_matches(b,&self.custom_brush_search,self.custom_brush_group.as_deref(),
+                        self.custom_brush_format.as_deref(),self.custom_brush_favorites_only).then_some(i)).collect();
+                ui.horizontal_wrapped(|ui|{
+                    if ui.small_button(tr(lang,"Import Stick pack","استيراد حزمة Stick")).clicked(){import_pack=true;}
+                    if ui.add_enabled(!matching.is_empty()&&matching.len()<=128,egui::Button::new(tr(lang,"Export filtered brushes","تصدير الفرش المطابقة")).small()).clicked(){
+                        export_pack=Some(matching.iter().map(|&i|self.custom_brushes[i].id.clone()).collect());
+                    }
+                });
+                if matching.len()>128{ui.small(tr(lang,"Filter to 128 brushes or fewer to export.","صفِّ المكتبة إلى 128 فرشة أو أقل للتصدير."));}
+                const BRUSH_PAGE_SIZE:usize=48;
+                let pages=matching.len().div_ceil(BRUSH_PAGE_SIZE).max(1);
+                self.custom_brush_page=self.custom_brush_page.min(pages-1);
+                if !self.custom_brushes.is_empty(){
+                    ui.horizontal_wrapped(|ui|{
+                        ui.small(format!("{} / {}",matching.len(),self.custom_brushes.len()));
+                        if pages>1{
+                            if ui.add_enabled(self.custom_brush_page>0,egui::Button::new("◀")).clicked(){
+                                self.custom_brush_page-=1;self.custom_brush_delete_selection.clear();
+                            }
+                            ui.small(format!("{}/{}",self.custom_brush_page+1,pages));
+                            if ui.add_enabled(self.custom_brush_page+1<pages,egui::Button::new("▶")).clicked(){
+                                self.custom_brush_page+=1;self.custom_brush_delete_selection.clear();
+                            }
+                        }
+                    });
+                    if matching.is_empty(){ui.small(tr(lang,"No imported brushes match these filters.","لا توجد فرش مستوردة مطابقة للفلاتر."));}
+                }
+                let start=self.custom_brush_page*BRUSH_PAGE_SIZE;
+                let visible=&matching[start.min(matching.len())..(start+BRUSH_PAGE_SIZE).min(matching.len())];
+                // A filtered or paged-out brush must never be silently deleted.
+                self.custom_brush_delete_selection.retain(|id|visible.iter().any(|&i|self.custom_brushes[i].id==*id));
                 ui.horizontal_wrapped(|ui| {
                     for (preset, en, ar) in KritaBrushPreset::MENU {
                         if self.workspace_mode == WorkspaceMode::AnimationStudio
@@ -6116,7 +7073,8 @@ impl StickApp {
                         }
                     }
 
-                    for meta in &self.custom_brushes {
+                    for &index in visible {
+                        let meta=&self.custom_brushes[index];
                         let disabled=!meta.disabled_reason.is_empty();
                         let bulk_selected=self.custom_brush_delete_selection.iter()
                             .any(|id|id==&meta.id);
@@ -6132,6 +7090,10 @@ impl StickApp {
                         let icon_area=egui::Rect::from_min_size(btn_rect.min,egui::vec2(44.0,28.0));
                         if !custom_brush::draw_icon(ui.painter(),icon_area,&meta.id) {
                             ui.painter().circle_filled(icon_area.center(),8.0,egui::Color32::LIGHT_GRAY);
+                        }
+                        if meta.favorite{
+                            ui.painter().text(icon_area.left_top()+egui::vec2(3.0,1.0),egui::Align2::LEFT_TOP,
+                                "★",egui::FontId::proportional(12.0),egui::Color32::from_rgb(255,209,92));
                         }
                         if disabled {
                             ui.painter().text(icon_area.right_top()+egui::vec2(-4.0,4.0),
@@ -6177,6 +7139,24 @@ impl StickApp {
                         resp.context_menu(|ui| {
                             ui.strong(&meta.name);
                             ui.small(&meta.source_format);
+                            if !meta.group.is_empty(){ui.small(&meta.group);}
+                            if ui.button(if meta.favorite{tr(lang,"Remove favorite","إزالة من المفضلة")}
+                                else{tr(lang,"Add favorite","إضافة للمفضلة")}).clicked(){
+                                organization_change=Some((meta.id.clone(),custom_brush::LibraryEdit::Favorite(!meta.favorite)));
+                                ui.close_menu();
+                            }
+                            ui.menu_button(tr(lang,"Move to group","نقل إلى مجموعة"),|ui|{
+                                if ui.button(tr(lang,"Ungrouped","بدون مجموعة")).clicked(){
+                                    organization_change=Some((meta.id.clone(),custom_brush::LibraryEdit::Group(String::new())));
+                                    ui.close_menu();
+                                }
+                                for group in &groups{
+                                    if ui.button(group).clicked(){
+                                        organization_change=Some((meta.id.clone(),custom_brush::LibraryEdit::Group(group.clone())));
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
                             if disabled {
                                 ui.colored_label(egui::Color32::from_rgb(255,120,110),
                                     &meta.disabled_reason);
@@ -6350,12 +7330,65 @@ impl StickApp {
                 if let Some(id)=self.active_custom_brush.as_deref() {
                     if let Some(meta)=self.custom_brushes.iter().find(|b|b.id==id) {
                         ui.small(format!("{} • {} • {:.0}px",meta.name,meta.source_format,meta.default_size));
+                        ui.collapsing(tr(lang,"Organize selected brush","تنظيم الفرشة المختارة"),|ui|{
+                            ui.label(if meta.group.is_empty(){tr(lang,"Ungrouped","بدون مجموعة")}else{meta.group.clone()});
+                            ui.add(egui::TextEdit::singleline(&mut self.custom_brush_group_input)
+                                .hint_text(tr(lang,"New or existing group name","اسم مجموعة جديدة أو موجودة"))
+                                .char_limit(64).desired_width(f32::INFINITY));
+                            ui.horizontal_wrapped(|ui|{
+                                if ui.add_enabled(!self.custom_brush_group_input.trim().is_empty(),egui::Button::new(tr(lang,"Assign group","تعيين المجموعة"))).clicked(){
+                                    organization_change=Some((meta.id.clone(),custom_brush::LibraryEdit::Group(self.custom_brush_group_input.clone())));
+                                }
+                                if ui.button(tr(lang,"Ungroup","إزالة المجموعة")).clicked(){
+                                    organization_change=Some((meta.id.clone(),custom_brush::LibraryEdit::Group(String::new())));
+                                }
+                            });
+                        });
+                        if ui.add_enabled(custom_brush::studio_supported(meta),egui::Button::new(tr(lang,"Export this brush","تصدير الفرشة الحالية"))).clicked(){
+                            export_pack=Some(vec![meta.id.clone()]);
+                        }
+                        if ui.add_enabled(custom_brush::studio_supported(meta),egui::Button::new(tr(lang,"Brush Studio","استوديو الفرش"))).clicked(){
+                            self.brush_studio=Some(brush_studio::BrushStudio::new(meta));
+                        }
                         if !meta.disabled_reason.is_empty() {
                             ui.colored_label(egui::Color32::from_rgb(255,120,110),
                                 &meta.disabled_reason);
                         } else if !meta.compatibility_note.is_empty() {
                             ui.small(egui::RichText::new(&meta.compatibility_note).weak());
                         }
+                    }
+                }
+                if import_pack{
+                    if let Some(path)=rfd::FileDialog::new().add_filter("Stick brush pack",&["stickbrushpack"]).pick_file(){
+                        match custom_brush::import_brush_pack(&path,&mut self.custom_brushes){
+                            Ok(count)=>{
+                                self.custom_brush_search.clear();self.custom_brush_group=None;
+                                self.custom_brush_format=None;self.custom_brush_favorites_only=false;
+                                self.custom_brush_delete_selection.clear();self.custom_brush_page=0;
+                                self.brush_import_message=format!("{} {}",count,tr(lang,"brushes imported.","فرشة تم استيرادها."));
+                            }
+                            Err(err)=>self.brush_import_message=err,
+                        }
+                    }
+                }
+                if let Some(ids)=export_pack{
+                    if let Some(path)=rfd::FileDialog::new().add_filter("Stick brush pack",&["stickbrushpack"])
+                        .set_file_name("Stick-brushes.stickbrushpack").save_file(){
+                        let path=if path.extension().is_none(){path.with_extension("stickbrushpack")}else{path};
+                        match custom_brush::export_brush_pack(&path,&self.custom_brushes,&ids){
+                            Ok(count)=>self.brush_import_message=format!("{} {}",count,tr(lang,"brushes exported.","فرشة تم تصديرها.")),
+                            Err(err)=>self.brush_import_message=err,
+                        }
+                    }
+                }
+                if let Some((id,edit))=organization_change{
+                    match custom_brush::organize_library(&mut self.custom_brushes,&id,edit){
+                        Ok(())=>{
+                            self.custom_brush_group_input.clear();
+                            self.custom_brush_delete_selection.clear();
+                            self.brush_import_message=tr(lang,"Brush organization saved.","تم حفظ تنظيم الفرش.");
+                        }
+                        Err(err)=>self.brush_import_message=err,
                     }
                 }
                 if !self.brush_import_message.is_empty() {
@@ -6463,20 +7496,10 @@ impl StickApp {
                     "Precision balances detail and memory. Positive dilate reaches under ink; negative shrinks the fill. Thickness changes the temporary boundary mask, not your strokes.",
                     "الدقة بتوازن بين التفاصيل والذاكرة. التمدد الموجب بيدخل اللون تحت الخط، والسالب بيقلصه. السُمك بيغير قناع التعبئة المؤقت مش الرسمة."));
                 ui.strong(tr(lang,"Fill reference source","مصدر حدود التعبئة"));
-                ui.horizontal_wrapped(|ui|{
-                    if ui.selectable_label(!self.bucket_reference_all_layers && !self.bucket_reference_only,
-                        tr(lang,"Current layer","اللير الحالي")).clicked(){
-                        self.bucket_reference_all_layers=false;self.bucket_reference_only=false;
-                    }
-                    if ui.selectable_label(self.bucket_reference_only,
-                        tr(lang,"Reference layers","ليرات المرجع")).clicked(){
-                        self.bucket_reference_only=true;self.bucket_reference_all_layers=false;
-                    }
-                    if ui.selectable_label(self.bucket_reference_all_layers,
-                        tr(lang,"All visible","كل الليرات الظاهرة")).clicked(){
-                        self.bucket_reference_all_layers=true;self.bucket_reference_only=false;
-                    }
-                });
+                let mut source=self.bucket_reference_source();
+                source.controls(ui,lang);
+                self.bucket_reference_all_layers=source==ColorReferenceSource::Visible;
+                self.bucket_reference_only=source==ColorReferenceSource::Marked;
                 if ui.add_enabled(self.last_selection_polygon.len()>=3 || self.pixel_selection.is_some(),
                     egui::Button::new(tr(lang,"Fill current selection","لوّن التحديد الحالي"))).clicked(){
                     self.fill_last_selection();
@@ -6498,9 +7521,11 @@ impl StickApp {
 
 impl eframe::App for StickApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        brushes::begin_geometry_frame();
         let lang = self.config.lang;
         self.poll_online_events(ctx);
         self.poll_cloud_job(ctx);
+        self.poll_video_import_task(ctx);
         let now_time = ctx.input(|i| i.time);
         self.maybe_sync_artist_profile(now_time);
         self.sync_pose_rig_layer();
@@ -6903,10 +7928,38 @@ impl eframe::App for StickApp {
         // Best-effort tablet pressure delivered by egui Touch events.
         // A pressure-capable pen that reports zero/missing pressure on lift
         // stays at zero for that contact instead of becoming a 100% mouse dab.
+        #[cfg(windows)]
+        {
+            let focused=ctx.input(|i|i.raw.focused);
+            let probe_busy=self.native_pen.wintab.status()==stylus::WinTabStatus::Checking;
+            self.native_pen.wintab_test.maintain(_frame,
+                self.config.wintab_persistent_enabled&&self.config.tablet_pressure_enabled,
+                focused,!pointer_down&&!pointer_pressed&&!pointer_released,probe_busy);
+            let tablet_interaction=pointer_down||pointer_pressed||pointer_released||
+                ctx.input(|i|i.events.iter().any(|event|matches!(event,egui::Event::PointerMoved(_)|egui::Event::Touch{..})));
+            self.native_pen.wintab_test.update(ctx,tablet_interaction);
+        }
+        let native_sample=self.native_pen.update(_frame,self.config.native_tablet_enabled);
+        let pixels_per_point=ctx.pixels_per_point();
         let raw_drawing_pressure =
-            ctx.input(|i| self.stylus_tracker.update(&i.events, pointer_pos, pointer_down));
+            ctx.input(|i| self.stylus_tracker.update_with_native(&i.events,pointer_pos,pointer_down,
+                native_sample,pixels_per_point));
         let pressure_available = self.stylus_tracker.pressure_is_available();
-        let drawing_pressure = if self.config.tablet_pressure_enabled && pressure_available {
+        #[cfg(windows)]
+        {
+            let unambiguous=ctx.input(|i|i.events.iter().filter(|event|matches!(event,
+                egui::Event::PointerButton{button:egui::PointerButton::Primary,..})).count()<=1);
+            self.native_pen.wintab_test.compare_sources(pointer_pressed,pointer_down,pressure_available,pointer_pos,
+                self.config.tablet_pressure_enabled&&self.active_tool_ui==ActiveToolUI::Brush,unambiguous);
+        }
+        #[cfg(windows)]
+        let live_pressure=self.native_pen.wintab_test.live_pressure;
+        #[cfg(not(windows))]
+        let live_pressure:Option<f32>=None;
+        let raw_drawing_pressure=live_pressure.unwrap_or(raw_drawing_pressure);
+        let pressure_available=live_pressure.is_some()||pressure_available;
+        let drawing_pressure = if live_pressure==Some(0.0){0.0}
+        else if self.config.tablet_pressure_enabled && pressure_available {
             if raw_drawing_pressure <= 0.001 {
                 0.0
             } else {
@@ -8420,12 +9473,19 @@ impl eframe::App for StickApp {
                         }
                     }
 
-                    let can_u=!self.undo_stack.is_empty();
+                    if self.pixel_selection.is_some() && ui.add_enabled(!self.is_active_layer_locked(),
+                        egui::Button::new(tr(lang,"Clear pixels (bake frame)","مسح البكسلات (دمج الفريم)")))
+                        .on_hover_text(tr(lang,"Raster-only keyframe: composites existing patches, clears selected pixels and replaces the frame. Undo restores editable patches.",
+                            "فريم راستر فقط: يدمج الضربات ويمسح البكسلات المحددة ويستبدل الفريم. التراجع يعيد الضربات الأصلية.")).clicked(){
+                        self.clear_selected_raster_pixels();
+                    }
+
+                    let can_u=self.current_stroke.is_some() || !self.undo_stack.is_empty();
                     let (ur,uresp)=ui.allocate_exact_size(egui::vec2(28.0,24.0),egui::Sense::click());
                     draw_undo_redo_arrow(ui.painter(),ur,true,can_u);
                     if uresp.on_hover_text(tr(lang,"Undo","تراجع")).clicked() && can_u {self.undo();}
 
-                    let can_r=!self.redo_stack.is_empty();
+                    let can_r=self.current_stroke.is_none() && !self.redo_stack.is_empty();
                     let (rr,rresp)=ui.allocate_exact_size(egui::vec2(28.0,24.0),egui::Sense::click());
                     draw_undo_redo_arrow(ui.painter(),rr,false,can_r);
                     if rresp.on_hover_text(tr(lang,"Redo","إعادة")).clicked() && can_r {self.redo();}
@@ -8479,6 +9539,15 @@ impl eframe::App for StickApp {
                         ui.menu_button(tr(lang,"Project","المشروع"),|ui|{
                             if ui.button(tr(lang,"Save (Ctrl+S)","حفظ (Ctrl+S)")).clicked(){self.trigger_save();ui.close_menu();}
                             if ui.button(tr(lang,"Save As...","حفظ باسم...")).clicked(){self.trigger_save_as();ui.close_menu();}
+                            let offline=self.online_session.is_none();
+                            if ui.add_enabled(offline,egui::Checkbox::new(&mut self.save_project_moisture,
+                                tr(lang,"Save active wet paint moisture","حفظ رطوبة اللون النشط"))).changed(){
+                                self.has_unsaved_changes=true;
+                            }
+                            if self.save_project_moisture{
+                                ui.small(tr(lang,"Optional: saves one eligible raster keyframe with matching wet settings. Older versions may discard moisture; paint is preserved.",
+                                    "اختياري: يحفظ رطوبة فريم راستر أصلي واحد بإعدادات متوافقة. النسخ الأقدم قد تتجاهل الرطوبة مع بقاء الرسم."));
+                            }
                             if ui.button(tr(lang,"Open project...","فتح مشروع...")).clicked(){self.trigger_open_project();ui.close_menu();}
                             if ui.button(tr(lang,"Recover project...","استعادة نسخة احتياطية...")).clicked(){self.show_recovery_dialog=true;ui.close_menu();}
                             if ui.button(tr(lang,"Project details","تفاصيل المشروع")).clicked(){self.show_project_details=true;ui.close_menu();}
@@ -8488,7 +9557,7 @@ impl eframe::App for StickApp {
                             if ui.button("SVG...").clicked(){self.import_svg_dialog();ui.close_menu();}
                             if ui.button(tr(lang,"Adobe Animate...","Animate...")).clicked(){self.import_animate_dialog();ui.close_menu();}
                             if self.workspace_mode==WorkspaceMode::AnimationStudio {
-                                if ui.button(tr(lang,"Video...","فيديو...")).clicked(){self.import_video_dialog();ui.close_menu();}
+                                if ui.button(tr(lang,"Video...","فيديو...")).clicked(){self.import_video_dialog(ctx);ui.close_menu();}
                                 if ui.button(tr(lang,"Audio...","صوت...")).clicked(){self.import_audio_dialog();ui.close_menu();}
                             }
                         });
@@ -8901,6 +9970,168 @@ impl eframe::App for StickApp {
                 tablet_changed |= ui.add(egui::Slider::new(
                     &mut self.config.tablet_min_pressure, 0.0..=0.35)
                     .text(tr(lang, "Minimum pressure", "أقل ضغط"))).changed();
+                #[cfg(windows)]
+                {
+                    tablet_changed|=ui.checkbox(&mut self.config.native_tablet_enabled,
+                        tr(lang,"Experimental Windows Ink input","إدخال Windows Ink التجريبي")).changed();
+                    if self.config.native_tablet_enabled{
+                        ui.small(if self.native_pen.active{tr(lang,"Native window monitor attached","مراقب القلم متصل بالنافذة")}
+                            else{tr(lang,"Native input unavailable or not attached yet","الإدخال الأصلي غير متاح أو لم يتصل بعد")});
+                        if let Some(sample)=self.native_pen.latest{
+                            let pressure=sample.pressure.map(|p|format!("{:.0}%",p*100.0)).unwrap_or_else(||"—".into());
+                            let tilt_x=sample.tilt_x.map(|v|format!("{v}°")).unwrap_or_else(||"—".into());
+                            let tilt_y=sample.tilt_y.map(|v|format!("{v}°")).unwrap_or_else(||"—".into());
+                            let rotation=sample.rotation.map(|v|format!("{v}°")).unwrap_or_else(||"—".into());
+                            ui.label(format!("Pressure: {pressure} · Tilt X/Y: {tilt_x} / {tilt_y} · Rotation: {rotation}"));
+                        }
+                        ui.small(tr(lang,"Matching pen pose is available to compatible brush dynamics.",
+                            "بيانات ميل ودوران القلم المتطابقة متاحة لديناميكيات الفرش المتوافقة."));
+                    }
+                    ui.separator();
+                    use stylus::WinTabStatus;
+                    tablet_changed|=ui.checkbox(&mut self.config.wintab_persistent_enabled,
+                        tr(lang,"Persistent WinTab pressure (experimental)","ضغط WinTab المستمر (تجريبي)")).changed();
+                    if self.config.wintab_persistent_enabled{
+                        ui.small(tr(lang,"Saved opt-in. Opens only in the focused window with pressure enabled. Disable it if your tablet driver is unstable.",
+                            "اختيار محفوظ. يفتح الاتصال في النافذة النشطة فقط عند تشغيل الحساسية. أوقفه لو تعريف القلم غير مستقر."));
+                        if !self.config.tablet_pressure_enabled{
+                            ui.small(tr(lang,"Paused: pressure sensitivity is disabled.","متوقف مؤقتًا: حساسية الضغط غير مفعّلة."));
+                        }else if self.native_pen.wintab_test.persistent_failed{
+                            ui.small(tr(lang,"Connection failed. Turn this option off and on to retry.","فشل الاتصال. أوقف الخيار وشغّله لإعادة المحاولة."));
+                        }else if !self.native_pen.wintab_test.persistent_session{
+                            ui.small(tr(lang,"Waiting for a focused, idle window.","بانتظار النافذة النشطة وعدم وجود ضغطة جارية."));
+                        }
+                    }
+                    let status=self.native_pen.wintab.status();
+                    if ui.add_enabled(status!=WinTabStatus::Checking&&self.native_pen.wintab_test.state!=stylus::WinTabTestState::Running,egui::Button::new(
+                        tr(lang,"Check WinTab driver","فحص تعريف WinTab"))).clicked(){
+                        self.native_pen.wintab.request(ui.ctx());
+                    }
+                    let status_text=match status{
+                        WinTabStatus::NotChecked=>tr(lang,"WinTab not checked","لم يتم فحص WinTab"),
+                        WinTabStatus::Checking=>tr(lang,"Checking driver in background…","جارٍ فحص التعريف في الخلفية…"),
+                        WinTabStatus::LibraryUnavailable=>tr(lang,"System WinTab library unavailable or blocked","مكتبة WinTab في النظام غير متاحة أو محظورة"),
+                        WinTabStatus::MissingExports=>tr(lang,"WinTab library is missing required functions","مكتبة WinTab تفتقد وظائف مطلوبة"),
+                        WinTabStatus::InterfaceUnavailable=>tr(lang,"WinTab interface reports unavailable","واجهة WinTab غير متاحة"),
+                        WinTabStatus::InterfaceAvailable=>tr(lang,"WinTab interface detected","تم اكتشاف واجهة WinTab"),
+                        WinTabStatus::WorkerFailed=>tr(lang,"WinTab diagnostic could not complete","تعذر إكمال فحص WinTab"),
+                    };
+                    ui.small(status_text);
+                    if let Some(caps)=&self.native_pen.wintab.capabilities{
+                        if let Some(v)=caps.version{
+                            ui.small(format!("WinTab API {}.{}",v>>8,v&255));
+                        }
+                        if let Some(count)=caps.device_count{
+                            ui.small(format!("{}: {}",tr(lang,"Reported devices","الأجهزة المُبلغ عنها"),count));
+                            if count as usize>caps.devices.len(){
+                                ui.small(tr(lang,"Device list limited to 16 entries","عرض أول 16 جهاز فقط"));
+                            }
+                        }
+                        for dev in &caps.devices{
+                            egui::CollapsingHeader::new(format!("{} {}",tr(lang,"WinTab device","جهاز WinTab"),dev.index+1))
+                                .id_salt(("wintab_device",dev.index)).show(ui,|ui|{
+                                let range=|a:Option<stylus::WinTabAxis>|a.map(|a|format!("{} .. {}",a.min,a.max)).unwrap_or_else(||"—".into());
+                                ui.small(format!("{}: {}",tr(lang,"Tip pressure range","نطاق ضغط السن"),range(dev.pressure)));
+                                ui.small(format!("X: {} · Y: {}",range(dev.x),range(dev.y)));
+                                ui.small(format!("{}: {}",tr(lang,"Max report rate (Hz)","أقصى معدل إرسال (هرتز)"),dev.rate_hz.map(|v|v.to_string()).unwrap_or_else(||"—".into())));
+                                if let Some(mask)=dev.packet_mask{ui.small(format!("Packet mask: 0x{mask:08X}"));}
+                                let availability=|a:Option<bool>|match a{
+                                    Some(true)=>tr(lang,"Range reported","النطاق مُبلغ عنه"),
+                                    Some(false)=>tr(lang,"No valid range","لا يوجد نطاق صالح"),
+                                    None=>tr(lang,"Unknown","غير معروف"),
+                                };
+                                ui.small(format!("{}: {}",tr(lang,"Orientation","الاتجاه"),availability(dev.orientation)));
+                                ui.small(format!("{}: {}",tr(lang,"Rotation","الدوران"),availability(dev.rotation)));
+                            });
+                        }
+                    }
+                    ui.separator();
+                    use stylus::WinTabTestState;
+                    let test_state=self.native_pen.wintab_test.state;
+                    if test_state==WinTabTestState::Running{
+                        if !self.native_pen.wintab_test.persistent_session&&ui.button(tr(lang,"Stop WinTab packet test","إيقاف اختبار حزم WinTab")).clicked(){
+                            self.native_pen.wintab_test.stop();
+                        }
+                    }else if ui.add_enabled(!self.config.wintab_persistent_enabled&&status==WinTabStatus::InterfaceAvailable,egui::Button::new(
+                        tr(lang,"Test WinTab packets (15 s)","اختبار حزم WinTab (15 ثانية)"))).clicked(){
+                        self.native_pen.wintab_test.start(_frame,false);
+                        ctx.request_repaint();
+                    }
+                    if test_state!=WinTabTestState::Running&&ui.add_enabled(
+                        !self.config.wintab_persistent_enabled&&status==WinTabStatus::InterfaceAvailable&&self.config.tablet_pressure_enabled,
+                        egui::Button::new(tr(lang,"Test WinTab brush pressure (15 s)","اختبار ضغط فرشاة WinTab (15 ثانية)"))).clicked(){
+                        self.native_pen.wintab_test.start(_frame,true);
+                        ctx.request_repaint();
+                    }
+                    let test_text=match self.native_pen.wintab_test.state{
+                        WinTabTestState::Idle=>tr(lang,"Packet test not started","لم يبدأ اختبار الحزم"),
+                        WinTabTestState::Running=>tr(lang,"Move the pen to receive diagnostic packets","حرّك القلم لاستقبال حزم الاختبار"),
+                        WinTabTestState::Finished=>tr(lang,"Packet test ended","انتهى اختبار الحزم"),
+                        WinTabTestState::Failed=>tr(lang,"Context or packet layout unavailable","تعذر فتح السياق أو قراءة شكل الحزم"),
+                    };
+                    ui.small(test_text);
+                    ui.small(format!("{}: {}",tr(lang,"Packets received","الحزم المستلمة"),self.native_pen.wintab_test.packets));
+                    if let Some(p)=self.native_pen.wintab_test.latest{
+                        ui.small(format!("X: {} · Y: {} · {}: {}",p.x,p.y,tr(lang,"Raw pressure","الضغط الخام"),p.pressure));
+                        ui.small(format!("Time: {} · Serial: {} · Cursor: {} · Buttons: 0x{:X}",p.time,p.serial,p.cursor,p.buttons));
+                    }
+                    if let Some(p)=self.native_pen.wintab_test.normalized{
+                        let unit=|v:Option<f32>|v.map(|v|format!("{:.1}%",v*100.0)).unwrap_or_else(||"—".into());
+                        ui.small(format!("{}: X {} · Y {} · {} {}",tr(lang,"Normalized context","قيم السياق الموحدة"),
+                            unit(p.x),unit(p.y),tr(lang,"Pressure","الضغط"),unit(p.pressure)));
+                        ui.small(tr(lang,"Context coordinates are not canvas or screen pixels.",
+                            "إحداثيات السياق ليست بكسلات اللوحة أو الشاشة."));
+                    }
+                    if let Some(p)=self.native_pen.wintab_test.position{
+                        ui.small(format!("{}: {:.1}, {:.1} · Δ {:.1}",tr(lang,"Client points","إحداثيات النافذة"),
+                            p.client_points[0],p.client_points[1],p.distance_points));
+                        ui.small(if p.matches_cursor{tr(lang,"Near system cursor (diagnostic)","قريب من مؤشر النظام (تشخيص)")}
+                            else{tr(lang,"Does not match system cursor","لا يطابق مؤشر النظام")});
+                    }
+                    ui.small(format!("{}: {} / {}",tr(lang,"Matched / unmatched batches","الدفعات المتطابقة / غير المتطابقة"),
+                        self.native_pen.wintab_test.matched_batches,self.native_pen.wintab_test.unmatched_batches));
+                    ui.small(format!("{}: {} · {}: {}",tr(lang,"Timing/status rejected batches","الدفعات المرفوضة بالتوقيت أو الحالة"),
+                        self.native_pen.wintab_test.rejected_timing_batches,tr(lang,"Last packet age (ms)","عمر آخر حزمة (مللي ثانية)"),
+                        self.native_pen.wintab_test.packet_age_ms.map(|age|age.to_string()).unwrap_or_else(||"—".into())));
+                    if self.native_pen.wintab_test.state==WinTabTestState::Running{
+                        ui.small(if self.native_pen.wintab_test.orientation_fallback{
+                            tr(lang,"Pressure-only fallback: extended context rejected","الرجوع للضغط فقط: التعريف رفض السياق الممتد")
+                        }else if self.native_pen.wintab_test.orientation_enabled{
+                            tr(lang,"Orientation packet layout enabled","حزم الميل والدوران مفعّلة")
+                        }else{
+                            tr(lang,"Pressure-only packet layout","حزم الضغط فقط")
+                        });
+                    }
+                    if let Some(p)=self.native_pen.wintab_test.orientation{
+                        let angle=|v:Option<f32>|v.map(|v|format!("{v:.1}°")).unwrap_or_else(||"—".into());
+                        ui.small(format!("WinTab Tilt X/Y: {} / {} · Twist: {}",angle(p.tilt_x),angle(p.tilt_y),angle(p.rotation)));
+                    }
+                    let tip=match self.native_pen.wintab_test.tip_down{
+                        Some(true)=>tr(lang,"Down","ملامس"),Some(false)=>tr(lang,"Up","مرفوع"),
+                        None=>tr(lang,"Unknown","غير معروف"),
+                    };
+                    ui.small(format!("{}: {}",tr(lang,"Mapped pen tip","ملامسة سن القلم"),tip));
+                    let trial=&self.native_pen.wintab_test.arbitration;
+                    let source=match trial.source{
+                        stylus::TrialSource::Idle=>tr(lang,"Idle","بدون إدخال"),
+                        stylus::TrialSource::Existing=>tr(lang,"Existing input","الإدخال الحالي"),
+                        stylus::TrialSource::WinTab(_)=>tr(lang,"WinTab candidate","مرشح WinTab"),
+                    };
+                    ui.small(format!("{}: {} · {}",tr(lang,"Trial source","مصدر الاختبار"),source,
+                        trial.pressure.map(|p|format!("{:.1}%",p*100.0)).unwrap_or_else(||"—".into())));
+                    if self.native_pen.wintab_test.persistent_session{
+                        ui.small(tr(lang,"Persistent experimental brush pressure connected. Pauses on focus loss.",
+                            "ضغط الفرشاة التجريبي المستمر متصل. يتوقف عند فقدان التركيز."));
+                    }else if self.native_pen.wintab_test.live{
+                        ui.small(tr(lang,"Experimental brush pressure enabled for this test only. Select the Brush and draw on the canvas.",
+                            "ضغط الفرشاة التجريبي مفعّل للاختبار فقط. اختر الفرشاة وارسم على اللوحة."));
+                    }else{
+                        ui.small(tr(lang,"Packet diagnostic does not replace drawing pressure.",
+                            "تشخيص الحزم لا يستبدل ضغط الرسم."));
+                    }
+                    ui.small(tr(lang,"One source per contact; interrupted WinTab strokes stop rather than revert to full pressure. Manual tests end on focus loss or after 15 seconds.",
+                        "مصدر واحد لكل ضغطة؛ تتوقف ضربة WinTab عند الانقطاع بدل العودة للضغط الكامل. تنتهي الاختبارات اليدوية عند فقدان التركيز أو بعد 15 ثانية."));
+                }
                 if tablet_changed { self.config.save(); }
                 let detected = self.stylus_tracker.pressure_is_available();
                 ui.label(if detected {
@@ -9434,7 +10665,7 @@ impl eframe::App for StickApp {
             }
             if changed {
                 self.has_unsaved_changes=true;
-                self.layer_preview_cache.remove(&idx);
+                self.layer_preview_cache.remove(&idx);self.large_layer_preview_cache.remove(&idx);if self.dense_viewport_preview_cache.as_ref().is_some_and(|e|e.layer==idx){self.dense_viewport_preview_cache=None;}
             }
             if enable_transparency_grid {
                 self.config.canvas_appearance.paper_override=true;
@@ -9913,8 +11144,8 @@ impl eframe::App for StickApp {
                         ui.allocate_space(egui::vec2(first_frame as f32*cell_w,header_h));
                         for f in first_frame+1..=last_frame {
                             let is_c = self.current_frame == f;
-                            let (r, resp) = ui.allocate_exact_size(
-                                egui::vec2(cell_w, header_h), egui::Sense::click_and_drag());
+                            let (_,r)=ui.allocate_space(egui::vec2(cell_w,header_h));
+                            let resp=ui.interact(r,timeline_interaction_id(None,f),egui::Sense::click_and_drag());
                             if advanced {
                                 advanced_timeline::render_ruler_cell(ui.painter(),r,f,
                                     self.project.fps,is_c,self.config.timeline_show_timecodes);
@@ -10034,8 +11265,10 @@ impl eframe::App for StickApp {
                                     timeline_styles::ClipFrameSource::EvaluateTween =>
                                         clip_evaluated.as_ref(),
                                 };
-                                let (cr, cresp) = ui.allocate_exact_size(
-                                    egui::vec2(cell_w,row_h),egui::Sense::click_and_drag());
+                                let (_,cr)=ui.allocate_space(egui::vec2(cell_w,row_h));
+                                // Virtualized cells must retain their actual
+                                // address when the first visible frame changes.
+                                let cresp=ui.interact(cr,timeline_interaction_id(Some(l_idx),f),egui::Sense::click_and_drag());
                                 let address=advanced_timeline::CelAddress{layer:l_idx,frame:f};
                                 let selected_key=self.advanced_selected_cels.contains(&address);
                                 let cell = self.config.timeline_cell_color;
@@ -10747,6 +11980,10 @@ impl eframe::App for StickApp {
             self.show_timeline_settings = open;
         }
 
+        // A source cell may scroll outside the virtualized range while
+        // dragging. Cancel an unhandled release instead of retaining
+        // stale drag ownership for a subsequent gesture.
+        if !pointer_down {self.timeline_cel_drag=None;}
         if let Some((selected,layer_delta,frame_delta,mode))=advanced_relocate_request {
             // Rejected drags must not create an Undo snapshot.
             let mut next=self.project.clone();
@@ -10765,6 +12002,7 @@ impl eframe::App for StickApp {
             match result {
                 Ok(destination) => {
                     self.save_undo_state();
+                    self.wet_session.clear();
                     self.project=next;
                     self.timeline_length=self.timeline_length.max(self.project.total_frames);
                     self.advanced_selected_cels=destination;
@@ -10866,6 +12104,10 @@ impl eframe::App for StickApp {
             self.canvas_primary_capture = update_canvas_primary_capture(
                 self.canvas_primary_capture, pointer_pressed, pointer_down, press_started_on_canvas);
 
+            let wet_context=self.wet_session_context();
+            let wet_history=wet_context.and_then(|_|self.project.layers.get(self.active_layer_idx)
+                .and_then(|l|l.keyframes.get(&self.current_frame)).map(|f|f.strokes.as_slice()));
+            self.wet_session.retain(wet_context,wet_history);
             if self.pixel_selection_context.is_some_and(|c| c != self.selection_context()) {
                 self.pixel_selection=None;
                 self.pixel_selection_preview=None;
@@ -11409,7 +12651,12 @@ impl eframe::App for StickApp {
                 let strength = if vector { self.vector_stabilizer_strength } else { self.stabilizer_strength };
                 let stabilization = (if pressure_available { strength } else { strength * 0.45 })
                     .clamp(0.0, if vector { 0.70 } else { 0.75 });
-                let pressure = if vector { 1.0 } else { drawing_pressure };
+                let pressure = if live_pressure==Some(0.0){0.0}else if vector { 1.0 } else { drawing_pressure };
+                // An interrupted live test must not bridge a missing-data gap
+                // or finish with an endpoint using unrelated mouse pressure.
+                if live_pressure==Some(0.0)&&self.current_stroke.is_some(){
+                    self.finish_freehand_stroke(None,now_time);
+                }
                 let mut captured = continued_contact;
                 let mut previous = self.last_pointer_pos.map(to_stage);
                 for contact in contacts {
@@ -11417,16 +12664,37 @@ impl eframe::App for StickApp {
                         captured = on_canvas(start) && !any_modal_open;
                         previous = None;
                         self.stabilized_cursor = None;
+                        self.frame_velocity.reset();
                     }
                     if enabled && captured && pressure > 0.001 {
+                        // Measure only a fully in-canvas contact batch; crossing
+                        // the canvas boundary resets timing rather than bridging a gap.
+                        let speed=if !vector&&!contact.samples.is_empty()&&contact.samples.iter().all(|p|on_canvas(*p)){
+                            let points:Vec<_>=contact.samples.iter().map(|p|to_stage(*p)).collect();
+                            self.frame_velocity.measure(now_time,&points)
+                        }else{self.frame_velocity.reset();None};
                         for &pos in &contact.samples {
                             if on_canvas(pos) {
                                 let point = to_stage(pos);
-                                self.append_freehand_sample(point, previous, pressure, stabilization);
+                                let pen=if vector{None}else{
+                                    let mut input=if live_pressure.is_some(){
+                                        #[cfg(windows)]
+                                        let pose=self.native_pen.wintab_test.pose_for(pos);
+                                        #[cfg(not(windows))]
+                                        let pose:Option<project::PenPose>=None;
+                                        pose.and_then(|pose|pose.document_axes(sin_r,cos_r,fh,fv)).unwrap_or_default()
+                                    }else{
+                                        self.stylus_tracker.pose_for(pos,pixels_per_point)
+                                            .and_then(|pose|pose.document_axes(sin_r,cos_r,fh,fv)).unwrap_or_default()
+                                    };
+                                    input.speed_px_s=speed;
+                                    input.normalized()
+                                };
+                                self.append_freehand_sample(point, previous, pressure, stabilization,pen);
                                 previous = Some(point);
                             }
                         }
-                    }
+                    }else{self.frame_velocity.reset();}
                     if contact.finished {
                         let endpoint = contact.samples.last().copied()
                             .filter(|p| pressure > 0.001 && on_canvas(*p)).map(to_stage);
@@ -11673,7 +12941,7 @@ impl eframe::App for StickApp {
                             if pointer_pressed {
                                 let vector_pivot=self.project.layers.get(self.active_layer_idx)
                                     .and_then(|layer| {
-                                        let frame=self.project.evaluate_layer_at_frame(layer,self.current_frame);
+                                        let frame=self.project.layer_frame_view(layer,self.current_frame);
                                         let pts:Vec<_>=self.selected_vector_nodes.iter().filter_map(|&(si,pi)|
                                             frame.strokes.get(si)?.points.get(pi)).collect();
                                         (!pts.is_empty()).then(|| {
@@ -11696,7 +12964,7 @@ impl eframe::App for StickApp {
                                 self.vector_axis_drag=None;
                                 let picked=self.project.layers.get(self.active_layer_idx)
                                     .and_then(|layer| {
-                                        let frame=self.project.evaluate_layer_at_frame(
+                                        let frame=self.project.layer_frame_view(
                                             layer,self.current_frame);
                                         selection_tools::nearest_vector_node(
                                             &frame.strokes,stage_pos,(18.0/scale).max(3.0))
@@ -11845,7 +13113,7 @@ impl eframe::App for StickApp {
                                 self.selection_rect_start = None;
                                 self.selection_rect_current = None;
                                 if let Some(layer) = self.project.layers.get(self.active_layer_idx) {
-                                    let frame = self.project.evaluate_layer_at_frame(layer, self.current_frame);
+                                    let frame = self.project.layer_frame_view(layer, self.current_frame);
                                     self.selected_text_item_index = frame.text_items.iter()
                                         .enumerate().rev()
                                         .find(|(_, text)| selection_tools::text_hit_test(text,stage_pos))
@@ -11918,25 +13186,14 @@ impl eframe::App for StickApp {
                             let (w,h)=(self.project.width,self.project.height);
                             if stage_pos.x>=0.0 && stage_pos.y>=0.0
                                 && stage_pos.x<w as f32 && stage_pos.y<h as f32 {
-                                if let Some(mut mask)=pixel_selection::PixelSelection::empty(w,h) {
-                                    let pix=exporter::render_frame_pixmap(&self.project,self.current_frame,
-                                        self.project.background_transparent,self.project.background_color);
-                                    let seed=(stage_pos.x.floor() as u32,stage_pos.y.floor() as u32);
-                                    // The fringe reconstruction uses the visible composite only
-                                    // when painting on the topmost opaque, unmodified layer.
-                                    // On lower/transparent layers, use coverage-only clipping
-                                    // so unrelated artwork is never baked into a lower layer.
-                                    let correct_composite=self.project.layers.get(self.active_layer_idx)
-                                        .is_some_and(|layer|layer.visible && layer.opacity>=0.999
-                                            && layer.effect==LayerEffectPreset::None)
-                                        && !self.project.layers.iter().take(self.active_layer_idx)
-                                            .any(|l|l.visible && l.opacity>0.0 && !l.is_guide);
-                                    if mask.select_smart_color(pix.data(),seed,self.smart_selection_tolerance,correct_composite) {
+                                match self.wand_color_selection((stage_pos.x.floor() as u32,stage_pos.y.floor() as u32)){
+                                    Ok(mask)=>{
                                         self.clear_cel_selection();
                                         self.pixel_selection=Some(mask);
                                         self.pixel_selection_context=Some(self.selection_context());
                                         self.refresh_pixel_selection_preview(ctx);
                                     }
+                                    Err(e)=>self.status_message=e,
                                 }
                             }
                         }
@@ -11993,7 +13250,7 @@ impl eframe::App for StickApp {
                         let extend=ctx.input(|i|i.modifiers.shift);
                         if !extend {self.selected_vector_nodes.clear();}
                         if let Some(layer)=self.project.layers.get(self.active_layer_idx){
-                            let frame=self.project.evaluate_layer_at_frame(layer,self.current_frame);
+                            let frame=self.project.layer_frame_view(layer,self.current_frame);
                             for (si,stroke) in frame.strokes.iter().enumerate(){
                                 if !stroke.is_vector {continue;}
                                 for (pi,p) in stroke.points.iter().enumerate(){
@@ -12025,7 +13282,7 @@ impl eframe::App for StickApp {
                             rect.left_top(),rect.right_top(),rect.right_bottom(),rect.left_bottom()
                         ];
                         if let Some(layer) = self.project.layers.get(self.active_layer_idx) {
-                            let frame = self.project.evaluate_layer_at_frame(layer, self.current_frame);
+                            let frame = self.project.layer_frame_view(layer, self.current_frame);
                             self.selected_stroke_indices = frame.strokes.iter().enumerate()
                                 .filter_map(|(idx, s)| selection_tools::stroke_intersects_marquee(s, rect).then_some(idx))
                                 .collect();
@@ -12049,7 +13306,7 @@ impl eframe::App for StickApp {
                 } else if self.lasso_points.len() >= 3 {
                     self.last_selection_polygon=self.lasso_points.clone();
                     if let Some(layer) = self.project.layers.get(self.active_layer_idx) {
-                        let frame = self.project.evaluate_layer_at_frame(layer, self.current_frame);
+                        let frame = self.project.layer_frame_view(layer, self.current_frame);
                         self.selected_stroke_indices = frame.strokes.iter().enumerate()
                             .filter_map(|(idx, s)| selection_tools::stroke_inside_lasso(s, &self.lasso_points).then_some(idx))
                             .collect();
@@ -12062,7 +13319,6 @@ impl eframe::App for StickApp {
                 self.stabilized_cursor = None;
                 if let (Some(p0), Some(p1)) = (self.shape_drag_start.take(), self.shape_drag_current.take()) {
                     if p0.distance(p1) > 3.0 {
-                        self.save_undo_state();
                         let mut shape = build_geometric_stroke(self.selected_shape_kind, p0, p1, self.brush_color, self.shape_outline_size);
                         shape.opacity = self.shape_opacity;
                         shape.is_vector = self.shape_vector_outline;
@@ -12110,7 +13366,7 @@ impl eframe::App for StickApp {
                         if !layer.visible || layer.is_guide { continue; }
                         let layer_opacity = layer.opacity.clamp(0.0, 1.0);
                         if layer_opacity <= 0.0 { continue; }
-                        let ghost_data = self.project.evaluate_layer_at_frame(layer, ghost.frame);
+                        let ghost_data = self.project.layer_frame_view(layer, ghost.frame);
                         for stroke in &ghost_data.strokes {
                             draw_stroke_pro(
                                 &painter, stroke, Some(tint), layer_opacity,
@@ -12146,6 +13402,29 @@ impl eframe::App for StickApp {
                 .saturating_mul(u64::from(self.project.height.max(1))).saturating_mul(4);
             let preview_slots = ((64 * 1024 * 1024u64) / preview_bytes.max(1)).min(8) as usize;
             let mut used_layer_previews = Vec::new();
+            let mut used_large_previews=Vec::new();
+            let mut large_preview_bytes=0u64;
+            let mut used_dense_viewport=false;
+            let large_size=[self.project.width,self.project.height];
+            let viewport_region=snapped_viewport(paper_clip,large_size,&to_stage);
+            // Replacement-aware preview is drawn at the active layer's normal
+            // stack position, never over its original pixels.
+            let displacement_texture=if let Some(stroke)=self.current_stroke.as_ref(){
+                if let Some(settings)=custom_brush::displacement_for_stroke(stroke){
+                    let context=self.selection_context();
+                    if matches!(self.symmetry_mode,SymmetryMode::Off)&&self.editing_symbol_name.is_none()&&
+                        !self.is_active_layer_locked()&&(self.pixel_selection.is_none()||self.pixel_selection_context==Some(context)){
+                        self.project.layers.get(self.active_layer_idx).and_then(|layer|{
+                            if !layer.visible||layer.is_guide||layer.is_pose_rig||layer.background.is_some()||layer.effect!=LayerEffectPreset::None{return None;}
+                            let frame=layer.keyframes.get(&self.current_frame)?;
+                            if !frame.media_items.is_empty()||!frame.text_items.is_empty()||!frame.symbol_instances.is_empty()||
+                                frame.motion_tween||frame.tween_mode!=crate::project::TweenMode::None{return None;}
+                            self.displacement_preview_cache.display(ctx,(self.active_layer_idx,self.current_frame),&frame.strokes,stroke,
+                                self.project.width,self.project.height,self.pixel_selection.as_ref(),settings)
+                        })
+                    }else{self.displacement_preview_cache.clear();None}
+                }else{self.displacement_preview_cache.clear();None}
+            }else{self.displacement_preview_cache.clear();None};
             for (layer_index,layer) in self.project.layers.iter().enumerate().rev() {
                 if layer.is_perspective_guide() {continue;}
                 if layer.is_pose_rig {
@@ -12163,7 +13442,66 @@ impl eframe::App for StickApp {
                     // Export applies layer opacity once after painting its artwork.
                     // Match that group-opacity behavior on the canvas too.
                     let mut group_preview = false;
-                    if !layer.is_guide && l_op < 1.0 && used_layer_previews.len() < preview_slots
+                    if let Some(display)=displacement_texture.as_ref().filter(|_|layer_index==self.active_layer_idx){
+                        group_preview=true;
+                        match display{
+                        raster_patch::DisplacementDisplay::Chunks(tiles)=>{
+                            paint_large_layer_preview(tiles,&paper_painter,l_op,&to_screen);
+                        }
+                        raster_patch::DisplacementDisplay::Dense(texture)=>{
+                        let mut mesh=egui::Mesh::with_texture(texture.id());
+                        let tint=egui::Color32::from_white_alpha((l_op*255.).round() as u8);
+                        for (x,y,u,v) in [(0.,0.,0.,0.),(stage_w,0.,1.,0.),(stage_w,stage_h,1.,1.),(0.,stage_h,0.,1.)]{
+                            mesh.vertices.push(egui::epaint::Vertex{pos:to_screen(egui::pos2(x,y)),uv:egui::pos2(u,v),color:tint});
+                        }
+                        mesh.indices.extend_from_slice(&[0,1,2,0,2,3]);
+                        paper_painter.add(egui::Shape::mesh(mesh));
+                        }
+                        }
+                    }
+                    // Larger canvases cannot use the old full-size texture
+                    // path. Composite eligible sparse groups into bounded
+                    // padded chunks at the original stack position.
+                    if !group_preview&&!layer.is_guide&&l_op.is_finite()&&l_op<1.&&
+                        (self.project.width>4096||self.project.height>4096)&&
+                        self.project.width<=8192&&self.project.height<=8192&&
+                        used_large_previews.len()+usize::from(used_dense_viewport)<4&&large_preview_bytes<LARGE_LAYER_PREVIEW_BYTES&&
+                        raster_group_preview_eligible(layer,&fd)&&!fd.strokes.is_empty(){
+                        let cached_dense=self.dense_viewport_preview_cache.as_ref().is_some_and(|e|
+                            e.layer==layer_index&&e.size==large_size&&e.data==*fd);
+                        if !cached_dense{
+                        if let Some(entry)=large_layer_preview(&mut self.large_layer_preview_cache,layer_index,
+                            [self.project.width,self.project.height],&fd,ctx,
+                            LARGE_LAYER_PREVIEW_BYTES-large_preview_bytes){
+                            large_preview_bytes+=entry.bytes;
+                            used_large_previews.push(layer_index);
+                            group_preview=true;
+                            paint_large_layer_preview(&entry.tiles,&paper_painter,l_op,&to_screen);
+                        }
+                        }
+                        if !group_preview&&!used_dense_viewport{
+                            if let Some(region)=viewport_region{
+                                if let Some(entry)=dense_viewport_preview(&mut self.dense_viewport_preview_cache,
+                                    layer_index,large_size,&fd,region,ctx,LARGE_LAYER_PREVIEW_BYTES-large_preview_bytes){
+                                    large_preview_bytes+=entry.bytes;
+                                    used_dense_viewport=true;group_preview=true;
+                                    paint_large_layer_preview(&entry.tiles,&paper_painter,l_op,&to_screen);
+                                }
+                            }
+                            // When native viewport coverage exceeds the
+                            // texture budget, preserve group opacity with
+                            // a bounded full-layer overview instead.
+                            if !group_preview{
+                                if let Some(entry)=dense_overview_preview(&mut self.dense_viewport_preview_cache,
+                                    layer_index,large_size,&fd,ctx,LARGE_LAYER_PREVIEW_BYTES-large_preview_bytes){
+                                    large_preview_bytes+=entry.bytes;
+                                    used_dense_viewport=true;group_preview=true;
+                                    paint_dense_overview(entry,&paper_painter,l_op,&to_screen);
+                                }
+                            }
+                        }
+                    }
+                    if !group_preview && !layer.is_guide && l_op < 1.0 && used_layer_previews.len() < preview_slots
                         && self.project.width <= 4096 && self.project.height <= 4096
                         && (layer.background.is_some() || !(fd.media_items.is_empty() && fd.strokes.is_empty()
                             && fd.text_items.is_empty() && fd.symbol_instances.is_empty())) {
@@ -12304,6 +13642,8 @@ impl eframe::App for StickApp {
                 }
             }
             self.layer_preview_cache.retain(|index,_| used_layer_previews.contains(index));
+            self.large_layer_preview_cache.retain(|index,_|used_large_previews.contains(index));
+            if !used_dense_viewport{self.dense_viewport_preview_cache=None;}
 
             if let Some((layer_index,media_index))=canvas_media_select {
                 self.active_layer_idx=layer_index;
@@ -12348,7 +13688,7 @@ impl eframe::App for StickApp {
             }
             if let Some(idx) = self.selected_text_item_index {
                 if let Some(layer) = self.project.layers.get(self.active_layer_idx) {
-                    let frame = self.project.evaluate_layer_at_frame(layer, self.current_frame);
+                    let frame = self.project.layer_frame_view(layer, self.current_frame);
                     if let Some(txt) = frame.text_items.get(idx) {
                         let corners=selection_tools::text_corners(txt);
                         painter.add(egui::Shape::closed_line(
@@ -12406,7 +13746,7 @@ impl eframe::App for StickApp {
             if self.active_tool_ui == ActiveToolUI::VectorDirectSelect
                 && !self.selected_vector_nodes.is_empty() {
                 if let Some(layer)=self.project.layers.get(self.active_layer_idx){
-                    let frame=self.project.evaluate_layer_at_frame(layer,self.current_frame);
+                    let frame=self.project.layer_frame_view(layer,self.current_frame);
                     let pts:Vec<_>=self.selected_vector_nodes.iter().filter_map(|&(si,pi)|
                         frame.strokes.get(si)?.points.get(pi)).collect();
                     if !pts.is_empty(){
@@ -12429,7 +13769,7 @@ impl eframe::App for StickApp {
             if self.active_tool_ui == ActiveToolUI::VectorDirectSelect {
                 if let Some(layer) = self.project.layers.get(self.active_layer_idx) {
                     if layer.visible {
-                        let frame = self.project.evaluate_layer_at_frame(layer, self.current_frame);
+                        let frame = self.project.layer_frame_view(layer, self.current_frame);
                         let mut nodes_drawn = 0usize;
                         for (stroke_index, stroke) in frame.strokes.iter().enumerate() {
                             if !stroke.is_vector { continue; }
@@ -12458,7 +13798,31 @@ impl eframe::App for StickApp {
                 }
             }
             if let Some(stroke) = &self.current_stroke {
-                for (slot,preview) in self.symmetry_strokes(stroke.clone()).into_iter().enumerate() {
+                let previews=self.symmetry_strokes(stroke.clone());
+                // The initial wet preview is deliberately bounded to a
+                // single ordinary layer stroke. Symmetry continues to use
+                // the dry preview until sequential wet replay is supported.
+                let wet_context=self.wet_session_context();
+                let wet_preview=if previews.len()==1&&stroke.points.len()<=256&&
+                    self.editing_symbol_name.is_none()&&custom_brush::wet_mix_for_stroke(stroke)&&custom_brush::displacement_for_stroke(stroke).is_none(){
+                    self.project.layers.get(self.active_layer_idx).and_then(|layer|{
+                        if layer.background.is_some()||layer.effect!=crate::project::LayerEffectPreset::None{return None;}
+                        let frame=self.project.layer_frame_view(layer,self.current_frame);
+                        if !frame.media_items.is_empty()||!frame.text_items.is_empty()||!frame.symbol_instances.is_empty(){return None;}
+                        custom_brush::wet_mix_session_preview(&mut self.wet_preview_cache,&self.wet_session,wet_context,&previews[0],&frame.strokes,self.project.width,self.project.height)
+                    })
+                }else{None};
+                if let Some((mut pix,origin))=wet_preview{
+                    let size=(pix.width(),pix.height());
+                    let visible=self.pixel_selection.as_ref().is_none_or(|mask|
+                        mask.clip_brush_crop(pix.data_mut(),origin,size));
+                    if visible{raster_patch::preview_pixmap(&painter,&pix,origin,8,&to_screen);}
+                }else{
+                self.wet_preview_cache.clear();
+                // A dry foreground preview would falsely show paint for
+                // pure smudge when the wet preview budget is exceeded.
+                if !custom_brush::pure_smudge_for_stroke(stroke)&&custom_brush::displacement_for_stroke(stroke).is_none(){
+                for (slot,preview) in previews.into_iter().enumerate() {
                     if let Some(mask)=self.pixel_selection.as_ref() {
                         raster_patch::preview_clipped(&painter,&preview,self.project.width,self.project.height,mask,slot,&to_screen);
                         continue;
@@ -12473,7 +13837,9 @@ impl eframe::App for StickApp {
                         draw_stroke_pro(&painter, &preview, None, 1.0, scale, 0.0, 0.0, &to_screen);
                     }
                 }
-            }
+                }
+                }
+            }else{self.wet_preview_cache.clear();}
             if let (Some(p0), Some(p1)) = (self.shape_drag_start, self.shape_drag_current) {
                 let mut shape = build_geometric_stroke(self.selected_shape_kind, p0, p1, self.brush_color, self.shape_outline_size);
                 shape.opacity = self.shape_opacity;
@@ -12722,6 +14088,20 @@ impl eframe::App for StickApp {
             }
         }
 
+        if let Some(mut studio)=self.brush_studio.take(){
+            let (save,close)=studio.show(ctx,lang);
+            if save{
+                match custom_brush::save_studio_copy(&studio.edited,&studio.resources,&self.custom_brushes){
+                    Ok(meta)=>{
+                        self.active_custom_brush=Some(meta.id.clone());self.active_krita_brush=KritaBrushPreset::GPenInk;
+                        self.brush_size=meta.default_size.clamp(1.0,120.0);self.brush_opacity=meta.opacity;
+                        self.custom_brushes.push(meta);self.brush_import_message=tr(lang,"Studio copy saved.","تم حفظ نسخة الفرشة.").to_owned();
+                    }
+                    Err(err)=>{self.brush_import_message=err;self.brush_studio=Some(studio);}
+                }
+            }else if !close{self.brush_studio=Some(studio);}
+        }
+
         // Relay all document mutations after each UI frame, including erasing,
         // layer operations, frame/keyframe changes, fills, text and transform.
         if let Some(session) = &self.online_session {
@@ -12775,6 +14155,248 @@ mod tool_discovery_tests {
     use super::*;
 
     #[test]
+    fn large_mixed_reference_wand_and_bucket_keep_vector_editable(){
+        let mut app=StickApp::new(&egui::Context::default());
+        app.project=AniProject::default();
+        app.project.width=4097;app.project.height=4097;
+        app.project.background_transparent=true;app.current_frame=1;app.active_layer_idx=0;
+        let mut top=app.project.layers[0].clone();top.keyframes.get_mut(&1).unwrap().strokes.clear();
+        let mut lower=top.clone();lower.locked=true;lower.is_reference=true;
+        let mut p=tiny_skia::Pixmap::new(2,2).unwrap();p.fill(tiny_skia::Color::from_rgba8(255,0,0,255));
+        let patch=raster_patch::from_pixmap_tiled(&p,(127,255)).unwrap();
+        let mut vector=patch.clone();vector.brush_texture_id=None;vector.is_vector=true;
+        vector.color=[0,0,255,255];vector.base_width=6.;
+        vector.points=vec![StrokePoint{x:150.,y:254.,pressure:1.,pen:None},StrokePoint{x:150.,y:262.,pressure:1.,pen:None}];
+        lower.keyframes.get_mut(&1).unwrap().strokes.extend([patch,vector]);
+        app.project.layers=vec![top,lower];
+        let before=app.project.layers[1].keyframes.clone();
+        assert!(app.sparse_color_reference(ColorReferenceSource::Marked).is_err());
+        app.wand_reference_source=ColorReferenceSource::Marked;
+        assert!(app.wand_color_selection((150,258)).unwrap().contains(150,258));
+        app.bucket_reference_only=true;app.brush_color=[0,255,0,255];
+        app.raster_bucket_fill(egui::pos2(150.,258.));
+        let target=app.sparse_color_reference(ColorReferenceSource::Current).unwrap();
+        assert_eq!(target.pixel_xy(150,258),Some([0,255,0,255]));
+        assert_eq!(target.pixel_xy(127,255),Some([0;4]));
+        assert!(app.project.layers[1].keyframes==before);
+        assert!(app.project.layers[1].keyframes[&1].strokes[1].is_vector);
+    }
+
+    #[test]
+    fn large_banded_reference_accepts_opaque_background_without_editing_reference(){
+        let mut app=StickApp::new(&egui::Context::default());
+        app.project=AniProject::default();
+        app.project.width=4097;app.project.height=4097;app.project.background_transparent=false;
+        app.project.background_color=[20,40,80,255];
+        app.current_frame=1;app.active_layer_idx=0;
+        let mut top=app.project.layers[0].clone();top.keyframes.get_mut(&1).unwrap().strokes.clear();
+        let mut lower=top.clone();lower.locked=true;lower.is_reference=true;
+        let mut p=tiny_skia::Pixmap::new(2,2).unwrap();p.fill(tiny_skia::Color::from_rgba8(255,0,0,255));
+        lower.keyframes.get_mut(&1).unwrap().strokes.push(raster_patch::from_pixmap_tiled(&p,(127,255)).unwrap());
+        app.project.layers=vec![top,lower];
+        let before=app.project.layers[1].keyframes.clone();
+        assert!(app.sparse_color_reference(ColorReferenceSource::Marked).is_err());
+        app.wand_reference_source=ColorReferenceSource::Marked;
+        assert_eq!(app.wand_color_selection((127,255)).unwrap().count(),4);
+        app.bucket_reference_only=true;app.brush_color=[0,255,0,255];
+        app.raster_bucket_fill(egui::pos2(127.,255.));
+        assert!(!app.project.layers[0].keyframes[&1].strokes.is_empty());
+        assert!(app.project.layers[1].keyframes==before);
+        let mut reference=app.banded_color_reference(ColorReferenceSource::Current).unwrap();
+        let row=reference.render_rows(255,256).unwrap();
+        assert_eq!(&row.data()[127*4..128*4],&[0,255,0,255]);
+    }
+
+    #[test]
+    fn reference_sampling_modes_preserve_stack_and_fill_only_active_layer(){
+        let mut app=StickApp::new(&egui::Context::default());
+        app.project=AniProject::default();
+        app.project.width=256;app.project.height=256;app.project.background_transparent=true;
+        app.current_frame=1;app.active_layer_idx=0;
+        let mut top=app.project.layers[0].clone();
+        top.keyframes.get_mut(&1).unwrap().strokes.clear();
+        let mut lower=top.clone();lower.is_reference=true;lower.locked=true;
+        let mut dot=tiny_skia::Pixmap::new(2,1).unwrap();
+        dot.fill(tiny_skia::Color::from_rgba8(255,0,0,255));
+        lower.keyframes.get_mut(&1).unwrap().strokes.push(raster_patch::from_pixmap_tiled(&dot,(127,128)).unwrap());
+        let mut upper=lower.clone();upper.opacity=0.5;
+        upper.keyframes.get_mut(&1).unwrap().strokes.clear();
+        dot.fill(tiny_skia::Color::from_rgba8(0,0,255,255));
+        upper.keyframes.get_mut(&1).unwrap().strokes.push(raster_patch::from_pixmap_tiled(&dot,(127,128)).unwrap());
+        let mut hidden=lower.clone();hidden.visible=false;
+        let mut guide=lower.clone();guide.is_guide=true;
+        app.project.layers=vec![top,upper,lower,hidden,guide];
+        let dense=app.dense_color_reference(ColorReferenceSource::Marked).unwrap();
+        let sparse=app.sparse_color_reference(ColorReferenceSource::Marked).unwrap();
+        assert_eq!(dense.data(),sparse.to_pixmap().unwrap().data());
+        assert_eq!(dense.data(),app.dense_color_reference(ColorReferenceSource::Visible).unwrap().data());
+        assert_eq!(sparse.pixel_xy(127,128).unwrap()[3],255);
+        assert!(sparse.pixel_xy(127,128).unwrap()[2]>0);
+        assert!(app.dense_color_reference(ColorReferenceSource::Current).unwrap().data().iter().all(|&v|v==0));
+        app.wand_reference_source=ColorReferenceSource::Marked;
+        assert_eq!(app.wand_color_selection((127,128)).unwrap().count(),2);
+        let before:Vec<_>=app.project.layers.iter().skip(1).map(|l|l.keyframes.clone()).collect();
+        app.bucket_reference_only=true;app.brush_color=[0,255,0,255];
+        app.raster_bucket_fill(egui::pos2(127.,128.));
+        assert!(!app.project.layers[0].keyframes[&1].strokes.is_empty());
+        for (layer,history) in app.project.layers.iter().skip(1).zip(&before){assert!(&layer.keyframes==history);}
+        app.project.width=7680;app.project.height=4320;
+        app.project.layers[0].keyframes.get_mut(&1).unwrap().strokes.clear();
+        assert_eq!(app.wand_color_selection((127,128)).unwrap().count(),2);
+        app.raster_bucket_fill(egui::pos2(127.,128.));
+        let target=app.sparse_color_reference(ColorReferenceSource::Current).unwrap();
+        assert_eq!(target.pixel_xy(127,128),Some([0,255,0,255]));
+        assert_eq!(target.pixel_xy(129,128),Some([0;4]));
+        for (layer,history) in app.project.layers.iter().skip(1).zip(&before){assert!(&layer.keyframes==history);}
+        for layer in &mut app.project.layers{layer.is_reference=false;}
+        assert!(app.wand_color_selection((127,128)).is_err());
+    }
+
+    #[test]
+    fn dense_overview_cache_transitions_and_budget(){
+        let size=[7680,4320];
+        assert_eq!(overview_dimensions(size,16*1024*1024),Some([1920,1080]));
+        assert_eq!(overview_dimensions(size,3*1024*1024),Some([960,540]));
+        assert!(overview_dimensions(size,1).is_none());
+        let ctx=egui::Context::default();
+        let mut p=tiny_skia::Pixmap::new(600,600).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(90,130,210,180));
+        let mut data=FrameData::default();
+        data.strokes.push(raster_patch::from_pixmap_tiled(&p,(260,270)).unwrap());
+        let mut cache=None;
+        let budget=3*1024*1024;
+        let first=dense_overview_preview(&mut cache,0,size,&data,&ctx,budget).unwrap();
+        let id=first.overview.as_ref().unwrap().1.clone();
+        assert_eq!(dense_overview_preview(&mut cache,0,size,&data,&ctx,budget).unwrap().overview.as_ref().unwrap().1.id(),id.id());
+        assert!(dense_overview_preview(&mut cache,0,size,&data,&ctx,1).is_none());
+        assert_eq!(cache.as_ref().unwrap().overview.as_ref().unwrap().1.id(),id.id());
+        let native=dense_viewport_preview(&mut cache,0,size,&data,(256,256,768,768),&ctx,budget).unwrap();
+        assert!(native.overview.is_none());assert_eq!(native.tiles.len(),4);
+        let overview=dense_overview_preview(&mut cache,0,size,&data,&ctx,budget).unwrap();
+        assert!(overview.tiles.is_empty());
+        assert_ne!(overview.overview.as_ref().unwrap().1.id(),id.id());
+    }
+
+    #[test]
+    fn dense_viewport_snapping_and_pan_reuses_overlap(){
+        let size=[7680,4320];
+        let rect=egui::Rect::from_min_max(egui::pos2(260.,270.),egui::pos2(700.,710.));
+        let region=snapped_viewport(rect,size,&|p|p).unwrap();
+        assert_eq!(region,(256,256,768,768));
+        let flipped=snapped_viewport(rect,size,&|p|egui::pos2(7680.-p.x,p.y)).unwrap();
+        assert_eq!(flipped,(6912,256,7424,768));
+        assert!(snapped_viewport(egui::Rect::from_min_max(egui::pos2(0.,0.),egui::pos2(7680.,4320.)),size,&|p|p).is_none());
+        let ctx=egui::Context::default();
+        let mut p=tiny_skia::Pixmap::new(600,600).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(90,130,210,180));
+        let mut data=FrameData::default();
+        data.strokes.push(raster_patch::from_pixmap_tiled(&p,(260,270)).unwrap());
+        let mut cache=None;
+        let first=dense_viewport_preview(&mut cache,0,size,&data,region,&ctx,LARGE_LAYER_PREVIEW_BYTES).unwrap();
+        let id=first.tiles.iter().find(|t|t.core.0==512&&t.core.1==256).unwrap().texture.clone();
+        let next=dense_viewport_preview(&mut cache,0,size,&data,(512,256,1024,768),&ctx,LARGE_LAYER_PREVIEW_BYTES).unwrap();
+        assert_eq!(next.tiles.iter().find(|t|t.core.0==512&&t.core.1==256).unwrap().texture.id(),id.id());
+        assert!(dense_viewport_preview(&mut cache,0,size,&data,(512,256,1024,768),&ctx,1).is_none());
+        // Reject a changed viewport too, retaining the complete old cache.
+        assert!(dense_viewport_preview(&mut cache,0,size,&data,(768,256,1280,768),&ctx,1).is_none());
+        assert_eq!(cache.as_ref().unwrap().region,(512,256,1024,768));
+        assert_eq!(cache.as_ref().unwrap().tiles.iter().find(|t|t.core.0==512&&t.core.1==256).unwrap().texture.id(),id.id());
+        data.strokes[0].opacity=0.5;
+        let changed=dense_viewport_preview(&mut cache,0,size,&data,(512,256,1024,768),&ctx,LARGE_LAYER_PREVIEW_BYTES).unwrap();
+        assert_ne!(changed.tiles.iter().find(|t|t.core.0==512&&t.core.1==256).unwrap().texture.id(),id.id());
+    }
+
+    #[test]
+    fn large_layer_cache_reuses_exact_content_and_respects_remaining_budget(){
+        let ctx=egui::Context::default();
+        let mut p=tiny_skia::Pixmap::new(2,2).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(20,70,140,180));
+        let mut data=FrameData::default();
+        data.strokes.push(raster_patch::from_pixmap_tiled(&p,(254,254)).unwrap());
+        let mut cache=HashMap::new();
+        let size=[7680,4320];
+        let entry=large_layer_preview(&mut cache,0,size,&data,&ctx,LARGE_LAYER_PREVIEW_BYTES).unwrap();
+        let bytes=entry.bytes;
+        assert_eq!(entry.tiles.len(),4);
+        let first=entry.tiles[0].texture.clone();
+        assert_eq!(large_layer_preview(&mut cache,0,size,&data,&ctx,bytes).unwrap().tiles[0].texture.id(),first.id());
+        assert!(large_layer_preview(&mut cache,0,size,&data,&ctx,bytes-1).is_none());
+        data.strokes.push(raster_patch::from_pixmap_tiled(&p,(7678,4318)).unwrap());
+        let updated=large_layer_preview(&mut cache,0,size,&data,&ctx,LARGE_LAYER_PREVIEW_BYTES).unwrap();
+        assert_eq!(updated.tiles[0].texture.id(),first.id());
+        assert_eq!(updated.tiles.len(),5);
+        let retained=updated.tiles[0].texture.clone();
+        assert!(updated.raster.resident_bytes()<=16*1024*1024);
+        data.strokes.push(raster_patch::from_pixmap_tiled(&p,(255,255)).unwrap());
+        let edge=large_layer_preview(&mut cache,0,size,&data,&ctx,LARGE_LAYER_PREVIEW_BYTES).unwrap();
+        assert_eq!(edge.tiles[0].texture.id(),retained.id());
+        data.strokes[0].points[0].x+=0.5;
+        assert!(large_layer_preview(&mut cache,0,size,&data,&ctx,LARGE_LAYER_PREVIEW_BYTES).is_none());
+        assert_eq!(cache[&0].tiles[0].texture.id(),retained.id());
+        data.strokes[0].points[0].x-=0.5;
+        data.strokes.truncate(1);
+        let rebuilt=large_layer_preview(&mut cache,0,size,&data,&ctx,LARGE_LAYER_PREVIEW_BYTES).unwrap();
+        assert_ne!(rebuilt.tiles[0].texture.id(),retained.id());
+        assert_eq!(rebuilt.tiles.len(),4);
+    }
+
+
+    #[test]
+    fn raster_group_preview_reuses_append_and_invalidates_changed_context(){
+        let ctx=egui::Context::default();
+        let mut project=AniProject::default();
+        project.width=300;project.height=260;
+        let mut layer=project.layers[0].clone();layer.opacity=0.6;
+        let mut p=tiny_skia::Pixmap::new(8,8).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(120,50,200,180));
+        let first=raster_patch::from_pixmap_tiled(&p,(10,10)).unwrap();
+        let second=raster_patch::from_pixmap_tiled(&p,(140,140)).unwrap();
+        let mut fd=FrameData::default();fd.strokes.push(first.clone());
+        let mut cache=HashMap::new();
+        let original=composited_layer_preview(&mut cache,&project,&layer,0,1,&fd,&ctx).unwrap();
+        assert!(cache[&0].raster.is_some());
+        assert_eq!(composited_layer_preview(&mut cache,&project,&layer,0,1,&fd,&ctx).unwrap().id(),original.id());
+        fd.strokes.push(second.clone());
+        assert_eq!(composited_layer_preview(&mut cache,&project,&layer,0,1,&fd,&ctx).unwrap().id(),original.id());
+        assert_eq!(cache[&0].data,fd);
+        // Frame identity may change without requiring a redraw if the
+        // actual visible content is identical.
+        assert_eq!(composited_layer_preview(&mut cache,&project,&layer,0,2,&fd,&ctx).unwrap().id(),original.id());
+        fd.strokes.swap(0,1);
+        let reordered=composited_layer_preview(&mut cache,&project,&layer,0,2,&fd,&ctx).unwrap();
+        assert_ne!(reordered.id(),original.id());
+        fd.strokes.truncate(1);
+        let removed=composited_layer_preview(&mut cache,&project,&layer,0,2,&fd,&ctx).unwrap();
+        assert_ne!(removed.id(),reordered.id());
+        fd.strokes[0].opacity=0.3;
+        let edited=composited_layer_preview(&mut cache,&project,&layer,0,2,&fd,&ctx).unwrap();
+        assert_ne!(edited.id(),removed.id());
+        let other=composited_layer_preview(&mut cache,&project,&layer,1,2,&fd,&ctx).unwrap();
+        assert_ne!(other.id(),edited.id());
+        layer.background=Some([255,255,255,255]);
+        let background=composited_layer_preview(&mut cache,&project,&layer,0,2,&fd,&ctx).unwrap();
+        assert_ne!(background.id(),edited.id());
+        assert!(cache[&0].raster.is_none());
+        layer.background=None;layer.effect=LayerEffectPreset::Monochrome;
+        let effect=composited_layer_preview(&mut cache,&project,&layer,0,2,&fd,&ctx).unwrap();
+        assert_ne!(effect.id(),background.id());
+        assert!(cache[&0].raster.is_none());
+        layer.effect=LayerEffectPreset::None;
+        fd.strokes[0].points[0].x+=0.5;
+        let transformed=composited_layer_preview(&mut cache,&project,&layer,0,2,&fd,&ctx).unwrap();
+        assert_ne!(transformed.id(),effect.id());
+        assert!(cache[&0].raster.is_none());
+        fd.strokes=vec![first];
+        let restored=composited_layer_preview(&mut cache,&project,&layer,0,2,&fd,&ctx).unwrap();
+        assert!(cache[&0].raster.is_some());
+        project.width=320;
+        let resized=composited_layer_preview(&mut cache,&project,&layer,0,2,&fd,&ctx).unwrap();
+        assert_ne!(resized.id(),restored.id());
+        assert_eq!(cache[&0].size,[320,260]);
+    }
+
+
+    #[test]
     fn tool_cursor_hotspots_land_on_real_pointer() {
         let pointer=egui::pos2(300.0,200.0);
         let size=26.0;
@@ -12800,6 +14422,18 @@ mod tool_discovery_tests {
         assert_ne!(c.tool_select,c.flip_canvas_h_key);
     }
 
+    #[test]
+    fn wintab_persistent_opt_in_is_off_by_default_and_backward_compatible(){
+        let mut cfg=AppConfig::default();
+        assert!(!cfg.wintab_persistent_enabled);
+        cfg.wintab_persistent_enabled=true;
+        let mut saved=serde_json::to_value(&cfg).unwrap();
+        let restored:AppConfig=serde_json::from_value(saved.clone()).unwrap();
+        assert!(restored.wintab_persistent_enabled);
+        saved.as_object_mut().unwrap().remove("wintab_persistent_enabled");
+        let legacy:AppConfig=serde_json::from_value(saved).unwrap();
+        assert!(!legacy.wintab_persistent_enabled);
+    }
     #[test]
     fn extend_frame_shortcut_defaults_to_f3_and_preserves_custom_bindings() {
         let mut config = AppConfig::default();
@@ -13049,7 +14683,7 @@ mod tool_discovery_tests {
         let mut app=StickApp::new(&egui::Context::default());
         app.config.sound_effects_enabled=false;
         app.project.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(Stroke {
-            points:vec![StrokePoint{x:10.,y:20.,pressure:1.}],
+            points:vec![StrokePoint{pen:None,x:10.,y:20.,pressure:1.}],
             color:[1,2,3,255],fill_color:None,base_width:5.,is_vector:false,
             brush_preset:KritaBrushPreset::GPenInk,opacity:1.0,
             brush_texture_id:None,tip_shape:BrushTipShape::Round,
@@ -13091,6 +14725,84 @@ mod tool_discovery_tests {
         assert!(StickApp::set_image_layer_end(&mut layer,30,30));
         assert!(layer.keyframes.get(&31).is_some_and(|f|f.media_items.is_empty()));
         assert_eq!(StickApp::image_layer_range(&layer,50),Some((3,30)));
+    }
+
+    #[test]
+    fn moisture_history_budget_preserves_project_snapshots_in_both_stacks(){
+        let mut app=StickApp::new(&egui::Context::default());
+        for i in 0..6{
+            let mut snap=app.take_snapshot();
+            snap.timeline_length=i+1;
+            snap.moisture=Some(custom_brush::test_moisture_history_snapshot((0,1,1024,512)));
+            if i<4{app.undo_stack.push(snap);}else{app.redo_stack.push(snap);}
+        }
+        app.trim_moisture_history();
+        assert_eq!(app.undo_stack.len(),4);
+        assert_eq!(app.redo_stack.len(),2);
+        assert_eq!(app.undo_stack.iter().map(|s|s.timeline_length).collect::<Vec<_>>(),vec![1,2,3,4]);
+        assert_eq!(app.redo_stack.iter().map(|s|s.timeline_length).collect::<Vec<_>>(),vec![5,6]);
+        assert!(app.undo_stack[0].moisture.is_none()&&app.undo_stack[1].moisture.is_none());
+        assert!(app.undo_stack[2..].iter().chain(app.redo_stack.iter()).all(|s|s.moisture.is_some()));
+        let total=app.undo_stack.iter().chain(app.redo_stack.iter()).filter_map(|s|s.moisture.as_ref())
+            .map(|s|s.logical_payload_bytes()).sum::<u64>();
+        assert_eq!(total,8*1024*1024);
+    }
+    #[test]
+    fn moisture_history_undo_redo_restores_matching_frame(){
+        let mut app=StickApp::new(&egui::Context::default());
+        app.project.width=1024;app.project.height=512;
+        app.current_frame=1;app.active_layer_idx=0;
+        app.symmetry_mode=SymmetryMode::Off;
+        app.project.layers[0].visible=true;
+        app.project.layers[0].locked=false;
+        app.project.layers[0].is_guide=false;
+        app.project.layers[0].is_pose_rig=false;
+        app.project.layers[0].background=None;
+        app.project.layers[0].effect=LayerEffectPreset::None;
+        app.project.layers[0].keyframes.insert(1,FrameData::default());
+        let context=app.wet_session_context().unwrap();
+        app.wet_session.restore_history(Some(custom_brush::test_moisture_history_snapshot(context)),Some(context),Some(&[]));
+        assert!(app.take_snapshot().moisture.is_some());
+        app.save_undo_state();
+        app.wet_session.clear();
+        app.project.layers[0].keyframes.get_mut(&1).unwrap().label="later".into();
+        app.undo();
+        assert_eq!(app.project.layers[0].keyframes[&1].label,"");
+        assert!(app.take_snapshot().moisture.is_some());
+        app.redo();
+        assert_eq!(app.project.layers[0].keyframes[&1].label,"later");
+        assert!(app.take_snapshot().moisture.is_none());
+    }
+    #[test]
+    fn portable_moisture_opt_in_and_exact_frame_reopen(){
+        let mut app=StickApp::new(&egui::Context::default());
+        app.symmetry_mode=SymmetryMode::Off;
+        let mut project=AniProject::default();
+        project.width=128;project.height=128;project.total_frames=2;
+        let mut pix=tiny_skia::Pixmap::new(4,4).unwrap();
+        pix.fill(tiny_skia::Color::from_rgba8(100,50,20,255));
+        let mut layer=project.layers[0].clone();
+        layer.keyframes.insert(2,FrameData{strokes:vec![raster_patch::from_pixmap_tiled(&pix,(0,0)).unwrap()],..Default::default()});
+        project.layers.push(layer);
+        app.replace_document(project);
+        app.active_layer_idx=1;app.current_frame=2;
+        let context=app.wet_session_context().unwrap();
+        let history=&app.project.layers[1].keyframes[&2].strokes;
+        app.wet_session.restore_history(Some(custom_brush::test_moisture_history_snapshot(context)),Some(context),Some(history));
+        assert!(app.project_moisture_for_save().is_none());
+        app.save_project_moisture=true;
+        let archive=app.project_moisture_for_save().unwrap();
+        app.current_frame=1;
+        assert!(app.project_moisture_for_save().is_none());
+        app.replace_document(app.project.clone());
+        assert!(!app.save_project_moisture);
+        app.restore_project_moisture(Some(archive));
+        assert_eq!((app.active_layer_idx,app.current_frame),(1,2));
+        assert!(app.save_project_moisture);
+        assert!(app.project_moisture_for_save().is_some());
+        app.clear_portable_moisture_for_room();
+        assert!(!app.save_project_moisture);
+        assert!(app.project_moisture_for_save().is_none());
     }
 
     #[test]
@@ -13158,6 +14870,233 @@ mod tool_discovery_tests {
         app.set_perspective_visible(false);
         assert!(!app.perspective_visible());
         assert!(app.project.layers[idx].locked);
+    }
+
+    #[test]
+    fn timeline_interaction_ids_are_addressed_not_viewport_relative(){
+        let before=timeline_interaction_id(Some(2),45);
+        // Frame 45 may occupy a different allocation position after scroll.
+        let after=timeline_interaction_id(Some(2),45);
+        assert_eq!(before,after);
+        assert_ne!(before,timeline_interaction_id(Some(2),46));
+        assert_ne!(before,timeline_interaction_id(Some(3),45));
+        assert_ne!(before,timeline_interaction_id(None,45));
+    }
+
+    #[test]
+    fn project_history_budget_preserves_nearest_undo_and_redo(){
+        let mut app=StickApp::new(&egui::Context::default());
+        let baseline=history_project_bytes(&app.project);
+        let mut stroke=Stroke{points:vec![StrokePoint{x:1.,y:2.,pressure:1.,pen:None};1000],
+            color:[0,0,0,255],fill_color:None,base_width:2.,is_vector:false,
+            brush_preset:KritaBrushPreset::GPenInk,opacity:1.,brush_texture_id:None,tip_shape:BrushTipShape::Round};
+        stroke.brush_texture_id=Some("x".repeat(1024));
+        app.project.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(stroke);
+        assert!(history_project_bytes(&app.project)>=baseline+1000*std::mem::size_of::<StrokePoint>()+1024);
+        for i in 0..6{
+            let mut snap=app.take_snapshot();snap.timeline_length=i+1;
+            snap.estimated_project_bytes=HISTORY_PROJECT_BYTES/3;
+            if i<4{app.undo_stack.push(snap);}else{app.redo_stack.push(snap);}
+        }
+        app.trim_project_history();
+        assert_eq!(app.undo_stack.last().unwrap().timeline_length,4);
+        assert_eq!(app.redo_stack.last().unwrap().timeline_length,6);
+        assert!(app.undo_stack.iter().chain(app.redo_stack.iter()).map(|s|s.estimated_project_bytes).sum::<usize>()<=HISTORY_PROJECT_BYTES);
+        app.undo_stack.last_mut().unwrap().estimated_project_bytes=HISTORY_PROJECT_BYTES*2;
+        app.trim_project_history();
+        assert_eq!(app.undo_stack.len(),1);assert_eq!(app.redo_stack.len(),1);
+    }
+
+    fn history_perf_stroke(i: usize) -> Stroke {
+        Stroke {
+            points:(0..64).map(|p| StrokePoint {
+                x:(i%100) as f32*12.0+p as f32*0.25,
+                y:(i/100) as f32*14.0+(p as f32*0.3).sin(),
+                pressure:0.6,pen:None,
+            }).collect(),
+            color:[0,0,0,255],fill_color:None,base_width:3.0,
+            is_vector:false,brush_preset:KritaBrushPreset::GPenInk,
+            opacity:1.0,brush_texture_id:None,tip_shape:BrushTipShape::Round,
+        }
+    }
+
+    #[test]
+    fn history_undo_redo_moves_existing_stroke_allocations() {
+        let mut app=StickApp::new(&egui::Context::default());
+        app.config.sound_effects_enabled=false;
+        app.project.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(history_perf_stroke(0));
+        app.save_undo_state();
+        let undo_points=app.undo_stack.last().unwrap().project.layers[0].keyframes[&1].strokes[0].points.as_ptr();
+        app.project.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(history_perf_stroke(1));
+        let redo_points=app.project.layers[0].keyframes[&1].strokes[0].points.as_ptr();
+        assert_ne!(undo_points,redo_points);
+        app.undo();
+        assert_eq!(app.project.layers[0].keyframes[&1].strokes.len(),1);
+        assert_eq!(app.project.layers[0].keyframes[&1].strokes[0].points.as_ptr(),undo_points);
+        assert_eq!(app.redo_stack.last().unwrap().project.layers[0].keyframes[&1].strokes[0].points.as_ptr(),redo_points);
+        app.redo();
+        assert_eq!(app.project.layers[0].keyframes[&1].strokes.len(),2);
+        assert_eq!(app.project.layers[0].keyframes[&1].strokes[0].points.as_ptr(),redo_points);
+    }
+
+    #[test]
+    #[ignore = "release CPU history measurement"]
+    fn raster_perf_dense_stroke_history() {
+        let mut app=StickApp::new(&egui::Context::default());
+        app.config.sound_effects_enabled=false;
+        for count in [100,1000,5000] {
+            app.undo_stack.clear();
+            app.redo_stack.clear();
+            app.project.layers[0].keyframes.get_mut(&1).unwrap().strokes=
+                (0..count).map(history_perf_stroke).collect();
+            for pass in 0..3 {
+                let t=std::time::Instant::now();
+                app.save_undo_state();
+                let snapshot_ms=t.elapsed().as_secs_f64()*1000.0;
+                let t=std::time::Instant::now();
+                app.project.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(history_perf_stroke(count+pass));
+                let append_ms=t.elapsed().as_secs_f64()*1000.0;
+                let t=std::time::Instant::now();
+                app.undo();
+                let undo_ms=t.elapsed().as_secs_f64()*1000.0;
+                assert_eq!(app.project.layers[0].keyframes[&1].strokes.len(),count+pass);
+                let t=std::time::Instant::now();
+                app.redo();
+                let redo_ms=t.elapsed().as_secs_f64()*1000.0;
+                assert_eq!(app.project.layers[0].keyframes[&1].strokes.len(),count+pass+1);
+                println!("raster_perf dense history {} strokes: snapshot {snapshot_ms:.3}ms append {append_ms:.3}ms undo {undo_ms:.3}ms redo {redo_ms:.3}ms estimated project {} bytes",count+pass,history_project_bytes(&app.project));
+            }
+        }
+    }
+
+    fn configure_dense_freehand_fixture(app: &mut StickApp, count: usize) {
+        app.config.sound_effects_enabled=false;
+        app.config.smart_shape_enabled=false;
+        app.active_tool_ui=ActiveToolUI::Brush;
+        app.active_custom_brush=None;
+        app.active_krita_brush=KritaBrushPreset::GPenInk;
+        app.symmetry_mode=SymmetryMode::Off;
+        app.active_layer_idx=0;
+        app.current_frame=1;
+        app.project.layers[0].locked=false;
+        app.project.layers[0].xp_first_paint_rewarded=true;
+        app.project.xp_credited_frames=vec![1];
+        app.profile_sync_pending=false;
+        app.project.layers[0].keyframes.get_mut(&1).unwrap().strokes=
+            (0..count).map(history_perf_stroke).collect();
+    }
+
+    #[test]
+    fn ordinary_freehand_preserves_history_and_skips_redundant_profile_sync() {
+        let mut app=StickApp::new(&egui::Context::default());
+        configure_dense_freehand_fixture(&mut app,100);
+        let counters=(app.user_profile.total_frames_drawn,app.user_profile.total_painted_layers,app.user_profile.xp);
+        let before=app.project.clone();
+        let stroke=history_perf_stroke(1);
+        let points=stroke.points.as_ptr();
+        let only=app.symmetry_strokes(stroke);
+        assert_eq!(only.len(),1);
+        assert_eq!(only[0].points.as_ptr(),points);
+        app.append_freehand_sample(egui::pos2(10.0,10.0),None,1.0,0.0,None);
+        app.append_freehand_sample(egui::pos2(30.0,20.0),Some(egui::pos2(10.0,10.0)),1.0,0.0,None);
+        app.finish_freehand_stroke(None,1.0);
+        assert_eq!(app.project.layers[0].keyframes[&1].strokes.len(),101);
+        assert!(!app.profile_sync_pending);
+        assert_eq!(counters,(app.user_profile.total_frames_drawn,app.user_profile.total_painted_layers,app.user_profile.xp));
+        let after=app.project.clone();
+        app.undo();
+        assert_eq!(app.project,before);
+        app.redo();
+        assert_eq!(app.project,after);
+    }
+
+    #[test]
+    fn rejected_or_cancelled_freehand_preserves_both_history_stacks() {
+        let mut app=StickApp::new(&egui::Context::default());
+        configure_dense_freehand_fixture(&mut app,100);
+        app.save_undo_state();
+        app.project.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(history_perf_stroke(100));
+        app.save_undo_state();
+        app.project.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(history_perf_stroke(101));
+        app.undo();
+        let before=app.project.clone();
+        let lengths=(app.undo_stack.len(),app.redo_stack.len());
+        assert_eq!(lengths,(1,1));
+        app.append_freehand_sample(egui::pos2(10.,10.),None,1.,0.,None);
+        assert_eq!((app.undo_stack.len(),app.redo_stack.len()),lengths);
+        app.redo();
+        assert!(app.current_stroke.is_some());
+        app.undo();
+        assert!(app.current_stroke.is_none());
+        assert_eq!(app.project,before);
+        assert_eq!((app.undo_stack.len(),app.redo_stack.len()),lengths);
+        // A locked target or empty candidate must not remove prior history.
+        app.project.layers[0].locked=true;
+        app.commit_stroke_with_symmetry(history_perf_stroke(102),1.);
+        app.project.layers[0].locked=false;
+        let mut empty=history_perf_stroke(103);
+        empty.points.clear();
+        app.commit_stroke_with_symmetry(empty,1.);
+        assert_eq!(app.project,before);
+        assert_eq!((app.undo_stack.len(),app.redo_stack.len()),lengths);
+        // A cel change during the gesture must not create a new keyframe.
+        app.append_freehand_sample(egui::pos2(10.,10.),None,1.,0.,None);
+        app.current_frame=2;
+        app.finish_freehand_stroke(None,1.);
+        assert_eq!(app.project,before);
+        assert_eq!((app.undo_stack.len(),app.redo_stack.len()),lengths);
+        app.current_frame=1;
+        app.append_freehand_sample(egui::pos2(20.,20.),None,1.,0.,None);
+        app.finish_freehand_stroke(None,2.);
+        assert_eq!(app.undo_stack.len(),2);
+        assert!(app.redo_stack.is_empty());
+        app.undo();
+        assert_eq!(app.project,before);
+    }
+
+    #[test]
+    fn dense_selection_bounds_on_authored_and_held_frames_are_read_only() {
+        let mut app=StickApp::new(&egui::Context::default());
+        configure_dense_freehand_fixture(&mut app,1000);
+        app.selected_stroke_indices=vec![10];
+        let expected=app.selected_canvas_bounds().unwrap();
+        let before=app.project.clone();
+        app.current_frame=2;
+        assert_eq!(app.selected_canvas_bounds(),Some(expected));
+        assert_eq!(app.project,before);
+        app.selected_stroke_indices.clear();
+        assert_eq!(app.selected_canvas_bounds(),None);
+    }
+
+    #[test]
+    #[ignore = "release CPU freehand input and commit measurement"]
+    fn raster_perf_dense_freehand_commit() {
+        for count in [100,1000,5000] {
+            let mut app=StickApp::new(&egui::Context::default());
+            configure_dense_freehand_fixture(&mut app,count);
+            for pass in 0..3 {
+                let start=egui::pos2(20.0,20.0+pass as f32*20.0);
+                let t=std::time::Instant::now();
+                app.append_freehand_sample(start,None,0.8,0.0,None);
+                let begin_ms=t.elapsed().as_secs_f64()*1000.0;
+                let t=std::time::Instant::now();
+                let mut previous=start;
+                for i in 1..64 {
+                    let p=start+egui::vec2(i as f32*3.0,(i as f32*0.2).sin()*6.0);
+                    app.append_freehand_sample(p,Some(previous),0.8,0.0,None);
+                    previous=p;
+                }
+                let sample_ms=t.elapsed().as_secs_f64()*1000.0;
+                let t=std::time::Instant::now();
+                app.finish_freehand_stroke(None,pass as f64+1.0);
+                let commit_ms=t.elapsed().as_secs_f64()*1000.0;
+                let strokes=&app.project.layers[0].keyframes[&1].strokes;
+                assert_eq!(strokes.len(),count+pass+1);
+                assert!(strokes.last().unwrap().points.len()>1);
+                assert!(!app.profile_sync_pending);
+                println!("raster_perf dense freehand {} strokes: begin {begin_ms:.3}ms samples {sample_ms:.3}ms finish {commit_ms:.3}ms points {}",count+pass,strokes.last().unwrap().points.len());
+            }
+        }
     }
 
     #[test]

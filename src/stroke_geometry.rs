@@ -106,7 +106,7 @@ fn prepared_points(points: &[StrokePoint], width: f32) -> Vec<StrokePoint> {
                 samples.push(b.clone());
             } else {
                 samples.push(StrokePoint {
-                    x: a.x + (b.x - a.x) * t,
+                    pen:crate::project::PenPose::interpolate(a.pen,b.pen,t),x: a.x + (b.x - a.x) * t,
                     y: a.y + (b.y - a.y) * t,
                     pressure: a.pressure + (b.pressure - a.pressure) * t,
                 });
@@ -191,7 +191,7 @@ pub fn pressure_outline(points: &[StrokePoint], width: f32) -> Vec<(f32, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn p(x:f32,y:f32,pressure:f32)->StrokePoint { StrokePoint{x,y,pressure} }
+    fn p(x:f32,y:f32,pressure:f32)->StrokePoint { StrokePoint{pen:None,x,y,pressure} }
 
     #[test]
     fn pressure_changes_width_without_dark_overlapping_dabs() {

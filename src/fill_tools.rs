@@ -82,7 +82,7 @@ fn inset_hole_ring(
         if distance<=0.0001 {return p.clone();}
         let step=amount.min(distance*0.22);
         StrokePoint {
-            x:p.x+dx/distance*step,
+            pen:p.pen,x:p.x+dx/distance*step,
             y:p.y+dy/distance*step,
             pressure:p.pressure,
         }
@@ -132,7 +132,7 @@ pub fn preserve_nested_holes(
         if !keep[index] {continue;}
         let hole=inset_hole_ring(&ring,center,inset);
         let anchor=&hole[0];
-        outer.push(StrokePoint{x:anchor.x,y:anchor.y,pressure:FILL_RING_BREAK_PRESSURE});
+        outer.push(StrokePoint{pen:None,x:anchor.x,y:anchor.y,pressure:FILL_RING_BREAK_PRESSURE});
         outer.extend(hole);
     }
     outer
@@ -672,7 +672,7 @@ fn solve_flood_fill(
     }
     if clean.len() < 4 || clean.len() > 14_000 { return None; }
     let mut result: Vec<StrokePoint> = clean.iter().map(|&(x,y)| StrokePoint {
-        x: ((x as f32 - 2.0) * cell).clamp(0.0,cw),
+        pen:None,x: ((x as f32 - 2.0) * cell).clamp(0.0,cw),
         y: ((y as f32 - 2.0) * cell).clamp(0.0,ch),
         pressure: 1.0,
     }).collect();
@@ -696,7 +696,7 @@ mod tests {
 
     fn shape(points: &[(f32, f32)]) -> Stroke {
         Stroke {
-            points: points.iter().map(|&(x,y)| StrokePoint { x, y, pressure: 1.0 }).collect(),
+            points: points.iter().map(|&(x,y)| StrokePoint { pen:None,x, y, pressure: 1.0 }).collect(),
             color: [0, 0, 0, 255],
             fill_color: None,
             base_width: 3.0,
@@ -887,7 +887,7 @@ mod tests {
         let circle=|r:f32,width:f32| -> Stroke {
             let points:Vec<_>=(0..=96).map(|i| {
                 let a=i as f32*std::f32::consts::TAU/96.0;
-                StrokePoint{x:100.+r*a.cos(),y:100.+r*a.sin(),pressure:1.0}
+                StrokePoint{pen:None,x:100.+r*a.cos(),y:100.+r*a.sin(),pressure:1.0}
             }).collect();
             Stroke {
                 points,color:[0,0,0,255],fill_color:None,base_width:width,is_vector:true,
@@ -958,7 +958,7 @@ mod tests {
         let circle=|cx:f32,cy:f32,r:f32| -> Stroke {
             let points:Vec<_>=(0..=64).map(|i| {
                 let a=i as f32*std::f32::consts::TAU/64.0;
-                StrokePoint{x:cx+r*a.cos(),y:cy+r*a.sin(),pressure:1.0}
+                StrokePoint{pen:None,x:cx+r*a.cos(),y:cy+r*a.sin(),pressure:1.0}
             }).collect();
             Stroke {
                 points,color:[0,0,0,255],fill_color:None,base_width:4.0,is_vector:true,

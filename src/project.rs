@@ -163,8 +163,83 @@ impl EasingCurve {
     }
 }
 
+/// Optional input channels: hardware-reported pose in device degrees and
+/// frame-timed movement speed in document pixels/second. Missing is not zero.
+#[derive(Serialize,Deserialize,Clone,Copy,Debug,PartialEq,Default)]
+pub struct PenPose{
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub tilt_x:Option<f32>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub tilt_y:Option<f32>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub rotation:Option<f32>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub speed_px_s:Option<f32>,
+}
+impl PenPose{
+    pub fn normalized(self)->Option<Self>{
+        let axis=|v:Option<f32>|v.filter(|v|v.is_finite()&&(-90.0..=90.0).contains(v));
+        let pose=Self{tilt_x:axis(self.tilt_x),tilt_y:axis(self.tilt_y),
+            rotation:self.rotation.filter(|v|v.is_finite()).map(|v|v.rem_euclid(360.0)),
+            speed_px_s:self.speed_px_s.filter(|v|v.is_finite()&&(0.0..=100_000.0).contains(v))};
+        (pose.tilt_x.is_some()||pose.tilt_y.is_some()||pose.rotation.is_some()||pose.speed_px_s.is_some()).then_some(pose)
+    }
+    pub fn interpolate(a:Option<Self>,b:Option<Self>,t:f32)->Option<Self>{
+        let a=a.and_then(Self::normalized).unwrap_or_default();
+        let b=b.and_then(Self::normalized).unwrap_or_default();
+        let t=t.clamp(0.0,1.0);
+        let lerp=|a:Option<f32>,b:Option<f32>,angle:bool|match(a,b){
+            (Some(a),Some(b))=>Some(if angle{(a+((b-a+180.0).rem_euclid(360.0)-180.0)*t).rem_euclid(360.0)}else{a+(b-a)*t}),
+            (a,b)=>if t<0.5{a}else{b},
+        };
+        Self{tilt_x:lerp(a.tilt_x,b.tilt_x,false),tilt_y:lerp(a.tilt_y,b.tilt_y,false),
+            rotation:lerp(a.rotation,b.rotation,true),speed_px_s:lerp(a.speed_px_s,b.speed_px_s,false)}.normalized()
+    }
+    /// Convert screen-space tilt slopes to document axes. Rotation is used
+    /// by the stamp engine as an additive angle, so only reflections reverse
+    /// its handedness. Do not invent an axis missing from a device sample.
+    pub fn document_axes(self,sin:f32,cos:f32,flip_x:bool,flip_y:bool)->Option<Self>{
+        let mut p=self.normalized()?;
+        if !sin.is_finite()||!cos.is_finite(){return None;}
+        let slope=|v:Option<f32>|v.map(|v|v.clamp(-89.999,89.999).to_radians().tan());
+        let combine=|a:Option<f32>,ka:f32,b:Option<f32>,kb:f32|->Option<f32>{
+            let term=|v:Option<f32>,k:f32|if k.abs()<1e-6{Some(0.0)}else{v.map(|v|v*k)};
+            Some((term(a,ka)?+term(b,kb)?).atan().to_degrees())
+        };
+        if sin.abs()<1e-6&&(cos-1.0).abs()<1e-6{
+            // Preserve exact sensor angles in the common unrotated view.
+            if flip_x{p.tilt_x=p.tilt_x.map(|v|-v);}
+            if flip_y{p.tilt_y=p.tilt_y.map(|v|-v);}
+        }else{
+            let x=slope(p.tilt_x);let y=slope(p.tilt_y);
+            let sx=if flip_x{-1.0}else{1.0};let sy=if flip_y{-1.0}else{1.0};
+            p.tilt_x=combine(x,cos*sx,y,sin*sx);
+            p.tilt_y=combine(x,-sin*sy,y,cos*sy);
+        }
+        if flip_x!=flip_y{p.rotation=p.rotation.map(|v|(-v).rem_euclid(360.0));}
+        p.normalized()
+    }
+    /// Direction of the projected tilt in document XY, in radians. Vertical
+    /// pens and incomplete samples have no meaningful azimuth.
+    pub fn tilt_azimuth(self)->Option<f32>{
+        let p=self.normalized()?;
+        let x=p.tilt_x?.clamp(-89.999,89.999).to_radians().tan();
+        let y=p.tilt_y?.clamp(-89.999,89.999).to_radians().tan();
+        (x.hypot(y)>1e-4).then_some(y.atan2(x))
+    }
+    /// Polar inclination from both tilt components, as a unit fraction of
+    /// 90 degrees. Missing either axis leaves the tilt response neutral.
+    pub fn tilt_fraction(self)->Option<f32>{
+        let p=self.normalized()?;
+        let x=p.tilt_x?.clamp(-89.999,89.999).to_radians().tan();
+        let y=p.tilt_y?.clamp(-89.999,89.999).to_radians().tan();
+        Some((x.hypot(y).atan()/std::f32::consts::FRAC_PI_2).clamp(0.0,1.0))
+    }
+}
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct StrokePoint {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub pen:Option<PenPose>,
     pub x: f32,
     pub y: f32,
     #[serde(default = "default_pressure")]
@@ -247,7 +322,7 @@ impl Stroke {
                         + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
                 let pressure = p1.pressure + (p2.pressure - p1.pressure) * t;
 
-                dense.push(StrokePoint { x, y, pressure });
+                dense.push(StrokePoint { pen:PenPose::interpolate(p1.pen,p2.pen,t),x, y, pressure });
             }
         }
         self.points = dense;
@@ -277,7 +352,7 @@ impl Stroke {
             let p0 = &self.points[idx0];
             let p1 = &self.points[idx1];
             out.push(StrokePoint {
-                x: p0.x + (p1.x - p0.x) * frac,
+                pen:PenPose::interpolate(p0.pen,p1.pen,frac),x: p0.x + (p1.x - p0.x) * frac,
                 y: p0.y + (p1.y - p0.y) * frac,
                 pressure: p0.pressure + (p1.pressure - p0.pressure) * frac,
             });
@@ -790,7 +865,7 @@ impl AniProject {
                                 let mut blended = Vec::with_capacity(n);
                                 for (p0, p1) in pts0.iter().zip(pts1.iter()) {
                                     blended.push(StrokePoint {
-                                        x: p0.x + (p1.x - p0.x) * t,
+                                        pen:PenPose::interpolate(p0.pen,p1.pen,t),x: p0.x + (p1.x - p0.x) * t,
                                         y: p0.y + (p1.y - p0.y) * t,
                                         pressure: p0.pressure + (p1.pressure - p0.pressure) * t,
                                     });
@@ -946,7 +1021,7 @@ fn parse_svg_path_d(d: &str) -> Vec<StrokePoint> {
             cmd=next_cmd;
             idx += 1;
             if cmd == 'Z' || cmd == 'z' {
-                pts.push(StrokePoint { x: start_x, y: start_y, pressure: 1.0 });
+                pts.push(StrokePoint { pen:None,x: start_x, y: start_y, pressure: 1.0 });
                 cur_x = start_x;
                 cur_y = start_y;
                 continue;
@@ -964,7 +1039,7 @@ fn parse_svg_path_d(d: &str) -> Vec<StrokePoint> {
                     cur_y = y;
                     start_x = x;
                     start_y = y;
-                    pts.push(StrokePoint { x: cur_x, y: cur_y, pressure: 1.0 });
+                    pts.push(StrokePoint { pen:None,x: cur_x, y: cur_y, pressure: 1.0 });
                     cmd = 'L';
                 } else {
                     idx += 1;
@@ -974,7 +1049,7 @@ fn parse_svg_path_d(d: &str) -> Vec<StrokePoint> {
                 if let (Some(x), Some(y)) = (read_f(&mut idx), read_f(&mut idx)) {
                     cur_x = x;
                     cur_y = y;
-                    pts.push(StrokePoint { x: cur_x, y: cur_y, pressure: 1.0 });
+                    pts.push(StrokePoint { pen:None,x: cur_x, y: cur_y, pressure: 1.0 });
                 } else {
                     idx += 1;
                 }
@@ -1090,7 +1165,7 @@ fn parse_animate_edges(edges: &str) -> Vec<StrokePoint> {
     for pair in nums.chunks(2) {
         if pair.len() == 2 {
             pts.push(StrokePoint {
-                x: pair[0] / 20.0,
+                pen:None,x: pair[0] / 20.0,
                 y: pair[1] / 20.0,
                 pressure: 1.0,
             });
@@ -1102,6 +1177,53 @@ fn parse_animate_edges(edges: &str) -> Vec<StrokePoint> {
 #[cfg(test)]
 mod brush_tip_compat_tests {
     use super::*;
+    #[test]
+    fn input_speed_round_trips_and_interpolates_without_fake_tilt(){
+        let a=PenPose{speed_px_s:Some(100.0),..Default::default()};
+        let b=PenPose{speed_px_s:Some(500.0),..Default::default()};
+        let mid=PenPose::interpolate(Some(a),Some(b),0.5).unwrap();
+        assert_eq!(mid.speed_px_s,Some(300.0));
+        assert!(mid.tilt_fraction().is_none());
+        assert_eq!(mid.document_axes(1.0,0.0,true,false).unwrap().speed_px_s,Some(300.0));
+        assert_eq!(serde_json::from_str::<PenPose>(&serde_json::to_string(&mid).unwrap()).unwrap(),mid);
+        assert!(PenPose{speed_px_s:Some(-1.0),..Default::default()}.normalized().is_none());
+        assert!(PenPose{speed_px_s:Some(f32::NAN),..Default::default()}.normalized().is_none());
+    }
+    #[test]
+    fn optional_pen_pose_round_trip_and_shortest_rotation(){
+        let old:StrokePoint=serde_json::from_str(r#"{"x":1,"y":2}"#).unwrap();
+        assert!(old.pen.is_none());
+        assert!(!serde_json::to_string(&old).unwrap().contains("\"pen\""));
+        let a=PenPose{tilt_x:Some(0.0),tilt_y:Some(0.0),rotation:Some(350.0),..Default::default()};
+        let b=PenPose{tilt_x:Some(60.0),tilt_y:Some(0.0),rotation:Some(10.0),..Default::default()};
+        let mid=PenPose::interpolate(Some(a),Some(b),0.5).unwrap();
+        assert_eq!(mid.rotation,Some(0.0));assert_eq!(mid.tilt_x,Some(30.0));
+        assert!((mid.tilt_fraction().unwrap()-1.0/3.0).abs()<1e-5);
+        let mut point=old;point.pen=Some(mid);
+        assert_eq!(serde_json::from_str::<StrokePoint>(&serde_json::to_string(&point).unwrap()).unwrap(),point);
+        assert!(PenPose{tilt_x:Some(91.0),..Default::default()}.normalized().is_none());
+        assert!(PenPose::interpolate(None,Some(a),0.0).is_none());
+    }
+
+    #[test]
+    fn document_pen_axes_handle_view_rotation_reflection_and_missing_channels(){
+        let pose=PenPose{tilt_x:Some(45.0),tilt_y:Some(0.0),rotation:Some(30.0),..Default::default()};
+        let rotated=pose.document_axes(1.0,0.0,false,false).unwrap();
+        assert!(rotated.tilt_x.unwrap().abs()<1e-4);
+        assert!((rotated.tilt_y.unwrap()+45.0).abs()<1e-4);
+        assert!((rotated.tilt_fraction().unwrap()-pose.tilt_fraction().unwrap()).abs()<1e-5);
+        assert!((rotated.tilt_azimuth().unwrap()+std::f32::consts::FRAC_PI_2).abs()<1e-5);
+        let mirrored=pose.document_axes(0.0,1.0,true,false).unwrap();
+        assert_eq!(mirrored.tilt_x,Some(-45.0));assert_eq!(mirrored.rotation,Some(330.0));
+        let restored=mirrored.document_axes(0.0,1.0,true,false).unwrap();
+        assert_eq!(restored,pose);
+        let partial=PenPose{tilt_x:Some(20.0),..Default::default()};
+        let quarter=partial.document_axes(1.0,0.0,false,false).unwrap();
+        assert!(quarter.tilt_x.is_none());assert!((quarter.tilt_y.unwrap()+20.0).abs()<1e-4);
+        assert!(quarter.tilt_azimuth().is_none());
+        assert!(partial.document_axes(0.70710677,0.70710677,false,false).is_none());
+        assert!(PenPose{tilt_x:Some(0.0),tilt_y:Some(0.0),rotation:None,..Default::default()}.tilt_azimuth().is_none());
+    }
 
     #[test]
     fn old_layer_without_effect_defaults_to_none() {

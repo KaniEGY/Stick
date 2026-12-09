@@ -24,13 +24,21 @@ arabic_reshaper = "0.3"
 unicode-bidi = "0.3"
 fontdue = "0.9"
 sha2 = "0.10"
+hmac = "0.12"
+pbkdf2 = "0.12"
 base64 = "0.22"
 getrandom = "0.2"
 keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
 brushkit-preview = { version = "0.14.1", default-features = false }
+hokusai = { version = "0.3.0", default-features = false, features = ["myb-json", "tile-mem"] }
 flate2 = "1.0"
 rusqlite = { version = "0.32", features = ["bundled"] }
 blend = "0.9"
+plist = "1.8"
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Input_Pointer", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
 
 [build-dependencies]
 winres = "0.1"
