@@ -1970,6 +1970,14 @@ fn timeline_interaction_id(layer:Option<usize>,frame:usize)->egui::Id{
     egui::Id::new(("stick_timeline_address",layer,frame))
 }
 
+#[derive(PartialEq, Eq)]
+struct FreehandTarget {
+    layer: usize,
+    frame: usize,
+    size: (u32,u32),
+    symbol: Option<String>,
+}
+
 struct HistorySnapshot {
     project: AniProject,
     estimated_project_bytes:usize,
@@ -2514,6 +2522,7 @@ struct StickApp {
     new_symbol_name: String,
     allow_close: bool,
     current_stroke: Option<Stroke>,
+    current_stroke_target: Option<FreehandTarget>,
     wet_preview_cache:custom_brush::WetPreviewCache,
     wet_session:custom_brush::WetSession,
     save_project_moisture:bool,
@@ -2763,6 +2772,7 @@ impl StickApp {
             new_symbol_name: "Symbol_1".to_string(),
             allow_close: false,
             current_stroke: None,
+            current_stroke_target: None,
             wet_preview_cache:Default::default(),
             wet_session:Default::default(),
             save_project_moisture:false,
@@ -3714,6 +3724,7 @@ impl StickApp {
         self.wet_preview_cache.clear();
         self.displacement_preview_cache.clear();
         self.current_stroke=None;
+        self.current_stroke_target=None;
         self.canvas_width_edit = self.project.width;
         self.canvas_height_edit = self.project.height;
         self.timeline_length = snap.timeline_length.max(1);
@@ -4091,7 +4102,22 @@ impl StickApp {
         self.trim_moisture_history();
     }
 
+    // An uncommitted contact is not a history step. Cancel it without
+    // consuming the preceding authored undo entry or disturbing redo.
+    fn cancel_live_freehand(&mut self) -> bool {
+        if self.current_stroke.take().is_none() {return false;}
+        self.current_stroke_target=None;
+        self.stabilized_cursor=None;
+        self.frame_velocity.reset();
+        self.canvas_primary_capture=false;
+        self.last_pointer_pos=None;
+        self.wet_preview_cache.clear();
+        self.displacement_preview_cache.clear();
+        true
+    }
+
     fn undo(&mut self) {
+        if self.cancel_live_freehand() {return;}
         if let Some(prev) = self.undo_stack.pop() {
             let current=self.exchange_snapshot(prev);
             self.redo_stack.push(current);
@@ -4103,6 +4129,7 @@ impl StickApp {
     }
 
     fn redo(&mut self) {
+        if self.current_stroke.is_some() {return;}
         if let Some(next) = self.redo_stack.pop() {
             let current=self.exchange_snapshot(next);
             self.undo_stack.push(current);
@@ -4987,7 +5014,7 @@ impl StickApp {
             }
             return;
         }
-        self.save_undo_state();
+        self.current_stroke_target=Some(self.freehand_target());
         self.wet_preview_cache.clear();
         self.displacement_preview_cache.clear();
         let vector = self.active_tool_ui == ActiveToolUI::VectorPen;
@@ -5003,12 +5030,27 @@ impl StickApp {
         });
     }
 
+    fn freehand_target(&self) -> FreehandTarget {
+        FreehandTarget {
+            layer:self.active_layer_idx,frame:self.current_frame,
+            size:(self.project.width,self.project.height),
+            symbol:self.editing_symbol_name.clone(),
+        }
+    }
+
     fn finish_freehand_stroke(&mut self, endpoint: Option<egui::Pos2>, now_time: f64) {
         self.stabilized_cursor = None;
         self.frame_velocity.reset();
         self.wet_preview_cache.clear();
         self.displacement_preview_cache.clear();
+        let target=self.current_stroke_target.take();
         let Some(mut stroke) = self.current_stroke.take() else { return };
+        // A contact begun on another cel/symbol/canvas must not land in
+        // the newly selected drawing when the pointer is released.
+        if target.as_ref()!=Some(&self.freehand_target()) {
+            self.status_message=tr(self.config.lang,"Stroke cancelled: drawing target changed","تم إلغاء الخط: تغيّر مكان الرسم");
+            return;
+        }
         if let (Some(raw), Some(last)) = (endpoint.filter(|_| !stroke.is_vector), stroke.points.last()) {
             let end = self.snap_drawing_point(egui::pos2(last.x, last.y), raw);
             if (last.x - end.x).hypot(last.y - end.y) > 0.75 {
@@ -5038,27 +5080,41 @@ impl StickApp {
     }
 
     fn commit_stroke_with_symmetry(&mut self, stroke: Stroke, now_time: f64) {
-        if let Some(ref sym_name) = self.editing_symbol_name.clone() {
-            if custom_brush::wet_mix_for_stroke(&stroke){self.status_message="Wet mix is not yet supported in symbol editing.".into();self.undo_stack.pop();return;}
+        // Prepare and validate before touching history. Rejected gestures
+        // must not erase redo or evict an older undo entry.
+        if stroke.points.is_empty() {return;}
+        if let Some(sym_name) = self.editing_symbol_name.clone() {
+            if custom_brush::wet_mix_for_stroke(&stroke){self.status_message="Wet mix is not yet supported in symbol editing.".into();return;}
             if self.pixel_selection.is_some() {
                 self.status_message=tr(self.config.lang,"Pixel selection is available on canvas layers, not symbol editing","تحديد البكسلات متاح في طبقات الكانفا، مش تحرير الرموز");
-                self.undo_stack.pop();
                 return;
             }
-            if let Some(sym) = self.project.library_symbols.get_mut(sym_name) {
+            if !self.project.library_symbols.contains_key(&sym_name) {
+                self.status_message="Drawing symbol no longer exists.".into();
+                return;
+            }
+            self.save_undo_state();
+            if let Some(sym) = self.project.library_symbols.get_mut(&sym_name) {
                 let kf_strokes = sym.nested_keyframes.entry(self.current_frame).or_insert_with(|| sym.strokes.clone());
-                kf_strokes.push(stroke.clone());
+                kf_strokes.push(stroke);
                 if self.current_frame == 1 { sym.strokes = kf_strokes.clone(); }
                 self.has_unsaved_changes = true;
                 self.record_frame_drawn_activity(now_time);
-                return;
             }
+            return;
+        }
+        if self.project.layers.get(self.active_layer_idx).is_none() || self.is_active_layer_locked() {
+            self.status_message=tr(self.config.lang,"Drawing layer unavailable or locked","طبقة الرسم غير متاحة أو مقفولة");
+            return;
+        }
+        if self.pixel_selection.is_some() && self.pixel_selection_context!=Some(self.selection_context()) {
+            self.status_message="Pixel selection is stale".into();
+            return;
         }
         let displacement=custom_brush::displacement_for_stroke(&stroke);
         let wet=custom_brush::wet_mix_for_stroke(&stroke);
         let mut strokes_to_add=self.symmetry_strokes(stroke);
         if let Some(settings)=displacement{
-            self.wet_session.clear();
             let result=(||->Result<Option<Vec<Stroke>>,String>{
                 if self.is_active_layer_locked(){return Err("Layer is locked".into());}
                 let layer=self.project.layers.get(self.active_layer_idx).ok_or("No active layer")?;
@@ -5076,6 +5132,8 @@ impl StickApp {
             })();
             match result{
                 Ok(Some(replacement))=>{
+                    self.save_undo_state();
+                    self.wet_session.clear();
                     if let Some(frame)=self.project.layers.get_mut(self.active_layer_idx)
                         .and_then(|l|l.keyframes.get_mut(&self.current_frame)){
                         frame.strokes=replacement;
@@ -5091,8 +5149,8 @@ impl StickApp {
                     self.status_message=tr(self.config.lang,"Displacement applied; undo restores original raster patches.",
                         "تم تطبيق إزاحة البكسلات؛ التراجع يعيد ضربات الراستر الأصلية.");
                 }
-                Ok(None)=>{self.undo_stack.pop();}
-                Err(e)=>{self.status_message=e;self.undo_stack.pop();}
+                Ok(None)=>{},
+                Err(e)=>{self.status_message=e;}
             }
             return;
         }
@@ -5101,38 +5159,41 @@ impl StickApp {
         if wet {
             let result=(||->Result<Vec<Stroke>,String>{
                 let layer=self.project.layers.get(self.active_layer_idx).ok_or("No active layer")?;
-                let frame=self.project.evaluate_layer_at_frame(layer,self.current_frame);
+                let mut frame=self.project.layer_frame_view(layer,self.current_frame);
                 if layer.background.is_some() || layer.effect!=crate::project::LayerEffectPreset::None ||
                     !frame.media_items.is_empty()||!frame.text_items.is_empty()||!frame.symbol_instances.is_empty(){
                     return Err("Wet mix currently supports ordinary stroke-only layers.".into());
                 }
-                let mut previous=frame.strokes;
                 let mut baked=Vec::new();
-                for s in &strokes_to_add{
+                for (index,s) in strokes_to_add.iter().enumerate(){
                     let patch=if let Some(context)=session_context.filter(|_|strokes_to_add.len()==1){
-                        let (patch,state)=custom_brush::wet_mix_session_patch(&self.wet_session,context,s,&previous,self.project.width,self.project.height)?;
+                        let (patch,state)=custom_brush::wet_mix_session_patch(&self.wet_session,context,s,&frame.strokes,self.project.width,self.project.height)?;
                         next_moisture=state;patch
-                    }else{custom_brush::wet_mix_patch(s,&previous,self.project.width,self.project.height)?};
+                    }else{custom_brush::wet_mix_patch(s,&frame.strokes,self.project.width,self.project.height)?};
                     let Some(patch)=patch else{continue;};
                     let patch=if let Some(mask)=self.pixel_selection.as_ref(){
                         let Some(clipped)=raster_patch::clipped(&patch,self.project.width,self.project.height,mask) else{continue;};
                         clipped
                     }else{patch};
-                    previous.push(patch.clone());baked.push(patch);
+                    // Only a following symmetry stroke needs the modified
+                    // reference. The ordinary single wet stroke borrows it.
+                    if index+1<strokes_to_add.len() {frame.to_mut().strokes.push(patch.clone());}
+                    baked.push(patch);
                 }
                 Ok(baked)
             })();
             match result{
                 Ok(baked) if !baked.is_empty()=>strokes_to_add=baked,
-                Ok(_)=>{self.undo_stack.pop();return;},
-                Err(err)=>{self.status_message=err;self.undo_stack.pop();return;}
+                Ok(_)=>{return;},
+                Err(err)=>{self.status_message=err;return;}
             }
         }
         if let Some(mask)=self.pixel_selection.as_ref().filter(|_|!wet) {
             strokes_to_add=strokes_to_add.iter().filter_map(|s|
                 raster_patch::clipped(s,self.project.width,self.project.height,mask)).collect();
-            if strokes_to_add.is_empty() {self.undo_stack.pop();return;}
         }
+        if strokes_to_add.is_empty() {return;}
+        self.save_undo_state();
         self.ensure_editable_keyframe();
         if let Some(layer) = self.project.layers.get_mut(self.active_layer_idx) {
             let frame=layer.keyframes.entry(self.current_frame).or_default();
@@ -5853,6 +5914,7 @@ impl StickApp {
         self.advanced_selected_cels.clear();
         self.timeline_cel_drag = None;
         self.current_stroke = None;
+        self.current_stroke_target = None;
         self.displacement_preview_cache.clear();
         self.shape_drag_start = None;
         self.shape_drag_current = None;
@@ -9418,12 +9480,12 @@ impl eframe::App for StickApp {
                         self.clear_selected_raster_pixels();
                     }
 
-                    let can_u=!self.undo_stack.is_empty();
+                    let can_u=self.current_stroke.is_some() || !self.undo_stack.is_empty();
                     let (ur,uresp)=ui.allocate_exact_size(egui::vec2(28.0,24.0),egui::Sense::click());
                     draw_undo_redo_arrow(ui.painter(),ur,true,can_u);
                     if uresp.on_hover_text(tr(lang,"Undo","تراجع")).clicked() && can_u {self.undo();}
 
-                    let can_r=!self.redo_stack.is_empty();
+                    let can_r=self.current_stroke.is_none() && !self.redo_stack.is_empty();
                     let (rr,rresp)=ui.allocate_exact_size(egui::vec2(28.0,24.0),egui::Sense::click());
                     draw_undo_redo_arrow(ui.painter(),rr,false,can_r);
                     if rresp.on_hover_text(tr(lang,"Redo","إعادة")).clicked() && can_r {self.redo();}
@@ -13257,7 +13319,6 @@ impl eframe::App for StickApp {
                 self.stabilized_cursor = None;
                 if let (Some(p0), Some(p1)) = (self.shape_drag_start.take(), self.shape_drag_current.take()) {
                     if p0.distance(p1) > 3.0 {
-                        self.save_undo_state();
                         let mut shape = build_geometric_stroke(self.selected_shape_kind, p0, p1, self.brush_color, self.shape_outline_size);
                         shape.opacity = self.shape_opacity;
                         shape.is_vector = self.shape_vector_outline;
@@ -14947,6 +15008,50 @@ mod tool_discovery_tests {
         assert_eq!(app.project,before);
         app.redo();
         assert_eq!(app.project,after);
+    }
+
+    #[test]
+    fn rejected_or_cancelled_freehand_preserves_both_history_stacks() {
+        let mut app=StickApp::new(&egui::Context::default());
+        configure_dense_freehand_fixture(&mut app,100);
+        app.save_undo_state();
+        app.project.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(history_perf_stroke(100));
+        app.save_undo_state();
+        app.project.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(history_perf_stroke(101));
+        app.undo();
+        let before=app.project.clone();
+        let lengths=(app.undo_stack.len(),app.redo_stack.len());
+        assert_eq!(lengths,(1,1));
+        app.append_freehand_sample(egui::pos2(10.,10.),None,1.,0.,None);
+        assert_eq!((app.undo_stack.len(),app.redo_stack.len()),lengths);
+        app.redo();
+        assert!(app.current_stroke.is_some());
+        app.undo();
+        assert!(app.current_stroke.is_none());
+        assert_eq!(app.project,before);
+        assert_eq!((app.undo_stack.len(),app.redo_stack.len()),lengths);
+        // A locked target or empty candidate must not remove prior history.
+        app.project.layers[0].locked=true;
+        app.commit_stroke_with_symmetry(history_perf_stroke(102),1.);
+        app.project.layers[0].locked=false;
+        let mut empty=history_perf_stroke(103);
+        empty.points.clear();
+        app.commit_stroke_with_symmetry(empty,1.);
+        assert_eq!(app.project,before);
+        assert_eq!((app.undo_stack.len(),app.redo_stack.len()),lengths);
+        // A cel change during the gesture must not create a new keyframe.
+        app.append_freehand_sample(egui::pos2(10.,10.),None,1.,0.,None);
+        app.current_frame=2;
+        app.finish_freehand_stroke(None,1.);
+        assert_eq!(app.project,before);
+        assert_eq!((app.undo_stack.len(),app.redo_stack.len()),lengths);
+        app.current_frame=1;
+        app.append_freehand_sample(egui::pos2(20.,20.),None,1.,0.,None);
+        app.finish_freehand_stroke(None,2.);
+        assert_eq!(app.undo_stack.len(),2);
+        assert!(app.redo_stack.is_empty());
+        app.undo();
+        assert_eq!(app.project,before);
     }
 
     #[test]
