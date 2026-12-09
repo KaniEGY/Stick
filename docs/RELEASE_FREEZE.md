@@ -1,0 +1,40 @@
+# Stick Release Freeze — first public brush-engine update
+
+Status: **release candidate preparation**. Stable publication is not yet authorized by passing QA; the owner has requested release after validation. Keep main unchanged while the candidate is being tested. This is the working handoff for all future chats.
+
+## Scope
+
+Freeze feature additions after development commit 135 (ad235a53f4bb1d2c3789cdc888e59e9bc2772a3e). Preserve the existing brush, Hokusai, ProCraft, FFmpeg, security, persistence, reference sampling and raster performance improvements. Fix release blockers only. Do not implement transformed media, rotated text, symbol sampling, replacement compositing or new GPU production features during this freeze.
+
+Use PR #102, branch feat/brush-engine-hokusai-procraft-security-20261206. Last fully green CI at freeze entry: commit 134, run 48192493815, 587 ordinary tests and 8 release raster benchmarks, GPU adapter probe SKIP. Commit 135 run 48199181687 was in progress at freeze entry. A newer full candidate CI supersedes it; do not count cancelled runs as success. Current public release at freeze entry: v4.1.1.472. Keep Cargo.toml version 4.1.1 for this release to preserve existing numeric updater convention; GitHub run number distinguishes builds.
+
+## New CI policy
+
+- Fast: draft PR (other than release-freeze PR #102) runs all ordinary unit/compatibility tests and Clippy. No Release EXE, performance probes, package or artifact. This deliberately retains all ordinary tests because they share one application binary; use targeted tests locally during editing.
+- Full: PR #102, ready-for-review PRs, manual runs, main pushes. All ordinary tests, Clippy, release build, raster benchmarks, experimental GPU probe, package verification and Windows artifact. A ready-for-review event triggers full CI; converting back to draft restores fast mode for future PRs.
+- Release: stable publication only after full checks on main, on push or explicitly opted-in manual dispatch. Default manual dispatch is validation-only. Main pushes still publish automatically, so never merge a candidate until manual acceptance. The historical live updater smoke check necessarily runs after the release is visible; if it fails, investigate immediately and stop further promotion. A full CI green alone is not sufficient for manual acceptance.
+- Use pinned Rust dependency caching, excluding workspace crates and Cargo binaries; keep latest-commit concurrency cancellation. Cache benefits must be measured; no assumed speedup.
+- Batch coherent changes and push only after review. No force push. Recheck exact branch and PR HEAD before each write. Avoid duplicate chats modifying the same frozen branch.
+
+## Required gate (record exact candidate SHA, run URL and evidence)
+
+- [ ] Full Windows candidate CI green, including package and artifact.
+- [ ] Inspect changed-file security/persistence/FFmpeg/collaboration paths; no unresolved high-impact regression. Verify limits and old-project compatibility; no new feature work.
+- [ ] Download Stick-Windows from the matching successful Actions run. Verify executable SHA-256 against SHA256SUMS.txt. Run in a separate test folder on Windows; use copied projects, not production originals.
+- [ ] Open/create/save/reopen a representative older project; check undo/redo, timeline holds, recovery, export PNG/video; new schema 7 files may not be readable by older releases, so keep old copies.
+- [ ] Draw ordinary pen, watercolor, marker and representative imported brushes; test zoom/pan, opacity, selection/fill and eraser; no crash, data loss or severe rendering regression.
+- [ ] Test real stylus pressure and longer strokes on available hardware; note hardware limitations. GPU experimental path stays disabled for production.
+- [ ] Import/export video with FFmpeg; cancel/discard and re-open. Exercise a representative long video, verify audio/frame synchronization and cleanup.
+- [ ] Two authorized PCs: correct/wrong password, join/leave, drawing/frame sync and reconnect over trusted network; do not claim encrypted application transport.
+- [ ] Inspect release notes, license, update ZIP and manifest; check latest public release is unchanged until promotion.
+- [ ] Only after all applicable gate items are evidenced and blockers fixed: mark PR ready, verify latest full run still matches HEAD, merge with expected SHA (owner already requested this release). Verify main full CI, stable tag/assets and historical updater live check. If branch advances or an essential test is missing, stop and report. Never claim a release was published until GitHub confirms it.
+
+No physical Windows GUI/tablet/network QA has been performed by the assistant. The owner can test the candidate from the Actions artifact; absence of hardware/network evidence is an explicit release blocker, not a passed test.
+
+## After first stable release
+
+2. Brush Engine Expansion: Krita/Photoshop, Procreate/MyPaint fidelity, Brush Studio/library UX, Hokusai dynamics. Batch coherent phases.
+3. Advanced Rendering: transformed reference sources, replacement compositor, persistent raster object, large-canvas optimization and measured GPU/CPU parity before production GPU.
+4. Continue targeted security, FFmpeg, persistence and installer/updater QA per release. Prefer small independently releasable versions rather than holding all features for one huge update.
+
+Update this file and the copyable handoff after each phase. Do not merge future feature work without the owner's approval for that release.
