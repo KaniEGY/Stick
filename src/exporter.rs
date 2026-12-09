@@ -425,28 +425,8 @@ fn render_layer_contents(
     }
     for m in &fd.media_items {
         if let Ok(img) = image::open(&m.path) {
-            let mut resized = img
-                .resize_exact(
-                    m.width.max(1.0) as u32,
-                    m.height.max(1.0) as u32,
-                    image::imageops::FilterType::Triangle,
-                )
-                .to_rgba8();
-            if layer.effect != crate::project::LayerEffectPreset::None {
-                for pixel in resized.pixels_mut() {
-                    pixel.0=layer.effect.apply_rgba(pixel.0);
-                }
-            }
-            if let Some(mut sub_pix) = Pixmap::new(resized.width(), resized.height()) {
-                copy_straight_rgba_to_pixmap(&resized, &mut sub_pix);
-                let w = resized.width() as f32;
-                let h = resized.height() as f32;
-                let x_scale = if m.flip_h { -1.0 } else { 1.0 };
-                let y_scale = if m.flip_v { -1.0 } else { 1.0 };
-                let transform = Transform::from_translate(-w * 0.5, -h * 0.5)
-                    .post_scale(x_scale, y_scale)
-                    .post_rotate(m.rotation_deg)
-                    .post_translate(m.x + m.width * 0.5, m.y + m.height * 0.5);
+            if let Some(sub_pix) = prepare_export_media_pixmap(img,m,layer.effect) {
+                let transform=export_media_transform(m,sub_pix.width(),sub_pix.height());
                 layer_pixmap.draw_pixmap(
                     0,
                     0,
@@ -501,6 +481,88 @@ fn render_layer_contents(
         }
     }
 
+}
+
+// Shared media resize, tint, premultiplication and transform semantics.
+// The bounded reference path validates source and destination separately.
+fn prepare_export_media_pixmap(img:image::DynamicImage,m:&crate::project::MediaItem,
+    effect:crate::project::LayerEffectPreset)->Option<Pixmap>{
+    let mut resized=img.resize_exact(m.width.max(1.) as u32,m.height.max(1.) as u32,
+        image::imageops::FilterType::Triangle).to_rgba8();
+    if effect!=crate::project::LayerEffectPreset::None{
+        for pixel in resized.pixels_mut(){pixel.0=effect.apply_rgba(pixel.0);}
+    }
+    let mut pix=Pixmap::new(resized.width(),resized.height())?;
+    copy_straight_rgba_to_pixmap(&resized,&mut pix);
+    Some(pix)
+}
+fn export_media_transform(m:&crate::project::MediaItem,w:u32,h:u32)->Transform{
+    Transform::from_translate(-(w as f32)*0.5,-(h as f32)*0.5)
+        .post_scale(if m.flip_h{-1.}else{1.},if m.flip_v{-1.}else{1.})
+        .post_rotate(m.rotation_deg)
+        .post_translate(m.x+m.width*0.5,m.y+m.height*0.5)
+}
+
+/// A single-operation immutable media snapshot, not a new project format.
+pub(crate) struct ReferenceMedia{pix:Pixmap,transform:Transform,rect:(i64,i64,i64,i64)}
+pub(crate) struct ReferenceMediaBudget{remaining_bytes:u64,remaining_source:u64,remaining_target:u64}
+impl Default for ReferenceMediaBudget{
+    fn default()->Self{Self{remaining_bytes:32*1024*1024,remaining_source:32*1024*1024,remaining_target:4*1024*1024}}
+}
+impl ReferenceMedia{
+    pub(crate) fn prepare(m:&crate::project::MediaItem,effect:crate::project::LayerEffectPreset,
+        budget:&mut ReferenceMediaBudget)->Result<Self,String>{
+        if m.rotation_deg!=0.||[m.x,m.y,m.width,m.height].iter().any(|v|!v.is_finite()||v.fract()!=0.||v.abs()>32768.)||
+            m.width<1.||m.height<1.||m.width>8192.||m.height>8192.{
+            return Err("Reference media requires bounded integer-aligned unrotated geometry".into());
+        }
+        let target=u64::from(m.width as u32)*u64::from(m.height as u32);
+        if target>budget.remaining_target{return Err("Reference media target pixel budget exceeded".into());}
+        let format=ImageFormat::from_path(&m.path).map_err(|_|"Unsupported reference media format")?;
+        if !matches!(format,ImageFormat::Png|ImageFormat::Jpeg){return Err("Reference media supports PNG and JPEG only".into());}
+        let mut file=fs::File::open(&m.path).map_err(|_|"Reference media file is unavailable")?;
+        let metadata=file.metadata().map_err(|_|"Could not inspect reference media")?;
+        let limit=budget.remaining_bytes.min(16*1024*1024);
+        if !metadata.is_file()||metadata.len()==0||metadata.len()>limit{return Err("Reference media file budget exceeded".into());}
+        // Read a bounded snapshot; header inspection and decode use the
+        // same bytes even if the original file changes during selection.
+        let mut bytes=Vec::new();
+        (&mut file).take(limit+1).read_to_end(&mut bytes).map_err(|_|"Could not read reference media")?;
+        if bytes.is_empty()||bytes.len() as u64>limit{return Err("Reference media file budget exceeded".into());}
+        let (sw,sh)=image::ImageReader::with_format(Cursor::new(bytes.as_slice()),format)
+            .into_dimensions().map_err(|_|"Invalid reference media header")?;
+        let source=u64::from(sw)*u64::from(sh);
+        if sw==0||sh==0||sw>8192||sh>8192||source>8*1024*1024||source>budget.remaining_source{
+            return Err("Reference media source pixel budget exceeded".into());
+        }
+        let mut reader=image::ImageReader::with_format(Cursor::new(bytes.as_slice()),format);
+        let mut limits=image::Limits::default();
+        limits.max_image_width=Some(8192);limits.max_image_height=Some(8192);
+        limits.max_alloc=Some(128*1024*1024);
+        reader.limits(limits);
+        let img=reader.decode().map_err(|_|"Could not decode bounded reference media")?;
+        if (img.width(),img.height())!=(sw,sh){return Err("Reference media dimensions changed".into());}
+        let pix=prepare_export_media_pixmap(img,m,effect).ok_or("Could not allocate reference media")?;
+        let transform=export_media_transform(m,pix.width(),pix.height());
+        let rect=(m.x as i64,m.y as i64,m.x as i64+i64::from(pix.width()),m.y as i64+i64::from(pix.height()));
+        budget.remaining_bytes-=bytes.len() as u64;
+        budget.remaining_source-=source;
+        budget.remaining_target-=target;
+        Ok(Self{pix,transform,rect})
+    }
+    pub(crate) fn draw_rows(&self,dst:&mut Pixmap,top:u32,work:&mut u64,limit:u64)->Result<(),String>{
+        let (l,t,r,b)=self.rect;
+        let width=(r.min(i64::from(dst.width()))-l.max(0)).max(0) as u64;
+        let height=(b.min(i64::from(top)+i64::from(dst.height()))-t.max(i64::from(top))).max(0) as u64;
+        let cells=width*height;
+        *work=work.saturating_add(cells).saturating_add(1);
+        if *work>limit{return Err("Reference media replay budget exceeded".into());}
+        if cells>0{
+            dst.draw_pixmap(0,0,self.pix.as_ref(),&tiny_skia::PixmapPaint::default(),
+                self.transform.post_translate(0.,-(top as f32)),None);
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn render_layer_rgba(
@@ -641,6 +703,52 @@ fn draw_export_text(pixmap: &mut Pixmap, item: &crate::project::TextItem) {
 #[cfg(test)]
 mod reference_text_tests{
     use super::*;
+
+    #[test]
+    fn prepared_media_matches_export_and_survives_source_removal(){
+        use crate::project::{MediaItem,MediaType,LayerEffectPreset};
+        let root=std::env::temp_dir().join(format!("stick-reference-media-{}-{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&root).unwrap();
+        let path=root.join("reference.png");
+        let mut source=RgbaImage::new(31,23);
+        for (x,y,p) in source.enumerate_pixels_mut(){
+            *p=image::Rgba([(x*7) as u8,(y*11) as u8,180,((x+y)*4) as u8]);
+        }
+        source.save(&path).unwrap();
+        let item=MediaItem{path:path.to_string_lossy().into_owned(),media_type:MediaType::Image,
+            x:-5.,y:239.,width:95.,height:43.,rotation_deg:0.,flip_h:true,flip_v:true};
+        let (w,h)=(129,519);
+        let mut project=AniProject::default();
+        project.width=w;project.height=h;project.background_transparent=false;project.background_color=[40,50,60,255];
+        let layer=&mut project.layers[0];layer.opacity=0.63;layer.effect=LayerEffectPreset::Cool;
+        layer.background=Some([90,40,120,125]);
+        let frame=layer.keyframes.entry(1).or_default();
+        frame.media_items.push(item.clone());
+        let mut second=item.clone();second.x=25.;second.y=251.;second.flip_h=false;
+        frame.media_items.push(second);
+        let mut patch=Pixmap::new(10,7).unwrap();patch.fill(Color::from_rgba8(20,150,210,180));
+        frame.strokes.push(crate::raster_patch::from_pixmap_tiled(&patch,(35,255)).unwrap());
+        let full=render_reference_frame(&project,1,&|_|true).unwrap();
+        let layer=&project.layers[0];let frame=&layer.keyframes[&1];
+        let mut reference=crate::raster_patch::BandedColorReference::prepare_content(
+            [(frame.media_items.as_slice(),frame.strokes.as_slice(),frame.text_items.as_slice(),layer.opacity,layer.background,layer.effect)],
+            w,h,Some(project.background_color)).unwrap();
+        let mut invalid=item.clone();invalid.rotation_deg=5.;
+        assert!(ReferenceMedia::prepare(&invalid,LayerEffectPreset::None,&mut ReferenceMediaBudget::default()).is_err());
+        invalid.rotation_deg=0.;invalid.width=8192.;invalid.height=8192.;
+        assert!(ReferenceMedia::prepare(&invalid,LayerEffectPreset::None,&mut ReferenceMediaBudget::default()).is_err());
+        let mut tiny=ReferenceMediaBudget{remaining_bytes:1,..Default::default()};
+        assert!(ReferenceMedia::prepare(&item,LayerEffectPreset::None,&mut tiny).is_err());
+        fs::remove_dir_all(&root).unwrap();
+        assert!(ReferenceMedia::prepare(&item,LayerEffectPreset::None,&mut ReferenceMediaBudget::default()).is_err());
+        for (a,b) in [(0,256),(256,512),(512,h),(255,513),(256,257)]{
+            let strip=reference.render_rows(a,b).unwrap();
+            for (i,(actual,want)) in strip.data().chunks_exact(4).zip(full.data()[(a*w*4) as usize..(b*w*4) as usize].chunks_exact(4)).enumerate(){
+                assert_eq!(actual,want,"media pixel {},{}",i%w as usize,a as usize+i/w as usize);
+            }
+        }
+    }
     #[test]
     fn prepared_text_matches_export_across_strips_and_preserves_effect_order(){
         let (w,h)=(321,519);
@@ -664,7 +772,7 @@ mod reference_text_tests{
         let full=render_reference_frame(&project,1,&|_|true).unwrap();
         let layer=&project.layers[0];let frame=&layer.keyframes[&1];
         let mut reference=crate::raster_patch::BandedColorReference::prepare_content(
-            [(frame.strokes.as_slice(),frame.text_items.as_slice(),layer.opacity,layer.background,layer.effect)],w,h,Some(project.background_color)).unwrap();
+            [(frame.media_items.as_slice(),frame.strokes.as_slice(),frame.text_items.as_slice(),layer.opacity,layer.background,layer.effect)],w,h,Some(project.background_color)).unwrap();
         for (a,b) in [(0,256),(256,512),(512,h),(255,513),(256,257)]{
             let strip=reference.render_rows(a,b).unwrap();
             for (i,(actual,want)) in strip.data().chunks_exact(4).zip(full.data()[(a*w*4) as usize..(b*w*4) as usize].chunks_exact(4)).enumerate(){

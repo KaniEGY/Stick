@@ -3877,15 +3877,16 @@ impl StickApp {
         for (i,layer) in self.project.layers.iter().enumerate().rev(){
             if !source.includes(i,self.active_layer_idx,layer){continue;}
             let frame=layer.keyframes.iter().filter(|(k,_)|**k<=self.current_frame).max_by_key(|(k,_)|**k).map(|(_,f)|f);
-            if frame.is_some_and(|f|!f.media_items.is_empty()||!f.symbol_instances.is_empty()||f.motion_tween||f.tween_mode!=TweenMode::None){
-                return Err("Banded color reference supports raster, ordinary vector strokes and unrotated text; media, symbols and tweening are not supported yet".into());
+            if frame.is_some_and(|f|!f.symbol_instances.is_empty()||f.motion_tween||f.tween_mode!=TweenMode::None){
+                return Err("Banded color reference supports bounded media, raster, ordinary vector strokes and unrotated text; symbols and tweening are not supported yet".into());
             }
             let strokes=frame.map_or(&[][..],|f|f.strokes.as_slice());
             let texts=frame.map_or(&[][..],|f|f.text_items.as_slice());
-            if strokes.is_empty()&&texts.is_empty()&&layer.background.is_none(){continue;}
+            let media=frame.map_or(&[][..],|f|f.media_items.as_slice());
+            if media.is_empty()&&strokes.is_empty()&&texts.is_empty()&&layer.background.is_none(){continue;}
             if frames.len()>=32{return Err("Banded reference layer budget exceeded".into());}
             let alpha=if layer.opacity.is_finite(){layer.opacity.clamp(0.,1.)}else{1.};
-            frames.push((strokes,texts,alpha,layer.background,layer.effect));
+            frames.push((media,strokes,texts,alpha,layer.background,layer.effect));
         }
         let mut background=self.project.background_color;background[3]=255;
         raster_patch::BandedColorReference::prepare_content(frames,self.project.width,self.project.height,

@@ -1,5 +1,5 @@
 //! Embedded raster paint patches: no external temporary PNG paths.
-use crate::project::{Stroke,StrokePoint,BrushTipShape,KritaBrushPreset,TextItem,LayerEffectPreset};
+use crate::project::{Stroke,StrokePoint,BrushTipShape,KritaBrushPreset,TextItem,MediaItem,LayerEffectPreset};
 use base64::{Engine as _,engine::general_purpose::STANDARD};
 use eframe::egui;
 use tiny_skia::{Pixmap,IntSize,Transform,PixmapPaint,FilterQuality};
@@ -512,7 +512,7 @@ enum ReferenceRun{
     Raster(BandedRasterGroup),
     Vector{stroke:Stroke,bounds:DirtyBounds,geometry_work:u64},
 }
-struct ReferenceGroup{runs:Vec<ReferenceRun>,texts:Vec<crate::exporter::ReferenceText>,opacity:f32,background:Option<[u8;4]>}
+struct ReferenceGroup{media:Vec<crate::exporter::ReferenceMedia>,runs:Vec<ReferenceRun>,texts:Vec<crate::exporter::ReferenceText>,opacity:f32,background:Option<[u8;4]>}
 
 /// Restrict the regional path to ordinary editable vector strokes with
 /// finite bounded geometry and no external/custom brush dependency.
@@ -547,18 +547,22 @@ impl BandedColorReference{
     #[cfg(test)]
     pub(crate) fn prepare<'a>(layers:impl IntoIterator<Item=(&'a [Stroke],f32,Option<[u8;4]>)>,
         w:u32,h:u32,background:Option<[u8;4]>)->Result<Self,String>{
-        Self::prepare_content(layers.into_iter().map(|(s,o,b)|(s,&[] as &[TextItem],o,b,LayerEffectPreset::None)),w,h,background)
+        Self::prepare_content(layers.into_iter().map(|(s,o,b)|(&[] as &[MediaItem],s,&[] as &[TextItem],o,b,LayerEffectPreset::None)),w,h,background)
     }
-    pub(crate) fn prepare_content<'a>(layers:impl IntoIterator<Item=(&'a [Stroke],&'a [TextItem],f32,Option<[u8;4]>,LayerEffectPreset)>,
+    pub(crate) fn prepare_content<'a>(layers:impl IntoIterator<Item=(&'a [MediaItem],&'a [Stroke],&'a [TextItem],f32,Option<[u8;4]>,LayerEffectPreset)>,
         w:u32,h:u32,background:Option<[u8;4]>)->Result<Self,String>{
         if w==0||h==0||w>8192||h>8192{return Err("Invalid banded reference dimensions".into());}
         let mut result=Self{w,h,background,layers:Vec::new(),work:0};
         let (mut count,mut encoded,mut records,mut png_cells,mut validation)=(0usize,0usize,0usize,0u64,0u64);
         let mut vector_points=0usize;
         let (mut text_count,mut text_bytes,mut glyph_budget)=(0usize,0usize,4*1024*1024u64);
-        for (strokes,texts,opacity,background,effect) in layers{
+        let mut media_count=0usize;
+        let mut media_budget=crate::exporter::ReferenceMediaBudget::default();
+        for (media,strokes,texts,opacity,background,effect) in layers{
             if !opacity.is_finite()||!(0.0..=1.0).contains(&opacity){return Err("Invalid banded reference opacity".into());}
-            if opacity==0.||(strokes.is_empty()&&texts.is_empty()&&background.is_none()){continue;}
+            if opacity==0.||(media.is_empty()&&strokes.is_empty()&&texts.is_empty()&&background.is_none()){continue;}
+            media_count=media_count.saturating_add(media.len());
+            if media_count>32{return Err("Reference media count budget exceeded".into());}
             text_count=text_count.saturating_add(texts.len());
             for item in texts{text_bytes=text_bytes.saturating_add(item.content.len());}
             if text_count>128||text_bytes>32768{return Err("Reference text source budget exceeded".into());}
@@ -603,7 +607,9 @@ impl BandedColorReference{
                 let mut item=item.clone();item.color=effect.apply_rgba(item.color);
                 prepared_texts.push(crate::exporter::ReferenceText::prepare(&item,&mut glyph_budget)?);
             }
-            result.layers.push(ReferenceGroup{runs,texts:prepared_texts,opacity,background});
+            let mut prepared_media=Vec::new();
+            for item in media{prepared_media.push(crate::exporter::ReferenceMedia::prepare(item,effect,&mut media_budget)?);}
+            result.layers.push(ReferenceGroup{media:prepared_media,runs,texts:prepared_texts,opacity,background});
         }
         Ok(result)
     }
@@ -690,6 +696,8 @@ impl BandedColorReference{
                 paint.set_color_rgba8(c[0],c[1],c[2],c[3]);
                 dst.fill_rect(rect,&paint,Transform::identity(),None);
             }
+            // The exporter paints media before all editable strokes.
+            for media in &layer.media{media.draw_rows(dst,top,&mut self.work,REFERENCE_RENDER_WORK)?;}
             for run in &layer.runs{
                 match run{
                     ReferenceRun::Raster(group)=>group.draw_region(dst,bounds,&mut self.work,REFERENCE_RENDER_WORK)?,
