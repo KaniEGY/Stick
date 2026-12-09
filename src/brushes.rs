@@ -531,7 +531,7 @@ fn marker_strip_mesh(points: &[egui::Pos2], width: f32, color: egui::Color32) ->
 // zoom, rotation, layer opacity and ink color are still applied on every draw.
 // Live strokes intentionally bypass this cache until committed.
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use crate::brush_engine::{visit_round_marks, RoundMark};
@@ -629,39 +629,67 @@ struct GeometryEntry {
     source: Stroke,
     prepared: Rc<PreparedBrushGeometry>,
     bytes: usize,
+    last_used: u64,
 }
 
 #[derive(Default)]
 struct GeometryCache {
     entries: HashMap<u64, GeometryEntry>,
-    order: VecDeque<u64>,
     bytes: usize,
+    generation: u64,
+    pressured: bool,
 }
 
 impl GeometryCache {
+    // A sequential redraw larger than the cache used to evict the next
+    // frame's first entries before they could be reused (FIFO thrashing).
+    // Keep the previous pass's working set; reclaim unseen entries only
+    // between passes and only after an admission was refused.
+    fn begin_frame(&mut self) {
+        if self.pressured {
+            let generation = self.generation;
+            let mut bytes = self.bytes;
+            self.entries.retain(|_, entry| {
+                if entry.last_used == generation {
+                    true
+                } else {
+                    bytes -= entry.bytes;
+                    false
+                }
+            });
+            self.bytes = bytes;
+            self.pressured = false;
+        }
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     fn get(&mut self, stroke: &Stroke) -> Rc<PreparedBrushGeometry> {
         let key = geometry_hash(stroke);
-        if let Some(entry) = self.entries.get(&key) {
+        if let Some(entry) = self.entries.get_mut(&key) {
             if same_geometry(&entry.source, stroke) {
+                entry.last_used = self.generation;
                 return Rc::clone(&entry.prepared);
             }
             // Rare collision: render normally, leave the existing entry intact.
             return Rc::new(PreparedBrushGeometry::new(stroke));
         }
         let prepared = Rc::new(PreparedBrushGeometry::new(stroke));
+        if self.entries.len() >= GEOMETRY_CACHE_ENTRIES {
+            self.pressured = true;
+            return prepared;
+        }
         let source = stroke.clone();
         let bytes = prepared.estimated_bytes(&source);
         if bytes > GEOMETRY_ENTRY_BYTES {
             return prepared;
         }
-        while self.entries.len() >= GEOMETRY_CACHE_ENTRIES || self.bytes + bytes > GEOMETRY_CACHE_BYTES {
-            let Some(old) = self.order.pop_front() else { break };
-            if let Some(entry) = self.entries.remove(&old) {
-                self.bytes -= entry.bytes;
-            }
+        if self.bytes + bytes > GEOMETRY_CACHE_BYTES {
+            self.pressured = true;
+            return prepared;
         }
-        self.entries.insert(key, GeometryEntry { source, prepared: Rc::clone(&prepared), bytes });
-        self.order.push_back(key);
+        self.entries.insert(key, GeometryEntry {
+            source, prepared: Rc::clone(&prepared), bytes, last_used: self.generation,
+        });
         self.bytes += bytes;
         prepared
     }
@@ -669,6 +697,10 @@ impl GeometryCache {
 
 thread_local! {
     static BRUSH_GEOMETRY_CACHE: RefCell<GeometryCache> = RefCell::new(GeometryCache::default());
+}
+
+pub fn begin_geometry_frame() {
+    BRUSH_GEOMETRY_CACHE.with(|cache| cache.borrow_mut().begin_frame());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -952,8 +984,87 @@ mod viewport_tests {
         }
         assert!(cache.entries.len() <= GEOMETRY_CACHE_ENTRIES);
         assert!(cache.bytes <= GEOMETRY_CACHE_BYTES);
-        assert_eq!(cache.order.len(), cache.entries.len());
         assert_eq!(cache.bytes, cache.entries.values().map(|entry| entry.bytes).sum::<usize>());
+    }
+
+    fn dense_stroke_fixture(count: usize) -> Vec<Stroke> {
+        (0..count).map(|i| {
+            let x = 10.0 + (i % 100) as f32 * 18.0;
+            let y = 10.0 + (i / 100) as f32 * 19.0;
+            let points: Vec<_> = (0..16).map(|p| {
+                (x + p as f32 * 0.75, y + (p as f32 * 0.45).sin() * 3.0)
+            }).collect();
+            stroke(&points)
+        }).collect()
+    }
+
+    #[test]
+    fn geometry_cache_keeps_working_set_across_5000_stroke_redraws() {
+        let mut cache = GeometryCache::default();
+        let strokes = dense_stroke_fixture(5000);
+        cache.begin_frame();
+        let first = cache.get(&strokes[0]);
+        for s in &strokes[1..] { cache.get(s); }
+        assert!(cache.pressured);
+        let retained = cache.entries.len();
+        assert!(retained > 0 && retained <= GEOMETRY_CACHE_ENTRIES);
+        for _ in 0..3 {
+            cache.begin_frame();
+            for s in &strokes { cache.get(s); }
+            assert!(Rc::ptr_eq(&first, &cache.get(&strokes[0])));
+            assert_eq!(cache.entries.len(), retained);
+            assert!(cache.bytes <= GEOMETRY_CACHE_BYTES);
+        }
+        // An entirely different visible set can reclaim the old cache on
+        // the following pass without evicting hot geometry mid-redraw.
+        cache.begin_frame();
+        let mut other = strokes[0].clone();
+        for p in &mut other.points { p.x += 9000.0; p.y += 9000.0; }
+        let uncached = cache.get(&other);
+        assert!(cache.pressured);
+        assert!(!cache.entries.contains_key(&geometry_hash(&other)));
+        cache.begin_frame();
+        assert!(cache.entries.is_empty());
+        let admitted = cache.get(&other);
+        assert!(!Rc::ptr_eq(&uncached, &admitted));
+        assert!(Rc::ptr_eq(&admitted, &cache.get(&other)));
+    }
+
+    #[test]
+    #[ignore = "release CPU redraw measurement"]
+    fn raster_perf_dense_stroke_redraw() {
+        for count in [100, 1000, 5000] {
+            let strokes = dense_stroke_fixture(count);
+            BRUSH_GEOMETRY_CACHE.with(|c| *c.borrow_mut() = GeometryCache::default());
+            let ctx = egui::Context::default();
+            for pass in 0..3 {
+                let started = std::time::Instant::now();
+                begin_geometry_frame();
+                let output = ctx.run(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0))),
+                    ..Default::default()
+                }, |ctx| {
+                    let painter = ctx.layer_painter(egui::LayerId::background());
+                    for s in &strokes {
+                        draw_stroke_cached(&painter, s, None, 1.0, 1.0, 0.0, 0.0, &|p| p);
+                    }
+                });
+                let paint_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let shapes = output.shapes.len();
+                let tess = std::time::Instant::now();
+                let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
+                let tess_ms = tess.elapsed().as_secs_f64() * 1000.0;
+                assert!(!meshes.is_empty());
+                let (entries, bytes) = BRUSH_GEOMETRY_CACHE.with(|c| {
+                    let cache = c.borrow();
+                    (cache.entries.len(), cache.bytes)
+                });
+                assert!(bytes <= GEOMETRY_CACHE_BYTES);
+                println!("raster_perf dense redraw {count} strokes pass {pass}: paint {paint_ms:.3}ms tessellation {tess_ms:.3}ms shapes {shapes} primitives {} cache {entries} entries {bytes} bytes", meshes.len());
+            }
+            BRUSH_GEOMETRY_CACHE.with(|c| *c.borrow_mut() = GeometryCache::default());
+        }
     }
 
     #[test]

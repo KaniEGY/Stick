@@ -3666,15 +3666,18 @@ impl StickApp {
         self.profile_sync_pending = true;
     }
 
-    fn take_snapshot(&self) -> HistorySnapshot {
-        let moisture=self.wet_session_context().and_then(|context|{
+    fn capture_history_moisture(&self) -> Option<custom_brush::MoistureHistorySnapshot> {
+        self.wet_session_context().and_then(|context|{
             let frame=self.project.layers.get(context.0)?.keyframes.get(&context.1)?;
             self.wet_session.history_snapshot(context,&frame.strokes)
-        });
+        })
+    }
+
+    fn take_snapshot(&self) -> HistorySnapshot {
         HistorySnapshot {
             project: self.project.clone(),
             estimated_project_bytes:history_project_bytes(&self.project),
-            moisture,
+            moisture:self.capture_history_moisture(),
             timeline_length: self.timeline_length,
             current_frame: self.current_frame,
             active_layer_idx: self.active_layer_idx,
@@ -3683,12 +3686,26 @@ impl StickApp {
         }
     }
 
-    fn restore_snapshot(&mut self, snap: HistorySnapshot) {
+    // Undo/redo already own the incoming project. Move the outgoing one
+    // into the opposite stack instead of cloning all its strokes/assets.
+    // Capture the matching moisture and editor metadata before the move.
+    fn exchange_snapshot(&mut self, snap: HistorySnapshot) -> HistorySnapshot {
+        let moisture=self.capture_history_moisture();
+        let estimated_project_bytes=history_project_bytes(&self.project);
+        let previous=HistorySnapshot {
+            project:std::mem::replace(&mut self.project,snap.project),
+            estimated_project_bytes,
+            moisture,
+            timeline_length:self.timeline_length,
+            current_frame:self.current_frame,
+            active_layer_idx:self.active_layer_idx,
+            loop_start_frame:self.loop_start_frame,
+            loop_end_frame:self.loop_end_frame,
+        };
         self.wet_session.clear();
         self.wet_preview_cache.clear();
         self.displacement_preview_cache.clear();
         self.current_stroke=None;
-        self.project = snap.project;
         self.canvas_width_edit = self.project.width;
         self.canvas_height_edit = self.project.height;
         self.timeline_length = snap.timeline_length.max(1);
@@ -3711,6 +3728,7 @@ impl StickApp {
         let context=self.wet_session_context();
         let history=context.and_then(|(l,f,_,_)|self.project.layers.get(l)?.keyframes.get(&f).map(|f|f.strokes.as_slice()));
         self.wet_session.restore_history(snap.moisture,context,history);
+        previous
     }
 
     fn clear_cel_selection(&mut self) {
@@ -4067,8 +4085,8 @@ impl StickApp {
 
     fn undo(&mut self) {
         if let Some(prev) = self.undo_stack.pop() {
-            self.redo_stack.push(self.take_snapshot());
-            self.restore_snapshot(prev);
+            let current=self.exchange_snapshot(prev);
+            self.redo_stack.push(current);
             self.trim_project_history();
             self.trim_moisture_history();
             self.play_sfx(SfxType::UiClick);
@@ -4078,8 +4096,8 @@ impl StickApp {
 
     fn redo(&mut self) {
         if let Some(next) = self.redo_stack.pop() {
-            self.undo_stack.push(self.take_snapshot());
-            self.restore_snapshot(next);
+            let current=self.exchange_snapshot(next);
+            self.undo_stack.push(current);
             self.trim_project_history();
             self.trim_moisture_history();
             self.play_sfx(SfxType::UiClick);
@@ -7427,6 +7445,7 @@ impl StickApp {
 
 impl eframe::App for StickApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        brushes::begin_geometry_frame();
         let lang = self.config.lang;
         self.poll_online_events(ctx);
         self.poll_cloud_job(ctx);
@@ -14811,6 +14830,68 @@ mod tool_discovery_tests {
         app.undo_stack.last_mut().unwrap().estimated_project_bytes=HISTORY_PROJECT_BYTES*2;
         app.trim_project_history();
         assert_eq!(app.undo_stack.len(),1);assert_eq!(app.redo_stack.len(),1);
+    }
+
+    fn history_perf_stroke(i: usize) -> Stroke {
+        Stroke {
+            points:(0..64).map(|p| StrokePoint {
+                x:(i%100) as f32*12.0+p as f32*0.25,
+                y:(i/100) as f32*14.0+(p as f32*0.3).sin(),
+                pressure:0.6,pen:None,
+            }).collect(),
+            color:[0,0,0,255],fill_color:None,base_width:3.0,
+            is_vector:false,brush_preset:KritaBrushPreset::GPenInk,
+            opacity:1.0,brush_texture_id:None,tip_shape:BrushTipShape::Round,
+        }
+    }
+
+    #[test]
+    fn history_undo_redo_moves_existing_stroke_allocations() {
+        let mut app=StickApp::new(&egui::Context::default());
+        app.config.sound_effects_enabled=false;
+        app.project.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(history_perf_stroke(0));
+        app.save_undo_state();
+        let undo_points=app.undo_stack.last().unwrap().project.layers[0].keyframes[&1].strokes[0].points.as_ptr();
+        app.project.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(history_perf_stroke(1));
+        let redo_points=app.project.layers[0].keyframes[&1].strokes[0].points.as_ptr();
+        assert_ne!(undo_points,redo_points);
+        app.undo();
+        assert_eq!(app.project.layers[0].keyframes[&1].strokes.len(),1);
+        assert_eq!(app.project.layers[0].keyframes[&1].strokes[0].points.as_ptr(),undo_points);
+        assert_eq!(app.redo_stack.last().unwrap().project.layers[0].keyframes[&1].strokes[0].points.as_ptr(),redo_points);
+        app.redo();
+        assert_eq!(app.project.layers[0].keyframes[&1].strokes.len(),2);
+        assert_eq!(app.project.layers[0].keyframes[&1].strokes[0].points.as_ptr(),redo_points);
+    }
+
+    #[test]
+    #[ignore = "release CPU history measurement"]
+    fn raster_perf_dense_stroke_history() {
+        let mut app=StickApp::new(&egui::Context::default());
+        app.config.sound_effects_enabled=false;
+        for count in [100,1000,5000] {
+            app.undo_stack.clear();
+            app.redo_stack.clear();
+            app.project.layers[0].keyframes.get_mut(&1).unwrap().strokes=
+                (0..count).map(history_perf_stroke).collect();
+            for pass in 0..3 {
+                let t=std::time::Instant::now();
+                app.save_undo_state();
+                let snapshot_ms=t.elapsed().as_secs_f64()*1000.0;
+                let t=std::time::Instant::now();
+                app.project.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(history_perf_stroke(count+pass));
+                let append_ms=t.elapsed().as_secs_f64()*1000.0;
+                let t=std::time::Instant::now();
+                app.undo();
+                let undo_ms=t.elapsed().as_secs_f64()*1000.0;
+                assert_eq!(app.project.layers[0].keyframes[&1].strokes.len(),count+pass);
+                let t=std::time::Instant::now();
+                app.redo();
+                let redo_ms=t.elapsed().as_secs_f64()*1000.0;
+                assert_eq!(app.project.layers[0].keyframes[&1].strokes.len(),count+pass+1);
+                println!("raster_perf dense history {} strokes: snapshot {snapshot_ms:.3}ms append {append_ms:.3}ms undo {undo_ms:.3}ms redo {redo_ms:.3}ms estimated project {} bytes",count+pass,history_project_bytes(&app.project));
+            }
+        }
     }
 
     #[test]
