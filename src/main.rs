@@ -3643,11 +3643,13 @@ impl StickApp {
 
     fn record_frame_drawn_activity(&mut self, now_time: f64) {
         let mut award = 0u64;
+        let mut changed = false;
         // Count a unique frame only once within the same project, even if
         // artists redraw it many times. Persist the marker in the project.
         if !self.project.xp_credited_frames.contains(&self.current_frame) {
             self.project.xp_credited_frames.push(self.current_frame);
             self.user_profile.total_frames_drawn += 1;
+            changed = true;
             if self.user_profile.total_frames_drawn % 20 == 0 { award += 50; }
             self.has_unsaved_changes = true;
         }
@@ -3657,13 +3659,19 @@ impl StickApp {
             if !layer.xp_first_paint_rewarded {
                 layer.xp_first_paint_rewarded = true;
                 self.user_profile.total_painted_layers += 1;
+                changed = true;
                 if self.user_profile.total_painted_layers % 5 == 0 { award += 20; }
                 self.has_unsaved_changes = true;
             }
         }
-        if award > 0 { self.grant_xp(award, now_time); }
-        else { self.user_profile.save(); }
-        self.profile_sync_pending = true;
+        // Repeated painting on an already credited frame/layer changes
+        // artwork, not profile counters. Avoid synchronous profile JSON/disk
+        // writes and redundant cloud scheduling on every brush release.
+        if changed {
+            if award > 0 { self.grant_xp(award, now_time); }
+            else { self.user_profile.save(); }
+            self.profile_sync_pending = true;
+        }
     }
 
     fn capture_history_moisture(&self) -> Option<custom_brush::MoistureHistorySnapshot> {
@@ -4681,6 +4689,8 @@ impl StickApp {
     }
 
     fn symmetry_strokes(&self, stroke: Stroke) -> Vec<Stroke> {
+        // The ordinary one-stroke path owns its input already.
+        if matches!(self.symmetry_mode,SymmetryMode::Off) { return vec![stroke]; }
         let (stage_w,stage_h)=(self.project.width as f32,self.project.height as f32);
         let mirror_x=|source:&Stroke| {
             let mut s=source.clone();
@@ -5137,8 +5147,12 @@ impl StickApp {
     }
 
     fn selected_canvas_bounds(&self) -> Option<egui::Rect> {
+        if self.selected_stroke_indices.is_empty() && self.selected_text_item_index.is_none()
+            && self.selected_media_idx.is_none() {
+            return None;
+        }
         let layer = self.project.layers.get(self.active_layer_idx)?;
-        let frame = self.project.evaluate_layer_at_frame(layer, self.current_frame);
+        let frame = self.project.layer_frame_view(layer, self.current_frame);
         let mut min = egui::pos2(f32::INFINITY, f32::INFINITY);
         let mut max = egui::pos2(f32::NEG_INFINITY, f32::NEG_INFINITY);
         let mut found = false;
@@ -5179,7 +5193,7 @@ impl StickApp {
     fn propagate_video_media(&mut self) {
         let Some(index) = self.selected_media_idx else { return; };
         let Some(layer) = self.project.layers.get(self.active_layer_idx) else { return; };
-        let Some(item) = self.project.evaluate_layer_at_frame(layer, self.current_frame)
+        let Some(item) = self.project.layer_frame_view(layer, self.current_frame)
             .media_items.get(index).cloned() else { return; };
         if item.media_type != MediaType::VideoFrame { return; }
         let Some(layer) = self.project.layers.get_mut(self.active_layer_idx) else { return; };
@@ -6581,7 +6595,7 @@ impl StickApp {
         if self.right_panel_tab == 2 {
             if let Some(index) = self.selected_media_idx {
                 let source = self.project.layers.get(self.active_layer_idx).and_then(|layer|
-                    self.project.evaluate_layer_at_frame(layer, self.current_frame)
+                    self.project.layer_frame_view(layer, self.current_frame)
                         .media_items.get(index).cloned());
                 if let Some(previous) = source {
                     let mut item = previous.clone();
@@ -12865,7 +12879,7 @@ impl eframe::App for StickApp {
                             if pointer_pressed {
                                 let vector_pivot=self.project.layers.get(self.active_layer_idx)
                                     .and_then(|layer| {
-                                        let frame=self.project.evaluate_layer_at_frame(layer,self.current_frame);
+                                        let frame=self.project.layer_frame_view(layer,self.current_frame);
                                         let pts:Vec<_>=self.selected_vector_nodes.iter().filter_map(|&(si,pi)|
                                             frame.strokes.get(si)?.points.get(pi)).collect();
                                         (!pts.is_empty()).then(|| {
@@ -12888,7 +12902,7 @@ impl eframe::App for StickApp {
                                 self.vector_axis_drag=None;
                                 let picked=self.project.layers.get(self.active_layer_idx)
                                     .and_then(|layer| {
-                                        let frame=self.project.evaluate_layer_at_frame(
+                                        let frame=self.project.layer_frame_view(
                                             layer,self.current_frame);
                                         selection_tools::nearest_vector_node(
                                             &frame.strokes,stage_pos,(18.0/scale).max(3.0))
@@ -13037,7 +13051,7 @@ impl eframe::App for StickApp {
                                 self.selection_rect_start = None;
                                 self.selection_rect_current = None;
                                 if let Some(layer) = self.project.layers.get(self.active_layer_idx) {
-                                    let frame = self.project.evaluate_layer_at_frame(layer, self.current_frame);
+                                    let frame = self.project.layer_frame_view(layer, self.current_frame);
                                     self.selected_text_item_index = frame.text_items.iter()
                                         .enumerate().rev()
                                         .find(|(_, text)| selection_tools::text_hit_test(text,stage_pos))
@@ -13174,7 +13188,7 @@ impl eframe::App for StickApp {
                         let extend=ctx.input(|i|i.modifiers.shift);
                         if !extend {self.selected_vector_nodes.clear();}
                         if let Some(layer)=self.project.layers.get(self.active_layer_idx){
-                            let frame=self.project.evaluate_layer_at_frame(layer,self.current_frame);
+                            let frame=self.project.layer_frame_view(layer,self.current_frame);
                             for (si,stroke) in frame.strokes.iter().enumerate(){
                                 if !stroke.is_vector {continue;}
                                 for (pi,p) in stroke.points.iter().enumerate(){
@@ -13206,7 +13220,7 @@ impl eframe::App for StickApp {
                             rect.left_top(),rect.right_top(),rect.right_bottom(),rect.left_bottom()
                         ];
                         if let Some(layer) = self.project.layers.get(self.active_layer_idx) {
-                            let frame = self.project.evaluate_layer_at_frame(layer, self.current_frame);
+                            let frame = self.project.layer_frame_view(layer, self.current_frame);
                             self.selected_stroke_indices = frame.strokes.iter().enumerate()
                                 .filter_map(|(idx, s)| selection_tools::stroke_intersects_marquee(s, rect).then_some(idx))
                                 .collect();
@@ -13230,7 +13244,7 @@ impl eframe::App for StickApp {
                 } else if self.lasso_points.len() >= 3 {
                     self.last_selection_polygon=self.lasso_points.clone();
                     if let Some(layer) = self.project.layers.get(self.active_layer_idx) {
-                        let frame = self.project.evaluate_layer_at_frame(layer, self.current_frame);
+                        let frame = self.project.layer_frame_view(layer, self.current_frame);
                         self.selected_stroke_indices = frame.strokes.iter().enumerate()
                             .filter_map(|(idx, s)| selection_tools::stroke_inside_lasso(s, &self.lasso_points).then_some(idx))
                             .collect();
@@ -13291,7 +13305,7 @@ impl eframe::App for StickApp {
                         if !layer.visible || layer.is_guide { continue; }
                         let layer_opacity = layer.opacity.clamp(0.0, 1.0);
                         if layer_opacity <= 0.0 { continue; }
-                        let ghost_data = self.project.evaluate_layer_at_frame(layer, ghost.frame);
+                        let ghost_data = self.project.layer_frame_view(layer, ghost.frame);
                         for stroke in &ghost_data.strokes {
                             draw_stroke_pro(
                                 &painter, stroke, Some(tint), layer_opacity,
@@ -13613,7 +13627,7 @@ impl eframe::App for StickApp {
             }
             if let Some(idx) = self.selected_text_item_index {
                 if let Some(layer) = self.project.layers.get(self.active_layer_idx) {
-                    let frame = self.project.evaluate_layer_at_frame(layer, self.current_frame);
+                    let frame = self.project.layer_frame_view(layer, self.current_frame);
                     if let Some(txt) = frame.text_items.get(idx) {
                         let corners=selection_tools::text_corners(txt);
                         painter.add(egui::Shape::closed_line(
@@ -13671,7 +13685,7 @@ impl eframe::App for StickApp {
             if self.active_tool_ui == ActiveToolUI::VectorDirectSelect
                 && !self.selected_vector_nodes.is_empty() {
                 if let Some(layer)=self.project.layers.get(self.active_layer_idx){
-                    let frame=self.project.evaluate_layer_at_frame(layer,self.current_frame);
+                    let frame=self.project.layer_frame_view(layer,self.current_frame);
                     let pts:Vec<_>=self.selected_vector_nodes.iter().filter_map(|&(si,pi)|
                         frame.strokes.get(si)?.points.get(pi)).collect();
                     if !pts.is_empty(){
@@ -13694,7 +13708,7 @@ impl eframe::App for StickApp {
             if self.active_tool_ui == ActiveToolUI::VectorDirectSelect {
                 if let Some(layer) = self.project.layers.get(self.active_layer_idx) {
                     if layer.visible {
-                        let frame = self.project.evaluate_layer_at_frame(layer, self.current_frame);
+                        let frame = self.project.layer_frame_view(layer, self.current_frame);
                         let mut nodes_drawn = 0usize;
                         for (stroke_index, stroke) in frame.strokes.iter().enumerate() {
                             if !stroke.is_vector { continue; }
@@ -13732,7 +13746,7 @@ impl eframe::App for StickApp {
                     self.editing_symbol_name.is_none()&&custom_brush::wet_mix_for_stroke(stroke)&&custom_brush::displacement_for_stroke(stroke).is_none(){
                     self.project.layers.get(self.active_layer_idx).and_then(|layer|{
                         if layer.background.is_some()||layer.effect!=crate::project::LayerEffectPreset::None{return None;}
-                        let frame=self.project.evaluate_layer_at_frame(layer,self.current_frame);
+                        let frame=self.project.layer_frame_view(layer,self.current_frame);
                         if !frame.media_items.is_empty()||!frame.text_items.is_empty()||!frame.symbol_instances.is_empty(){return None;}
                         custom_brush::wet_mix_session_preview(&mut self.wet_preview_cache,&self.wet_session,wet_context,&previews[0],&frame.strokes,self.project.width,self.project.height)
                     })
@@ -14890,6 +14904,92 @@ mod tool_discovery_tests {
                 let redo_ms=t.elapsed().as_secs_f64()*1000.0;
                 assert_eq!(app.project.layers[0].keyframes[&1].strokes.len(),count+pass+1);
                 println!("raster_perf dense history {} strokes: snapshot {snapshot_ms:.3}ms append {append_ms:.3}ms undo {undo_ms:.3}ms redo {redo_ms:.3}ms estimated project {} bytes",count+pass,history_project_bytes(&app.project));
+            }
+        }
+    }
+
+    fn configure_dense_freehand_fixture(app: &mut StickApp, count: usize) {
+        app.config.sound_effects_enabled=false;
+        app.config.smart_shape_enabled=false;
+        app.active_tool_ui=ActiveToolUI::Brush;
+        app.active_custom_brush=None;
+        app.active_krita_brush=KritaBrushPreset::GPenInk;
+        app.symmetry_mode=SymmetryMode::Off;
+        app.active_layer_idx=0;
+        app.current_frame=1;
+        app.project.layers[0].locked=false;
+        app.project.layers[0].xp_first_paint_rewarded=true;
+        app.project.xp_credited_frames=vec![1];
+        app.profile_sync_pending=false;
+        app.project.layers[0].keyframes.get_mut(&1).unwrap().strokes=
+            (0..count).map(history_perf_stroke).collect();
+    }
+
+    #[test]
+    fn ordinary_freehand_preserves_history_and_skips_redundant_profile_sync() {
+        let mut app=StickApp::new(&egui::Context::default());
+        configure_dense_freehand_fixture(&mut app,100);
+        let counters=(app.user_profile.total_frames_drawn,app.user_profile.total_painted_layers,app.user_profile.xp);
+        let before=app.project.clone();
+        let stroke=history_perf_stroke(1);
+        let points=stroke.points.as_ptr();
+        let only=app.symmetry_strokes(stroke);
+        assert_eq!(only.len(),1);
+        assert_eq!(only[0].points.as_ptr(),points);
+        app.append_freehand_sample(egui::pos2(10.0,10.0),None,1.0,0.0,None);
+        app.append_freehand_sample(egui::pos2(30.0,20.0),Some(egui::pos2(10.0,10.0)),1.0,0.0,None);
+        app.finish_freehand_stroke(None,1.0);
+        assert_eq!(app.project.layers[0].keyframes[&1].strokes.len(),101);
+        assert!(!app.profile_sync_pending);
+        assert_eq!(counters,(app.user_profile.total_frames_drawn,app.user_profile.total_painted_layers,app.user_profile.xp));
+        let after=app.project.clone();
+        app.undo();
+        assert_eq!(app.project,before);
+        app.redo();
+        assert_eq!(app.project,after);
+    }
+
+    #[test]
+    fn dense_selection_bounds_on_authored_and_held_frames_are_read_only() {
+        let mut app=StickApp::new(&egui::Context::default());
+        configure_dense_freehand_fixture(&mut app,1000);
+        app.selected_stroke_indices=vec![10];
+        let expected=app.selected_canvas_bounds().unwrap();
+        let before=app.project.clone();
+        app.current_frame=2;
+        assert_eq!(app.selected_canvas_bounds(),Some(expected));
+        assert_eq!(app.project,before);
+        app.selected_stroke_indices.clear();
+        assert_eq!(app.selected_canvas_bounds(),None);
+    }
+
+    #[test]
+    #[ignore = "release CPU freehand input and commit measurement"]
+    fn raster_perf_dense_freehand_commit() {
+        for count in [100,1000,5000] {
+            let mut app=StickApp::new(&egui::Context::default());
+            configure_dense_freehand_fixture(&mut app,count);
+            for pass in 0..3 {
+                let start=egui::pos2(20.0,20.0+pass as f32*20.0);
+                let t=std::time::Instant::now();
+                app.append_freehand_sample(start,None,0.8,0.0,None);
+                let begin_ms=t.elapsed().as_secs_f64()*1000.0;
+                let t=std::time::Instant::now();
+                let mut previous=start;
+                for i in 1..64 {
+                    let p=start+egui::vec2(i as f32*3.0,(i as f32*0.2).sin()*6.0);
+                    app.append_freehand_sample(p,Some(previous),0.8,0.0,None);
+                    previous=p;
+                }
+                let sample_ms=t.elapsed().as_secs_f64()*1000.0;
+                let t=std::time::Instant::now();
+                app.finish_freehand_stroke(None,pass as f64+1.0);
+                let commit_ms=t.elapsed().as_secs_f64()*1000.0;
+                let strokes=&app.project.layers[0].keyframes[&1].strokes;
+                assert_eq!(strokes.len(),count+pass+1);
+                assert!(strokes.last().unwrap().points.len()>1);
+                assert!(!app.profile_sync_pending);
+                println!("raster_perf dense freehand {} strokes: begin {begin_ms:.3}ms samples {sample_ms:.3}ms finish {commit_ms:.3}ms points {}",count+pass,strokes.last().unwrap().points.len());
             }
         }
     }
