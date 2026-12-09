@@ -1,5 +1,5 @@
 //! Embedded raster paint patches: no external temporary PNG paths.
-use crate::project::{Stroke,StrokePoint,BrushTipShape,KritaBrushPreset};
+use crate::project::{Stroke,StrokePoint,BrushTipShape,KritaBrushPreset,TextItem,LayerEffectPreset};
 use base64::{Engine as _,engine::general_purpose::STANDARD};
 use eframe::egui;
 use tiny_skia::{Pixmap,IntSize,Transform,PixmapPaint,FilterQuality};
@@ -512,7 +512,7 @@ enum ReferenceRun{
     Raster(BandedRasterGroup),
     Vector{stroke:Stroke,bounds:DirtyBounds,geometry_work:u64},
 }
-struct ReferenceGroup{runs:Vec<ReferenceRun>,opacity:f32,background:Option<[u8;4]>}
+struct ReferenceGroup{runs:Vec<ReferenceRun>,texts:Vec<crate::exporter::ReferenceText>,opacity:f32,background:Option<[u8;4]>}
 
 /// Restrict the regional path to ordinary editable vector strokes with
 /// finite bounded geometry and no external/custom brush dependency.
@@ -544,15 +544,24 @@ pub(crate) struct BandedColorReference{
     w:u32,h:u32,background:Option<[u8;4]>,layers:Vec<ReferenceGroup>,work:u64,
 }
 impl BandedColorReference{
+    #[cfg(test)]
     pub(crate) fn prepare<'a>(layers:impl IntoIterator<Item=(&'a [Stroke],f32,Option<[u8;4]>)>,
+        w:u32,h:u32,background:Option<[u8;4]>)->Result<Self,String>{
+        Self::prepare_content(layers.into_iter().map(|(s,o,b)|(s,&[] as &[TextItem],o,b,LayerEffectPreset::None)),w,h,background)
+    }
+    pub(crate) fn prepare_content<'a>(layers:impl IntoIterator<Item=(&'a [Stroke],&'a [TextItem],f32,Option<[u8;4]>,LayerEffectPreset)>,
         w:u32,h:u32,background:Option<[u8;4]>)->Result<Self,String>{
         if w==0||h==0||w>8192||h>8192{return Err("Invalid banded reference dimensions".into());}
         let mut result=Self{w,h,background,layers:Vec::new(),work:0};
         let (mut count,mut encoded,mut records,mut png_cells,mut validation)=(0usize,0usize,0usize,0u64,0u64);
         let mut vector_points=0usize;
-        for (strokes,opacity,background) in layers{
+        let (mut text_count,mut text_bytes,mut glyph_budget)=(0usize,0usize,4*1024*1024u64);
+        for (strokes,texts,opacity,background,effect) in layers{
             if !opacity.is_finite()||!(0.0..=1.0).contains(&opacity){return Err("Invalid banded reference opacity".into());}
-            if opacity==0.||(strokes.is_empty()&&background.is_none()){continue;}
+            if opacity==0.||(strokes.is_empty()&&texts.is_empty()&&background.is_none()){continue;}
+            text_count=text_count.saturating_add(texts.len());
+            for item in texts{text_bytes=text_bytes.saturating_add(item.content.len());}
+            if text_count>128||text_bytes>32768{return Err("Reference text source budget exceeded".into());}
             count=count.saturating_add(strokes.len());
             for s in strokes{encoded=encoded.saturating_add(s.brush_texture_id.as_ref().map_or(0,|id|id.len()));}
             if count>2048||encoded>GROUP_ENCODED_LIMIT||result.layers.len()>=32{return Err("Banded reference source budget exceeded".into());}
@@ -562,7 +571,14 @@ impl BandedColorReference{
                 if strokes[i].is_vector{
                     vector_points=vector_points.saturating_add(strokes[i].points.len());
                     if vector_points>50000{return Err("Reference vector point budget exceeded".into());}
-                    runs.push(prepare_reference_vector(&strokes[i],w,h)?);
+                    // The full exporter transforms stroke/fill colors,
+                    // not the embedded raster pixel payload.
+                    let mut run=prepare_reference_vector(&strokes[i],w,h)?;
+                    if let ReferenceRun::Vector{stroke,..}=&mut run{
+                        stroke.color=effect.apply_rgba(stroke.color);
+                        stroke.fill_color=stroke.fill_color.map(|c|effect.apply_rgba(c));
+                    }
+                    runs.push(run);
                     i+=1;
                     continue;
                 }
@@ -582,7 +598,12 @@ impl BandedColorReference{
                 group.validate_preview_source()?;
                 runs.push(ReferenceRun::Raster(group));
             }
-            result.layers.push(ReferenceGroup{runs,opacity,background});
+            let mut prepared_texts=Vec::new();
+            for item in texts{
+                let mut item=item.clone();item.color=effect.apply_rgba(item.color);
+                prepared_texts.push(crate::exporter::ReferenceText::prepare(&item,&mut glyph_budget)?);
+            }
+            result.layers.push(ReferenceGroup{runs,texts:prepared_texts,opacity,background});
         }
         Ok(result)
     }
@@ -681,6 +702,9 @@ impl BandedColorReference{
                     }
                 }
             }
+            // Export order: background, strokes, then text. Glyph
+            // blending is pixel-local, so no expanded vector span needed.
+            for text in &layer.texts{text.draw_rows(dst,top,&mut self.work,REFERENCE_RENDER_WORK)?;}
             if let Some(group)=scratch{
                 self.work=self.work.saturating_add(cells);
                 if self.work>REFERENCE_RENDER_WORK{return Err("Banded reference work budget exceeded".into());}

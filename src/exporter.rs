@@ -545,29 +545,82 @@ fn draw_export_text_unrotated(pixmap: &mut Pixmap, item: &crate::project::TextIt
         ..LayoutSettings::default()
     });
     layout.append(&[font], &TextStyle::new(&shaped, item.font_size.clamp(4.0, 512.0), 0));
-    let (width, height) = (pixmap.width() as i32, pixmap.height() as i32);
-    let bytes = pixmap.data_mut();
     for glyph in layout.glyphs() {
         let (metrics, bitmap) = font.rasterize_config(glyph.key);
-        for y in 0..metrics.height {
-            let py = glyph.y.floor() as i32 + y as i32;
-            if py < 0 || py >= height { continue; }
-            for x in 0..metrics.width {
-                let px = glyph.x.floor() as i32 + x as i32;
-                if px < 0 || px >= width { continue; }
-                let coverage = bitmap[y * metrics.width + x] as f32 / 255.0;
-                let src_alpha = coverage * (item.color[3] as f32 / 255.0);
-                if src_alpha <= 0.0 { continue; }
-                let target = (py as usize * width as usize + px as usize) * 4;
-                let retain = 1.0 - src_alpha;
-                for channel in 0..3 {
-                    bytes[target + channel] = (item.color[channel] as f32 * src_alpha
-                        + bytes[target + channel] as f32 * retain).round().clamp(0.0, 255.0) as u8;
-                }
-                bytes[target + 3] = (255.0 * src_alpha
-                    + bytes[target + 3] as f32 * retain).round().clamp(0.0, 255.0) as u8;
-            }
+        blend_export_glyph(pixmap,0,(glyph.x.floor() as i32,glyph.y.floor() as i32),
+            (metrics.width,metrics.height),&bitmap,item.color);
+    }
+}
+
+// Keep absolute glyph layout and identical source-over rounding for both
+// full exports and cropped reference strips. Never shift fontdue layout
+// itself: fractional positions and Arabic shaping must remain unchanged.
+fn blend_export_glyph(pixmap:&mut Pixmap,top:u32,origin:(i32,i32),size:(usize,usize),bitmap:&[u8],color:[u8;4]){
+    let (width,height)=(pixmap.width() as i64,pixmap.height() as i64);
+    let (gw,gh)=size;
+    let (ox,oy)=(i64::from(origin.0),i64::from(origin.1)-i64::from(top));
+    let a=(-oy).clamp(0,gh as i64) as usize;
+    let b=(height-oy).clamp(0,gh as i64) as usize;
+    let l=(-ox).clamp(0,gw as i64) as usize;
+    let r=(width-ox).clamp(0,gw as i64) as usize;
+    let bytes=pixmap.data_mut();
+    for y in a..b{for x in l..r{
+        let coverage=bitmap[y*gw+x] as f32/255.0;
+        let src_alpha=coverage*(color[3] as f32/255.0);
+        if src_alpha<=0.0{continue;}
+        let target=(((oy+y as i64)*width+ox+x as i64)*4) as usize;
+        let retain=1.0-src_alpha;
+        for channel in 0..3{
+            bytes[target+channel]=(color[channel] as f32*src_alpha+
+                bytes[target+channel] as f32*retain).round().clamp(0.0,255.0) as u8;
         }
+        bytes[target+3]=(255.0*src_alpha+bytes[target+3] as f32*retain).round().clamp(0.0,255.0) as u8;
+    }}
+}
+struct ReferenceGlyph{origin:(i32,i32),size:(usize,usize),bitmap:Vec<u8>}
+pub(crate) struct ReferenceText{glyphs:Vec<ReferenceGlyph>,color:[u8;4]}
+impl ReferenceText{
+    // Layout and rasterize once, then sample the immutable glyph masks
+    // in authored order on every pass. No canvas-sized text surface.
+    pub(crate) fn prepare(item:&crate::project::TextItem,remaining:&mut u64)->Result<Self,String>{
+        if item.content.len()>4096||!item.x.is_finite()||!item.y.is_finite()||
+            item.x.abs()>32768.||item.y.abs()>32768.||!item.font_size.is_finite()||
+            !item.rotation_deg.is_finite()||item.rotation_deg.abs()>=0.001{
+            return Err("Unsupported or oversized reference text".into());
+        }
+        let mut result=Self{glyphs:Vec::new(),color:item.color};
+        if item.content.trim().is_empty()||item.color[3]==0{return Ok(result);}
+        let font=export_text_font().ok_or("Reference text requires the export font")?;
+        use fontdue::layout::{CoordinateSystem,Layout,LayoutSettings,TextStyle};
+        let shaped=crate::fix_ar(&item.content);
+        let mut layout=Layout::new(CoordinateSystem::PositiveYDown);
+        layout.reset(&LayoutSettings{x:item.x,y:item.y,..LayoutSettings::default()});
+        layout.append(&[font],&TextStyle::new(&shaped,item.font_size.clamp(4.0,512.0),0));
+        if layout.glyphs().len()>4096{return Err("Reference glyph count exceeded".into());}
+        for glyph in layout.glyphs(){
+            let cells=(glyph.width as u64).saturating_mul(glyph.height as u64);
+            if cells>*remaining{return Err("Reference glyph bitmap budget exceeded".into());}
+            let (metrics,bitmap)=font.rasterize_config(glyph.key);
+            if bitmap.len() as u64!=cells||metrics.width!=glyph.width||metrics.height!=glyph.height{
+                return Err("Reference glyph dimensions differ".into());
+            }
+            *remaining-=cells;
+            result.glyphs.push(ReferenceGlyph{origin:(glyph.x.floor() as i32,glyph.y.floor() as i32),
+                size:(metrics.width,metrics.height),bitmap});
+        }
+        Ok(result)
+    }
+    pub(crate) fn draw_rows(&self,dst:&mut Pixmap,top:u32,work:&mut u64,limit:u64)->Result<(),String>{
+        let bottom=i64::from(top)+i64::from(dst.height());
+        for glyph in &self.glyphs{
+            let a=i64::from(glyph.origin.1).max(i64::from(top));
+            let b=(i64::from(glyph.origin.1)+glyph.size.1 as i64).min(bottom);
+            let cells=(b-a).max(0) as u64*(glyph.size.0 as u64);
+            *work=work.saturating_add(cells).saturating_add(1);
+            if *work>limit{return Err("Reference text replay budget exceeded".into());}
+            if cells>0{blend_export_glyph(dst,top,glyph.origin,glyph.size,&glyph.bitmap,self.color);}
+        }
+        Ok(())
     }
 }
 
@@ -583,6 +636,50 @@ fn draw_export_text(pixmap: &mut Pixmap, item: &crate::project::TextItem) {
         .post_rotate(angle)
         .post_translate(item.x, item.y);
     pixmap.draw_pixmap(0, 0, temp.as_ref(), &tiny_skia::PixmapPaint::default(), transform, None);
+}
+
+#[cfg(test)]
+mod reference_text_tests{
+    use super::*;
+    #[test]
+    fn prepared_text_matches_export_across_strips_and_preserves_effect_order(){
+        let (w,h)=(321,519);
+        let mut project=AniProject::default();
+        project.width=w;project.height=h;project.background_transparent=false;
+        project.background_color=[40,50,60,255];
+        let layer=&mut project.layers[0];
+        layer.opacity=0.73;layer.effect=crate::project::LayerEffectPreset::Monochrome;
+        layer.background=Some([90,40,120,125]);
+        let frame=layer.keyframes.entry(1).or_default();
+        let mut p=Pixmap::new(180,28).unwrap();p.fill(Color::from_rgba8(10,190,60,180));
+        frame.strokes.push(crate::raster_patch::from_pixmap_tiled(&p,(40,246)).unwrap());
+        let mut vector=frame.strokes[0].clone();vector.brush_texture_id=None;vector.is_vector=true;
+        vector.color=[0,0,255,255];vector.base_width=4.;
+        vector.points=vec![crate::project::StrokePoint{x:25.,y:251.,pressure:1.,pen:None},crate::project::StrokePoint{x:290.,y:251.,pressure:1.,pen:None}];
+        frame.strokes.push(vector);
+        if export_text_font().is_some(){
+            frame.text_items.push(crate::project::TextItem{content:"Stick نص".into(),x:50.25,y:235.5,font_size:42.,color:[250,110,20,190],rotation_deg:0.});
+            frame.text_items.push(crate::project::TextItem{content:"Overlap".into(),x:80.5,y:249.25,font_size:28.,color:[20,180,240,210],rotation_deg:0.});
+        }
+        let full=render_reference_frame(&project,1,&|_|true).unwrap();
+        let layer=&project.layers[0];let frame=&layer.keyframes[&1];
+        let mut reference=crate::raster_patch::BandedColorReference::prepare_content(
+            [(frame.strokes.as_slice(),frame.text_items.as_slice(),layer.opacity,layer.background,layer.effect)],w,h,Some(project.background_color)).unwrap();
+        for (a,b) in [(0,256),(256,512),(512,h),(255,513),(256,257)]{
+            let strip=reference.render_rows(a,b).unwrap();
+            for (i,(actual,want)) in strip.data().chunks_exact(4).zip(full.data()[(a*w*4) as usize..(b*w*4) as usize].chunks_exact(4)).enumerate(){
+                assert_eq!(actual,want,"mixed text pixel {},{}",i%w as usize,a as usize+i/w as usize);
+            }
+        }
+        let mut bad=crate::project::TextItem{content:"A".into(),x:0.,y:0.,font_size:32.,color:[0,0,0,255],rotation_deg:45.};
+        assert!(ReferenceText::prepare(&bad,&mut 4096).is_err());
+        bad.rotation_deg=0.;bad.content="x".repeat(4097);
+        assert!(ReferenceText::prepare(&bad,&mut 4096).is_err());
+        if export_text_font().is_some(){
+            bad.content="A".into();
+            assert!(ReferenceText::prepare(&bad,&mut 0).is_err());
+        }
+    }
 }
 
 fn fill_skia_polygon(
