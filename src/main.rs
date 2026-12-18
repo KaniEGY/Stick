@@ -24,6 +24,7 @@ mod canvas_sizes;
 mod canvas_appearance;
 mod vector_path;
 mod timeline_ops;
+mod timeline_navigation;
 mod timeline_styles;
 mod advanced_timeline;
 mod profile;
@@ -4095,6 +4096,20 @@ impl StickApp {
             self.active_layer_idx = layer;
             self.current_frame = frame;
         }
+    }
+
+    // Transport jumps are read-only. Stop the previous audio clock before
+    // switching frames and drop any stale multi-frame editing targets.
+    fn jump_to_frame(&mut self, frame: usize) {
+        if self.project.layers.get(self.active_layer_idx).is_none_or(|l| l.is_perspective_guide()) {
+            return;
+        }
+        if self.is_playing {
+            self.is_playing = false;
+            self.stop_audio_playback();
+        }
+        self.advanced_selected_cels.clear();
+        self.seek_timeline(self.active_layer_idx, frame.clamp(1, self.timeline_length.max(30)));
     }
 
     fn commit_timeline_duration(&mut self, frame: usize) {
@@ -9728,6 +9743,7 @@ impl eframe::App for StickApp {
                 if self.config.ui_style_preset==7 {
                     draw_system_hud_chrome(ui.painter(),ui.max_rect().shrink(2.0));
                 }
+                let mut jump = None;
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(tr(lang, "● ANIMATION TIMELINE", "● الخط الزمني للأنيميشن"))
                         .size(16.0).strong().color(egui::Color32::from_rgb(107, 210, 252)));
@@ -9737,11 +9753,11 @@ impl eframe::App for StickApp {
                         self.show_timeline_settings = true;
                     }
                     ui.separator();
-                    if ui.button("⏮").on_hover_text(tr(lang, "First frame", "أول فريم")).clicked() { self.seek_timeline(self.active_layer_idx, 1); }
+                    if ui.button("⏮").on_hover_text(tr(lang, "First frame", "أول فريم")).clicked() { jump = Some(1); }
                     if ui.button("⏭").on_hover_text(tr(lang, "Last frame", "آخر فريم")).clicked() {
-                        self.seek_timeline(self.active_layer_idx, self.timeline_length.max(1));
+                        jump = Some(self.timeline_length.max(1));
                     }
-                    if ui.button("◀").on_hover_text(tr(lang, "Previous frame", "الفريم السابق")).clicked() && self.current_frame > 1 { self.seek_timeline(self.active_layer_idx, self.current_frame - 1); }
+                    if ui.button("◀").on_hover_text(tr(lang, "Previous frame", "الفريم السابق")).clicked() && self.current_frame > 1 { jump = Some(self.current_frame - 1); }
                     let play_button = egui::Button::new(if self.is_playing { "Ⅱ  PAUSE" } else { "▶  PLAY" })
                         .fill(if self.is_playing { egui::Color32::from_rgb(163, 59, 62) }
                             else { egui::Color32::from_rgb(21, 133, 111) });
@@ -9749,11 +9765,32 @@ impl eframe::App for StickApp {
                         self.is_playing = !self.is_playing;
                         if self.is_playing { self.start_audio_playback(); } else { self.stop_audio_playback(); }
                     }
-                    if ui.button("▶").on_hover_text(tr(lang, "Next frame", "الفريم الجاي")).clicked() && self.current_frame < self.timeline_length.max(30) { self.seek_timeline(self.active_layer_idx, self.current_frame + 1); }
+                    if ui.button("▶").on_hover_text(tr(lang, "Next frame", "الفريم الجاي")).clicked() && self.current_frame < self.timeline_length.max(30) { jump = Some(self.current_frame + 1); }
                     ui.separator();
                     ui.toggle_value(&mut self.loop_enabled, tr(lang, "🔁 Loop Range", "🔁 تكرار جزء"));
-                    ui.label(egui::RichText::new(format!("Frame {} / {}", self.current_frame, self.timeline_length))
-                        .color(egui::Color32::from_rgb(255, 214, 110)).strong());
+                    let (prev, next) = self.project.layers.get(self.active_layer_idx)
+                        .filter(|l| !l.is_perspective_guide())
+                        .map(|l| timeline_navigation::neighbors(
+                            l.keyframes.keys().copied(), self.current_frame, self.timeline_length))
+                        .unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(prev.is_some(), egui::Button::new("◀◆"))
+                            .on_hover_text(tr(lang, "Previous keyframe on this layer", "الكي فريم السابق في اللير"))
+                            .clicked() { jump = prev; }
+                        let mut target = self.current_frame;
+                        let input = ui.add(egui::DragValue::new(&mut target)
+                            .range(1..=self.timeline_length.max(30)).speed(0.25)
+                            .prefix(tr(lang, "Frame ", "فريم ")))
+                            .on_hover_text(tr(lang, "Click to type a frame number, or drag to seek.",
+                                "اضغط واكتب رقم الفريم، أو اسحب للتنقل."));
+                        if input.changed() { jump = Some(target); }
+                        ui.label(format!("/ {}", self.timeline_length));
+                        if ui.add_enabled(next.is_some(), egui::Button::new("◆▶"))
+                            .on_hover_text(tr(lang, "Next keyframe on this layer", "الكي فريم التالي في اللير"))
+                            .clicked() { jump = next; }
+                        ui.monospace(timeline_styles::label_for_frame(self.current_frame, self.project.fps, true))
+                            .on_hover_text(tr(lang, "Minutes : seconds : frames", "دقائق : ثواني : فريمات"));
+                    });
                     if ui.add_enabled(self.current_frame <= self.timeline_length,
                         egui::Button::new(tr(lang, "− Frame (F4)", "− حذف فريم (F4)"))).clicked() {
                         let _=self.edit_timeline_frame(self.active_layer_idx,self.current_frame,
@@ -9898,8 +9935,15 @@ impl eframe::App for StickApp {
                 }
                 ui.small(tr(lang,"Ctrl+click: select frames; drag to move them. Select tool: drag selected artwork together.",
                     "Ctrl مع الضغط لتحديد الفريمات؛ اسحبها لنقلها. أداة التحديد: اسحب محتوى الفريمات المحددة معاً."));
-                egui::ScrollArea::both().id_salt("timeline_frame_scroller")
-                    .drag_to_scroll(false).show(ui, |ui| {
+                let mut scroller = egui::ScrollArea::both().id_salt("timeline_frame_scroller")
+                    .drag_to_scroll(false);
+                if let Some(frame) = jump {
+                    self.jump_to_frame(frame);
+                    let gutter = label_w + ui.spacing().item_spacing.x;
+                    scroller = scroller.horizontal_scroll_offset(timeline_navigation::centered_offset(
+                        self.current_frame, cols, cell_w, gutter, ui.available_width()));
+                }
+                scroller.show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.allocate_ui(egui::vec2(label_w, header_h), |ui| {
                             ui.strong(egui::RichText::new(
@@ -9907,6 +9951,7 @@ impl eframe::App for StickApp {
                                 else { tr(lang, "LAYERS  /  FRAMES", "الطبقات  /  الفريمات") })
                                 .color(egui::Color32::from_rgb(117, 196, 241)));
                         });
+                        ui.spacing_mut().item_spacing.x = 0.0;
                         let frame_origin_x=ui.cursor().left();
                         let (first_frame,last_frame)=timeline_visible_frame_range(
                             ui.clip_rect(),frame_origin_x,cell_w,cols);
@@ -9937,11 +9982,11 @@ impl eframe::App for StickApp {
                                         egui::FontId::proportional(11.0), egui::Color32::WHITE);
                                 }
                             }
-                            if pointer_pressed && pointer_pos.is_some_and(|pos| r.contains(pos)) {
+                            if pointer_pressed && ui.rect_contains_pointer(r) {
                                 self.timeline_scrub_active=true;
                             }
                             if resp.clicked() || (self.timeline_scrub_active && pointer_down
-                                && pointer_pos.is_some_and(|pos| r.contains(pos))) {
+                                && ui.rect_contains_pointer(r)) {
                                 timeline_seek = Some((self.active_layer_idx, f));
                             }
                         }
@@ -9999,7 +10044,18 @@ impl eframe::App for StickApp {
                                     });
                                 });
                             });
+                            // One cell is exactly cell_w, including in the virtualized
+                            // prefix and suffix. Media tracks use this same stride.
+                            ui.spacing_mut().item_spacing.x = 0.0;
                             let frame_origin_x=ui.cursor().left();
+                            let row_stride = row_h + ui.spacing().item_spacing.y;
+                            let strip = egui::Rect::from_min_size(ui.cursor().min,
+                                egui::vec2(cols as f32 * cell_w, row_h));
+                            if !ui.is_rect_visible(strip.expand(row_h))
+                                && !self.timeline_cel_drag.is_some_and(|(a, _)| a.layer == l_idx) {
+                                ui.allocate_space(strip.size());
+                                return;
+                            }
                             let (first_frame,last_frame)=timeline_visible_frame_range(
                                 ui.clip_rect(),frame_origin_x,cell_w,cols);
                             ui.allocate_space(egui::vec2(first_frame as f32*cell_w,row_h));
@@ -10116,10 +10172,10 @@ impl eframe::App for StickApp {
                                     let origin=self.timeline_cel_drag.unwrap().1;
                                      let drag=pointer_pos.map_or(egui::Vec2::ZERO,|pos|pos-origin);
                                      let dx=(drag.x/cell_w).round() as i32;
-                                    let dy=(drag.y/row_h).round() as i32;
+                                    let dy=(drag.y/row_stride).round() as i32;
                                     if dx!=0 || dy!=0 {
                                         let ghost=cr.translate(egui::vec2(
-                                            dx as f32*cell_w,dy as f32*row_h));
+                                            dx as f32*cell_w,dy as f32*row_stride));
                                         ui.painter().rect_stroke(
                                             ghost.shrink(2.0),4.0,
                                             egui::Stroke::new(2.0,egui::Color32::from_rgb(255,205,63)));
@@ -10129,7 +10185,7 @@ impl eframe::App for StickApp {
                                      let origin=self.timeline_cel_drag.take().unwrap().1;
                                      let drag=pointer_pos.map_or(egui::Vec2::ZERO,|pos|pos-origin);
                                     let dx=(drag.x/cell_w).round() as i32;
-                                    let dy=(drag.y/row_h).round() as i32;
+                                    let dy=(drag.y/row_stride).round() as i32;
                                     if dx!=0 || dy!=0 {
                                         let selection=self.advanced_selected_cels.clone();
                                         let mode=if ui.input(|input|input.modifiers.alt) {
@@ -10276,7 +10332,7 @@ impl eframe::App for StickApp {
                                     format!("{}–{}",image_start,image_end),
                                     egui::FontId::monospace(10.0),egui::Color32::WHITE);
                                 if !layer.locked && pointer_pressed
-                                    && pointer_pos.is_some_and(|p|clip.contains(p)) {
+                                    && ui.rect_contains_pointer(clip) {
                                     if let Some(p)=pointer_pos {
                                         let mode=if p.x<=clip.left()+12.0 {1}
                                             else if p.x>=clip.right()-12.0 {2}else{0};
@@ -10383,7 +10439,7 @@ impl eframe::App for StickApp {
                                     format!("{}–{}",video_start,video_end),
                                     egui::FontId::monospace(10.0),egui::Color32::WHITE);
                                 if !layer.locked && pointer_pressed
-                                    && pointer_pos.is_some_and(|p|clip.contains(p)) {
+                                    && ui.rect_contains_pointer(clip) {
                                     self.video_drag_origin=Some((video_layer,video_start));
                                     self.video_drag_pointer_x=pointer_pos.map(|p|p.x);
                                     self.video_drag_undo_captured=false;
@@ -10469,11 +10525,15 @@ impl eframe::App for StickApp {
                                 ui.painter().rect_filled(clip,4.0,base);
                                 ui.painter().rect_stroke(clip,4.0,egui::Stroke::new(1.0,
                                     egui::Color32::from_rgb(87,191,146)));
-                                let bars=((clip.width()/6.0) as usize).clamp(1,600);
+                                let view = ui.clip_rect();
+                                let (bars, visible_bars) = if view.intersects(clip) {
+                                    timeline_navigation::waveform_bars(
+                                        clip.left(), clip.width(), view.left(), view.right())
+                                } else { (0, 0..0) };
                                 let duration=track.end_frame.saturating_sub(track.start_frame)+1;
                                 let palette=if track.muted {egui::Color32::from_gray(128)}
                                     else {egui::Color32::from_rgb(120,241,187)};
-                                for b in 0..bars {
+                                for b in visible_bars {
                                     let progress=(b as f32+0.5)/bars as f32;
                                     let frame_offset=(progress*duration as f32) as usize;
                                     let peak=audio_timeline::peak_for_frame(
@@ -10485,10 +10545,16 @@ impl eframe::App for StickApp {
                                         egui::pos2(x,clip.center().y+height*0.5)
                                     ],egui::Stroke::new(2.0,palette));
                                 }
+                                if (track.start_frame..=track.end_frame).contains(&self.current_frame) {
+                                    let x = rect.left() + (self.current_frame as f32 - 0.5) * cell_w;
+                                    ui.painter().line_segment(
+                                        [egui::pos2(x, clip.top()), egui::pos2(x, clip.bottom())],
+                                        egui::Stroke::new(1.5, egui::Color32::from_rgb(255, 214, 110)));
+                                }
                                 // Capture the initial pointer press, before egui's
                                 // drag threshold. Otherwise a short audio clip can
                                 // slip out from under the pointer before drag_started().
-                                if pointer_pressed && pointer_pos.is_some_and(|pos|clip.contains(pos)) {
+                                if pointer_pressed && ui.rect_contains_pointer(clip) {
                                     self.audio_drag_origin=Some((audio_index,track.start_frame));
                                     self.audio_drag_pointer_x=pointer_pos.map(|pos|pos.x);
                                     self.audio_drag_undo_captured=false;
@@ -13158,6 +13224,23 @@ mod tool_discovery_tests {
         app.set_perspective_visible(false);
         assert!(!app.perspective_visible());
         assert!(app.project.layers[idx].locked);
+    }
+
+    #[test]
+    fn transport_jump_does_not_extend_or_edit_the_document() {
+        let mut app = StickApp::new(&egui::Context::default());
+        app.config.sound_effects_enabled = false;
+        app.timeline_length = 5;
+        app.project.total_frames = 5;
+        app.has_unsaved_changes = false;
+        app.advanced_selected_cels.push(advanced_timeline::CelAddress { layer: 0, frame: 1 });
+        app.jump_to_frame(19);
+        assert_eq!(app.current_frame, 19);
+        assert!(app.advanced_selected_cels.is_empty());
+        app.jump_to_frame(0);
+        assert_eq!(app.current_frame, 1);
+        assert_eq!((app.timeline_length, app.project.total_frames), (5, 5));
+        assert!(!app.has_unsaved_changes);
     }
 
     #[test]
