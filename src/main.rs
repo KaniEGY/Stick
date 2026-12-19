@@ -1237,6 +1237,13 @@ fn setup_custom_fonts(ctx: &egui::Context) {
     for (index, name) in preferred.into_iter().enumerate() {
         family.insert(index.min(family.len()), name);
     }
+    // Larger, heavier guide headings with installed Arabic and symbol fallbacks.
+    let mut headings=family.clone();
+    if let Ok(bytes)=std::fs::read(r"C:\Windows\Fonts\seguisb.ttf") {
+        fonts.font_data.insert("guide_semibold".into(),egui::FontData::from_owned(bytes));
+        headings.insert(0,"guide_semibold".into());
+    }
+    fonts.families.insert(egui::FontFamily::Name("Stick Guide".into()),headings);
     ctx.set_fonts(fonts);
 }
 
@@ -2441,7 +2448,13 @@ impl StickApp {
         }).unwrap_or_default();
         for event in events {
             match event {
-                OnlineEvent::Connected(project) => {
+                OnlineEvent::Connected(project,title,room_code) => {
+                    if let Some(session)=&mut self.online_session {
+                        self.online_code_input=room_code.clone();
+                        self.online_room_name=title.clone();
+                        session.room_code=room_code;
+                        session.title=title;
+                    }
                     if self.has_unsaved_changes {
                         if let Err(err) = persistence::atomic_save::write_recovery_snapshot(&self.project, "online_before_join") {
                             self.online_message = format!("Cannot back up local work: {}", err);
@@ -2556,6 +2569,11 @@ impl StickApp {
                 }
                 OnlineEvent::Notice(message) => self.online_message = message,
                 OnlineEvent::Disconnected(message) => {
+                    if self.online_session.as_ref().is_some_and(|s|s.is_host && s.internet &&
+                        s.internet_invite.lock().is_ok_and(|i|i.is_none())) {
+                        self.workspace_mode=WorkspaceMode::OnlineLobby;
+                        self.online_page=OnlinePage::CreateRoom;
+                    }
                     self.online_message = message;
                     self.online_session = None;
             self.room_view.avatars.clear(); self.pending_online_rename=None;
@@ -5294,6 +5312,291 @@ impl StickApp {
         self.status_message = format!("Canvas / مقاسات اللوحة: {width} × {height}");
     }
 
+    fn tool_rail(&mut self,ctx:&egui::Context,lang:AppLang,initial_width:f32) {
+        // Keep keyboard hints in the narrow rail. Dragging back reveals tool names.
+        if self.config.show_left_dock {
+        egui::SidePanel::left("tools_panel").resizable(true).default_width(initial_width).min_width(94.0).show(ctx, |ui| {
+            let compact=ui.available_width()<150.;
+            ui.spacing_mut().item_spacing=egui::vec2(4.,4.);
+            ui.vertical_centered(|ui| {
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    if ui.small_button("◀")
+                        .on_hover_text(tr(lang,"Collapse tools panel","إخفاء شريط الأدوات"))
+                        .clicked() {
+                        self.config.show_left_dock=false;
+                        self.config.save();
+                    }
+                    if !compact {ui.strong(tr(lang, "Drawing Tools", "أدوات الرسم"));}
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui|{
+                    if compact { ui.spacing_mut().button_padding=egui::vec2(3.,3.);ui.spacing_mut().item_spacing.x=2.; }
+                    let aux=if compact {22.}else{36.};
+                    if ui.button("⚙")
+                        .on_hover_text(tr(lang,"Pose rig settings","إعدادات الهيكل"))
+                        .clicked(){
+                            self.show_assets_library=true;
+                        }
+                    let (pose_rect,pose_response)=ui.allocate_exact_size(
+                        egui::vec2(aux,28.0),egui::Sense::click());
+                    if pose_response.clicked() {
+                        self.toggle_pose_rig();
+                    }
+                    ui.painter().rect_filled(pose_rect,6.0,
+                        if self.project.pose_guide.visible {egui::Color32::from_rgb(65,58,28)}
+                        else if pose_response.hovered(){egui::Color32::from_rgb(55,73,84)}
+                        else{egui::Color32::from_rgb(40,46,52)});
+                    draw_pose_rig_icon(ui.painter(),pose_rect.shrink(3.0),self.project.pose_guide.visible);
+                    let pose_response=pose_response.on_hover_text(tr(lang,
+                        "Click to show and move the rig. Click again to hide it.",
+                        "اضغط عشان تظهر الهيكل وتحرّك مفاصله. اضغط تاني عشان تخفيه."));
+                    if pose_response.secondary_clicked() {
+                        self.show_assets_library = true;
+                    }
+                    let (grid_rect,grid_response)=ui.allocate_exact_size(egui::vec2(aux,28.0),egui::Sense::click());
+                    let active=self.perspective_visible();
+                    ui.painter().rect_filled(grid_rect,6.0,if active {egui::Color32::from_rgb(30,75,88)}
+                        else if grid_response.hovered(){egui::Color32::from_rgb(55,73,84)}
+                        else{egui::Color32::from_rgb(40,46,52)});
+                    let inner=grid_rect.shrink2(egui::vec2(if compact {3.}else{8.},5.0));
+                    let stroke=egui::Stroke::new(1.4,egui::Color32::from_rgb(73,207,239));
+                    ui.painter().rect_stroke(inner,1.0,stroke);
+                    for part in [1.0/3.0,2.0/3.0] {
+                        let x=inner.left()+inner.width()*part;
+                        let y=inner.top()+inner.height()*part;
+                        ui.painter().line_segment([egui::pos2(x,inner.top()),egui::pos2(x,inner.bottom())],stroke);
+                        ui.painter().line_segment([egui::pos2(inner.left(),y),egui::pos2(inner.right(),y)],stroke);
+                    }
+                    if grid_response.clicked(){self.set_perspective_visible(!active);}
+                    grid_response.on_hover_text(tr(lang,"Perspective: click to show/hide; right-click for settings.",
+                        "المنظور: كلك شمال للإظهار والإخفاء، وكلك يمين للإعدادات.")).context_menu(|ui| {
+                        if ui.button(tr(lang,"Perspective settings","إعدادات المنظور")).clicked() {
+                            self.settings_tab=6;self.show_settings_dialog=true;ui.close_menu();
+                        }
+                        if ui.button(tr(lang,"Show / hide","إظهار / إخفاء")).clicked() {
+                            self.set_perspective_visible(!self.perspective_visible());ui.close_menu();
+                        }
+                        if let Some(idx)=self.perspective_layer_index() {
+                            if ui.button(tr(lang,"Lock / unlock guide","قفل / فتح قفل المنظور")).clicked() {
+                                self.toggle_layer_lock(idx);ui.close_menu();
+                            }
+                        if ui.button(tr(lang,"Delete perspective guide","حذف طبقة المنظور")).clicked(){self.pending_delete_layer=Some(idx);ui.close_menu();}
+                        }
+                    });
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().max_height((ui.available_height()-if compact {65.}else{88.}).max(60.)).auto_shrink([false, false]).show(ui, |ui| {
+                    for tool in TOOLBAR_ITEMS {
+                        if matches!(tool,ActiveToolUI::VectorPen|ActiveToolUI::Text|ActiveToolUI::HandCanvas) {
+                            ui.add_space(2.);ui.separator();
+                        }
+                        let selected = self.active_tool_ui == tool;
+                        let name = if tool == ActiveToolUI::SelectLasso {
+                            self.selection_mode_label(lang)
+                        } else { tool_display_name(tool, lang) };
+                        let tool_color = if tool == ActiveToolUI::SelectLasso {
+                            self.selection_mode_color()
+                        } else { get_tool_ui_color(tool) };
+                        let key = tool_shortcut(tool, &self.config);
+                        let width = ui.available_width().max(64.0);
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::vec2(width, 34.0), egui::Sense::click()
+                        );
+                        let bg = if selected {tool_color.gamma_multiply(0.17)}
+                            else if response.hovered(){egui::Color32::from_rgb(48,59,76)}
+                            else {egui::Color32::from_white_alpha(4)};
+                        ui.painter().rect_filled(rect,8.0,bg);
+                        if selected {
+                            ui.painter().rect_stroke(rect.shrink(0.7),8.0,egui::Stroke::new(1.1,tool_color.gamma_multiply(0.62)));
+                            ui.painter().rect_filled(egui::Rect::from_center_size(rect.left_center()+egui::vec2(2.0,0.0),
+                                egui::vec2(3.0,17.0)),1.5,tool_color);
+                        }
+                        if self.online_session.is_some() {
+                            if let Some(member) = self.online_participants.iter().find(|p|
+                                self.online_session.as_ref().is_some_and(|s|p.id==s.member_id())) {
+                                let rgb = member.color;
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_max(
+                                        rect.right_top()+egui::vec2(-4.0,4.0),
+                                        rect.right_bottom()+egui::vec2(-2.0,-4.0)),
+                                    2.0,egui::Color32::from_rgb(rgb[0],rgb[1],rgb[2]));
+                            }
+                        }
+                        let icon_rect=egui::Rect::from_center_size(rect.left_center()+egui::vec2(if compact{17.}else{22.},0.),egui::vec2(25.,25.));
+                        let pad=icon_rect.expand(1.0);
+                        ui.painter().rect_filled(pad,7.,tool_color.gamma_multiply(if selected {0.19}else{0.075}));
+                        let hint_width=if !key.is_empty() && key.chars().count()<=3 {31.0}else{0.0};
+                        if hint_width>0.0 {
+                            let cap=egui::Rect::from_center_size(rect.right_center()-egui::vec2(19.,0.),egui::vec2(25.,19.));
+                            ui.painter().rect_filled(cap,4.,egui::Color32::from_black_alpha(56));
+                            ui.painter().text(cap.center(),egui::Align2::CENTER_CENTER,key,egui::FontId::monospace(10.5),
+                                egui::Color32::from_rgb(176,194,218));
+                        }
+                        if tool == ActiveToolUI::SelectLasso {
+                            let c=icon_rect.center();
+                            let pts=[c+egui::vec2(-10.,-7.),c+egui::vec2(7.,-10.),
+                                c+egui::vec2(11.,5.),c+egui::vec2(-3.,10.),c+egui::vec2(-11.,3.)];
+                            ui.painter().add(egui::Shape::closed_line(pts.to_vec(),egui::Stroke::new(1.8,tool_color)));
+                            for pt in pts {ui.painter().circle_filled(pt,1.7,tool_color);}
+                            let mark=match self.selection_mode {1=>"✦",2=>"+",_=>"·"};
+                            ui.painter().text(c,egui::Align2::CENTER_CENTER,mark,egui::FontId::proportional(13.),tool_color);
+                        } else {
+                            draw_tool_ui_icon(ui.painter(), icon_rect, tool, selected);
+                        }
+                        if !compact {
+                        ui.painter().with_clip_rect(ui.clip_rect().intersect(egui::Rect::from_min_max(
+                            rect.min,rect.max-egui::vec2(hint_width+6.,0.)))).text(
+                            rect.left_center() + egui::vec2(43.0, 0.0),
+                            egui::Align2::LEFT_CENTER,
+                            name.clone(),
+                            egui::FontId::proportional(14.0),
+                            egui::Color32::WHITE,
+                        );
+                        }
+                        let shortcut_hint = format!("{}: {}", tr(lang, "Shortcut", "الاختصار"), key);
+                        let response = response.on_hover_text(format!("{} — {}", name, shortcut_hint));
+                        response.context_menu(|ui| {
+                            ui.strong(tr(lang, "Quick tool options", "اختيارات الأداة السريعة"));
+                            ui.separator();
+                            match tool {
+                                ActiveToolUI::SelectLasso => {
+                                    for (mode,en,ar) in [(0u8,"Free","تحديد حر"),(1,"Smart","تحديد ذكي"),(2,"Manual","تحديد يدوي")] {
+                                        if ui.selectable_label(self.selection_mode==mode,tr(lang,en,ar)).clicked() {
+                                            if mode==0 {self.clear_cel_selection();}
+                                            self.selection_mode=mode;
+                                            self.active_tool_ui=ActiveToolUI::SelectLasso;
+                                            self.refresh_pixel_selection_preview(ctx);
+                                            ui.close_menu();
+                                        }
+                                    }
+                                    if ui.button(tr(lang,"Deselect","إلغاء التحديد")).clicked() {
+                                        self.clear_cel_selection(); ui.close_menu();
+                                    }
+                                }
+                                ActiveToolUI::Sculpt => {
+                                    ui.add(egui::Slider::new(&mut self.sculpt_radius,8.0..=360.0)
+                                        .text(tr(lang,"Radius","حجم الصباع")));
+                                    ui.add(egui::Slider::new(&mut self.sculpt_strength,0.05..=1.0)
+                                        .text(tr(lang,"Strength","القوة")));
+                                }
+                                ActiveToolUI::VectorDirectSelect => {
+                                    ui.strong(tr(lang,"Vector node density","كثافة نقاط الفيكتور"));
+                                    let mut density=vector_density_from_tolerance(self.vector_tolerance);
+                                    if ui.add(egui::Slider::new(&mut density,10.0..=100.0)
+                                        .suffix("%").text(tr(lang,"Node density","نسبة النقاط"))).changed() {
+                                        self.vector_tolerance=vector_tolerance_from_density(density);
+                                    }
+                                    ui.small(tr(lang,
+                                        "Right-click a node to delete it, or right-click a selected vector segment to insert a node.",
+                                        "كلك يمين على نقطة يحذفها، أو كلك يمين على خط فيكتور محدد يضيف نقطة."));
+                                }
+                                ActiveToolUI::VectorPen => {
+                                    let mut density=vector_density_from_tolerance(self.vector_tolerance);
+                                    if ui.add(egui::Slider::new(&mut density,10.0..=100.0)
+                                        .suffix("%").text(tr(lang,"Node density","نسبة النقاط"))).changed() {
+                                        self.vector_tolerance=vector_tolerance_from_density(density);
+                                    }
+                                }
+                                ActiveToolUI::ShapeLine => {
+                                    for (kind, en, ar) in [
+                                        (GeometricShapeKind::StraightLine, "Line", "خط"),
+                                        (GeometricShapeKind::Circle, "Circle", "دائرة"),
+                                        (GeometricShapeKind::Square, "Square", "مربع"),
+                                        (GeometricShapeKind::Rectangle, "Rectangle", "مستطيل"),
+                                        (GeometricShapeKind::Triangle, "Triangle", "مثلث"),
+                                        (GeometricShapeKind::Pentagon, "Pentagon", "خماسي"),
+                                    ] {
+                                        if ui.selectable_label(self.selected_shape_kind == kind, tr(lang, en, ar)).clicked() {
+                                            self.selected_shape_kind = kind;
+                                            self.active_tool_ui = ActiveToolUI::ShapeLine;
+                                            ui.close_menu();
+                                        }
+                                    }
+                                }
+                                ActiveToolUI::Brush => {
+                                    if ui.selectable_label(self.motion.active,tr(lang,"Wiggle","متحرّكة")).clicked(){
+                                        self.activate_wiggle();ui.close_menu();
+                                    }
+                                    for (preset, en, ar) in KritaBrushPreset::MENU {
+
+                                        let label = tr(lang, en, ar);
+                                        if ui.selectable_label(!self.motion.active && self.active_krita_brush == preset, label).clicked() {
+                                            self.motion.active=false;
+                                            self.active_custom_brush = None;
+                                            self.active_krita_brush = preset;
+                                            self.brush_opacity = preset.default_opacity();
+                                            self.active_tool_ui = ActiveToolUI::Brush;
+                                            ui.close_menu();
+                                        }
+                                    }
+                                }
+                                ActiveToolUI::EraserRed | ActiveToolUI::EraserGreen => {
+                                    ui.add(egui::Slider::new(&mut self.eraser_full_size,2.0..=120.0)
+                                        .text(tr(lang,"Size","الحجم")));
+                                    ui.selectable_value(&mut self.eraser_mode,eraser_tools::EraserMode::Partial,
+                                        tr(lang,"Partial erase","مسح جزئي"));
+                                    ui.selectable_value(&mut self.eraser_mode,eraser_tools::EraserMode::WholeStroke,
+                                        tr(lang,"Whole-stroke erase","مسح كامل"));
+                                }
+                                ActiveToolUI::HandCanvas => {
+                                    if ui.button(tr(lang,"Mirror view left/right","عكس الكانفا يمين/شمال")).clicked(){
+                                        self.canvas_flip_h=!self.canvas_flip_h;ui.close_menu();
+                                    }
+                                    if ui.button(tr(lang,"Flip view top/bottom","عكس الكانفا فوق/تحت")).clicked(){
+                                        self.canvas_flip_v=!self.canvas_flip_v;ui.close_menu();
+                                    }
+                                    if ui.button(tr(lang, "Reset canvas view", "إرجاع عرض الكانفا")).clicked() {
+                                        self.canvas_rotation_deg = 0.0;
+                                        self.canvas_flip_h = false;
+                                        self.canvas_flip_v = false;
+                                        ui.close_menu();
+                                    }
+                                }
+                                _ => {
+                                    if ui.button(tr(lang, "Open tool properties", "افتح خصائص الأداة")).clicked() {
+                                        self.active_tool_ui = tool;
+                                        self.config.show_right_dock = true;
+                                        self.config.save();
+                                        ui.close_menu();
+                                    }
+                                }
+                            }
+                        });
+                        if response.clicked() {
+                            self.active_tool_ui = if tool==ActiveToolUI::EraserGreen {
+                                ActiveToolUI::EraserRed
+                            } else {tool};
+                            self.right_panel_tab = 0;
+                            self.play_sfx(SfxType::ToolSelect(tool as u8));
+                        }
+                        ui.add_space(3.0);
+                    }
+                });
+                ui.separator();
+                let help=tr(lang,"Keyboard shortcuts","شرح الاختصارات");
+                let guide=if compact {"F1".to_owned()}else{format!("{help}   F1")};
+                if ui.small_button(guide).on_hover_text(help).clicked(){ self.show_shortcuts_dialog=true; }
+                if !compact {ui.label(tr(lang, "Current color", "اللون الحالي"));}
+                ui.color_edit_button_srgba_unmultiplied(&mut self.brush_color);
+            });
+        });
+
+        } else {
+            egui::Area::new(egui::Id::new("restore_left_dock_edge"))
+                .anchor(egui::Align2::LEFT_CENTER,egui::vec2(0.0,0.0))
+                .order(egui::Order::Foreground)
+                .show(ctx,|ui| {
+                    if ui.add_sized([24.0,64.0],egui::Button::new("▶"))
+                        .on_hover_text(tr(lang,"Show tools panel","إظهار شريط الأدوات"))
+                        .clicked() {
+                        self.config.show_left_dock=true;
+                        self.config.save();
+                    }
+                });
+        }
+    }
+
     fn render_tool_properties_ui(&mut self, ui: &mut egui::Ui, lang: AppLang) {
         if self.right_panel_tab == 2 {
             if let Some(index) = self.selected_media_idx {
@@ -6783,12 +7086,16 @@ impl eframe::App for StickApp {
                 .collapsible(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(tr(lang, "The tool names and keys below match your current settings.", "الأسماء والاختصارات دي مطابقة لإعداداتك الحالية."));
+                    room_ui::paragraph(ui,lang,"These shortcuts follow your current settings.","دي اختصارات الأدوات حسب إعداداتك الحالية.",studio_ui::SKY);
                     ui.separator();
                     egui::ScrollArea::vertical().max_height(440.0).show(ui, |ui| {
                         for tool in TOOLBAR_ITEMS {
                             ui.horizontal(|ui| {
-                                ui.label(tool_display_name(tool, lang));
+                                let (rect,_)=ui.allocate_exact_size(egui::vec2(29.,29.),egui::Sense::hover());
+                                let tint=get_tool_ui_color(tool);
+                                ui.painter().rect_filled(rect,6.,tint.gamma_multiply(0.12));
+                                draw_tool_ui_icon(ui.painter(),rect.shrink(3.),tool,false);
+                                ui.label(egui::RichText::new(tool_display_name(tool, lang)).font(room_ui::guide_font(15.)).strong());
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.monospace(tool_shortcut(tool, &self.config));
                                 });
@@ -6829,7 +7136,7 @@ impl eframe::App for StickApp {
                             });
                         }
                         ui.separator();
-                        ui.label(tr(lang, "Brush colors: right panel, under Colors. Onion Skin: Animation workspace, above the Timeline.", "الألوان: في اللوحة اليمنى تحت عنوان الألوان. عرض الفريمات المجاورة: في وضع الأنيميشن فوق التايم لاين."));
+                        room_ui::paragraph(ui,lang,"Pick a brush color in the right panel. In Animation, find onion skin above the timeline.","اختار لون الفرشة من لوحة الألوان على اليمين. في وضع الأنيميشن هتلاقي عرض الفريمات المجاورة فوق التايم لاين.",studio_ui::MINT);
                     });
                     ui.separator();
                     if ui.button(tr(lang, "Close (F1)", "إغلاق (F1)")).clicked() {
@@ -7047,7 +7354,11 @@ impl eframe::App for StickApp {
                         egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
                             for (index, tool) in TOOLBAR_ITEMS.iter().copied().enumerate() {
                                 ui.horizontal(|ui| {
-                                    ui.label(tool_display_name(tool, lang));
+                                    let (rect,_)=ui.allocate_exact_size(egui::vec2(29.,29.),egui::Sense::hover());
+                                let tint=get_tool_ui_color(tool);
+                                ui.painter().rect_filled(rect,6.,tint.gamma_multiply(0.12));
+                                draw_tool_ui_icon(ui.painter(),rect.shrink(3.),tool,false);
+                                ui.label(egui::RichText::new(tool_display_name(tool, lang)).font(room_ui::guide_font(15.)).strong());
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         let is_listening = self.listening_shortcut_idx == Some(index);
                                         let caption = if is_listening {
@@ -7741,8 +8052,9 @@ impl eframe::App for StickApp {
                                 [64,185,250], [247,115,87], [159,125,248], [47,207,147],
                                 [240,186,54], [229,98,184], [76,200,210], [248,102,135],
                             ];
+                            egui::ScrollArea::vertical().max_height((ctx.screen_rect().height()*0.5).max(155.)).show(ui,|ui|{
                             for participant in self.online_participants.clone() {
-                                let member_row = ui.horizontal(|ui| {
+                                let member_row = ui.horizontal_wrapped(|ui| {
                                     let color = egui::Color32::from_rgb(
                                         participant.color[0], participant.color[1], participant.color[2]);
                                     room_ui::avatar(ui,&participant,&self.room_view.avatars);
@@ -7811,6 +8123,7 @@ impl eframe::App for StickApp {
                                 });
                                 ui.separator();
                             }
+                            });
                             room_ui::paragraph(ui,lang,"On normal exit the earliest remaining guest takes over. A crash can end the room.",
                                 "لما تخرج بشكل عادي، أقدم مشارك موجود بيستلم الاستضافة. لو الجهاز فصل فجأة، الغرفة ممكن تقفل.",studio_ui::SKY);
                         });
@@ -8022,288 +8335,7 @@ impl eframe::App for StickApp {
                     }
                 });
         }
-        // Keep keyboard hints in the narrow rail. Dragging back reveals tool names.
-        if self.config.show_left_dock {
-        egui::SidePanel::left("tools_panel").resizable(true).default_width(210.0).min_width(94.0).show(ctx, |ui| {
-            let compact=ui.available_width()<150.;
-            ui.spacing_mut().item_spacing=egui::vec2(4.,4.);
-            ui.vertical_centered(|ui| {
-                ui.add_space(3.0);
-                ui.horizontal(|ui| {
-                    if ui.small_button("◀")
-                        .on_hover_text(tr(lang,"Collapse tools panel","إخفاء شريط الأدوات"))
-                        .clicked() {
-                        self.config.show_left_dock=false;
-                        self.config.save();
-                    }
-                    if !compact {ui.strong(tr(lang, "Drawing Tools", "أدوات الرسم"));}
-                });
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui|{
-                    if compact { ui.spacing_mut().button_padding=egui::vec2(3.,3.);ui.spacing_mut().item_spacing.x=2.; }
-                    let aux=if compact {22.}else{36.};
-                    if ui.button("⚙")
-                        .on_hover_text(tr(lang,"Pose rig settings","إعدادات الهيكل"))
-                        .clicked(){
-                            self.show_assets_library=true;
-                        }
-                    let (pose_rect,pose_response)=ui.allocate_exact_size(
-                        egui::vec2(aux,28.0),egui::Sense::click());
-                    if pose_response.clicked() {
-                        self.toggle_pose_rig();
-                    }
-                    ui.painter().rect_filled(pose_rect,6.0,
-                        if self.project.pose_guide.visible {egui::Color32::from_rgb(65,58,28)}
-                        else if pose_response.hovered(){egui::Color32::from_rgb(55,73,84)}
-                        else{egui::Color32::from_rgb(40,46,52)});
-                    draw_pose_rig_icon(ui.painter(),pose_rect.shrink(3.0),self.project.pose_guide.visible);
-                    let pose_response=pose_response.on_hover_text(tr(lang,
-                        "Click to show and move the rig. Click again to hide it.",
-                        "اضغط عشان تظهر الهيكل وتحرّك مفاصله. اضغط تاني عشان تخفيه."));
-                    if pose_response.secondary_clicked() {
-                        self.show_assets_library = true;
-                    }
-                    let (grid_rect,grid_response)=ui.allocate_exact_size(egui::vec2(aux,28.0),egui::Sense::click());
-                    let active=self.perspective_visible();
-                    ui.painter().rect_filled(grid_rect,6.0,if active {egui::Color32::from_rgb(30,75,88)}
-                        else if grid_response.hovered(){egui::Color32::from_rgb(55,73,84)}
-                        else{egui::Color32::from_rgb(40,46,52)});
-                    let inner=grid_rect.shrink2(egui::vec2(8.0,5.0));
-                    let stroke=egui::Stroke::new(1.4,egui::Color32::from_rgb(73,207,239));
-                    ui.painter().rect_stroke(inner,1.0,stroke);
-                    for part in [1.0/3.0,2.0/3.0] {
-                        let x=inner.left()+inner.width()*part;
-                        let y=inner.top()+inner.height()*part;
-                        ui.painter().line_segment([egui::pos2(x,inner.top()),egui::pos2(x,inner.bottom())],stroke);
-                        ui.painter().line_segment([egui::pos2(inner.left(),y),egui::pos2(inner.right(),y)],stroke);
-                    }
-                    if grid_response.clicked(){self.set_perspective_visible(!active);}
-                    grid_response.on_hover_text(tr(lang,"Perspective: click to show/hide; right-click for settings.",
-                        "المنظور: كلك شمال للإظهار والإخفاء، وكلك يمين للإعدادات.")).context_menu(|ui| {
-                        if ui.button(tr(lang,"Perspective settings","إعدادات المنظور")).clicked() {
-                            self.settings_tab=6;self.show_settings_dialog=true;ui.close_menu();
-                        }
-                        if ui.button(tr(lang,"Show / hide","إظهار / إخفاء")).clicked() {
-                            self.set_perspective_visible(!self.perspective_visible());ui.close_menu();
-                        }
-                        if let Some(idx)=self.perspective_layer_index() {
-                            if ui.button(tr(lang,"Lock / unlock guide","قفل / فتح قفل المنظور")).clicked() {
-                                self.toggle_layer_lock(idx);ui.close_menu();
-                            }
-                        if ui.button(tr(lang,"Delete perspective guide","حذف طبقة المنظور")).clicked(){self.pending_delete_layer=Some(idx);ui.close_menu();}
-                        }
-                    });
-                });
-                ui.separator();
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    for tool in TOOLBAR_ITEMS {
-                        if matches!(tool,ActiveToolUI::VectorPen|ActiveToolUI::Text|ActiveToolUI::HandCanvas) {
-                            ui.add_space(2.);ui.separator();
-                        }
-                        let selected = self.active_tool_ui == tool;
-                        let name = if tool == ActiveToolUI::SelectLasso {
-                            self.selection_mode_label(lang)
-                        } else { tool_display_name(tool, lang) };
-                        let tool_color = if tool == ActiveToolUI::SelectLasso {
-                            self.selection_mode_color()
-                        } else { get_tool_ui_color(tool) };
-                        let key = tool_shortcut(tool, &self.config);
-                        let width = ui.available_width().max(64.0);
-                        let (rect, response) = ui.allocate_exact_size(
-                            egui::vec2(width, 34.0), egui::Sense::click()
-                        );
-                        let bg = if selected {tool_color.gamma_multiply(0.17)}
-                            else if response.hovered(){egui::Color32::from_rgb(48,59,76)}
-                            else {egui::Color32::from_white_alpha(4)};
-                        ui.painter().rect_filled(rect,8.0,bg);
-                        if selected {
-                            ui.painter().rect_stroke(rect.shrink(0.7),8.0,egui::Stroke::new(1.1,tool_color.gamma_multiply(0.62)));
-                            ui.painter().rect_filled(egui::Rect::from_center_size(rect.left_center()+egui::vec2(2.0,0.0),
-                                egui::vec2(3.0,17.0)),1.5,tool_color);
-                        }
-                        if self.online_session.is_some() {
-                            if let Some(member) = self.online_participants.iter().find(|p|
-                                self.online_session.as_ref().is_some_and(|s|p.id==s.member_id())) {
-                                let rgb = member.color;
-                                ui.painter().rect_filled(
-                                    egui::Rect::from_min_max(
-                                        rect.right_top()+egui::vec2(-4.0,4.0),
-                                        rect.right_bottom()+egui::vec2(-2.0,-4.0)),
-                                    2.0,egui::Color32::from_rgb(rgb[0],rgb[1],rgb[2]));
-                            }
-                        }
-                        let icon_rect=egui::Rect::from_center_size(rect.left_center()+egui::vec2(22.,0.),egui::vec2(25.,25.));
-                        let pad=icon_rect.expand(1.0);
-                        ui.painter().rect_filled(pad,7.,tool_color.gamma_multiply(if selected {0.19}else{0.075}));
-                        let hint_width=if !key.is_empty() && key.chars().count()<=3 {31.0}else{0.0};
-                        if hint_width>0.0 {
-                            let cap=egui::Rect::from_center_size(rect.right_center()-egui::vec2(19.,0.),egui::vec2(25.,19.));
-                            ui.painter().rect_filled(cap,4.,egui::Color32::from_black_alpha(56));
-                            ui.painter().text(cap.center(),egui::Align2::CENTER_CENTER,key,egui::FontId::monospace(10.5),
-                                egui::Color32::from_rgb(176,194,218));
-                        }
-                        if tool == ActiveToolUI::SelectLasso {
-                            let c=icon_rect.center();
-                            let pts=[c+egui::vec2(-10.,-7.),c+egui::vec2(7.,-10.),
-                                c+egui::vec2(11.,5.),c+egui::vec2(-3.,10.),c+egui::vec2(-11.,3.)];
-                            ui.painter().add(egui::Shape::closed_line(pts.to_vec(),egui::Stroke::new(1.8,tool_color)));
-                            for pt in pts {ui.painter().circle_filled(pt,1.7,tool_color);}
-                            let mark=match self.selection_mode {1=>"✦",2=>"+",_=>"·"};
-                            ui.painter().text(c,egui::Align2::CENTER_CENTER,mark,egui::FontId::proportional(13.),tool_color);
-                        } else {
-                            draw_tool_ui_icon(ui.painter(), icon_rect, tool, selected);
-                        }
-                        if !compact {
-                        ui.painter().with_clip_rect(ui.clip_rect().intersect(egui::Rect::from_min_max(
-                            rect.min,rect.max-egui::vec2(hint_width+6.,0.)))).text(
-                            rect.left_center() + egui::vec2(43.0, 0.0),
-                            egui::Align2::LEFT_CENTER,
-                            name.clone(),
-                            egui::FontId::proportional(14.0),
-                            egui::Color32::WHITE,
-                        );
-                        }
-                        let shortcut_hint = format!("{}: {}", tr(lang, "Shortcut", "الاختصار"), key);
-                        let response = response.on_hover_text(format!("{} — {}", name, shortcut_hint));
-                        response.context_menu(|ui| {
-                            ui.strong(tr(lang, "Quick tool options", "اختيارات الأداة السريعة"));
-                            ui.separator();
-                            match tool {
-                                ActiveToolUI::SelectLasso => {
-                                    for (mode,en,ar) in [(0u8,"Free","تحديد حر"),(1,"Smart","تحديد ذكي"),(2,"Manual","تحديد يدوي")] {
-                                        if ui.selectable_label(self.selection_mode==mode,tr(lang,en,ar)).clicked() {
-                                            if mode==0 {self.clear_cel_selection();}
-                                            self.selection_mode=mode;
-                                            self.active_tool_ui=ActiveToolUI::SelectLasso;
-                                            self.refresh_pixel_selection_preview(ctx);
-                                            ui.close_menu();
-                                        }
-                                    }
-                                    if ui.button(tr(lang,"Deselect","إلغاء التحديد")).clicked() {
-                                        self.clear_cel_selection(); ui.close_menu();
-                                    }
-                                }
-                                ActiveToolUI::Sculpt => {
-                                    ui.add(egui::Slider::new(&mut self.sculpt_radius,8.0..=360.0)
-                                        .text(tr(lang,"Radius","حجم الصباع")));
-                                    ui.add(egui::Slider::new(&mut self.sculpt_strength,0.05..=1.0)
-                                        .text(tr(lang,"Strength","القوة")));
-                                }
-                                ActiveToolUI::VectorDirectSelect => {
-                                    ui.strong(tr(lang,"Vector node density","كثافة نقاط الفيكتور"));
-                                    let mut density=vector_density_from_tolerance(self.vector_tolerance);
-                                    if ui.add(egui::Slider::new(&mut density,10.0..=100.0)
-                                        .suffix("%").text(tr(lang,"Node density","نسبة النقاط"))).changed() {
-                                        self.vector_tolerance=vector_tolerance_from_density(density);
-                                    }
-                                    ui.small(tr(lang,
-                                        "Right-click a node to delete it, or right-click a selected vector segment to insert a node.",
-                                        "كلك يمين على نقطة يحذفها، أو كلك يمين على خط فيكتور محدد يضيف نقطة."));
-                                }
-                                ActiveToolUI::VectorPen => {
-                                    let mut density=vector_density_from_tolerance(self.vector_tolerance);
-                                    if ui.add(egui::Slider::new(&mut density,10.0..=100.0)
-                                        .suffix("%").text(tr(lang,"Node density","نسبة النقاط"))).changed() {
-                                        self.vector_tolerance=vector_tolerance_from_density(density);
-                                    }
-                                }
-                                ActiveToolUI::ShapeLine => {
-                                    for (kind, en, ar) in [
-                                        (GeometricShapeKind::StraightLine, "Line", "خط"),
-                                        (GeometricShapeKind::Circle, "Circle", "دائرة"),
-                                        (GeometricShapeKind::Square, "Square", "مربع"),
-                                        (GeometricShapeKind::Rectangle, "Rectangle", "مستطيل"),
-                                        (GeometricShapeKind::Triangle, "Triangle", "مثلث"),
-                                        (GeometricShapeKind::Pentagon, "Pentagon", "خماسي"),
-                                    ] {
-                                        if ui.selectable_label(self.selected_shape_kind == kind, tr(lang, en, ar)).clicked() {
-                                            self.selected_shape_kind = kind;
-                                            self.active_tool_ui = ActiveToolUI::ShapeLine;
-                                            ui.close_menu();
-                                        }
-                                    }
-                                }
-                                ActiveToolUI::Brush => {
-                                    if ui.selectable_label(self.motion.active,tr(lang,"Wiggle","متحرّكة")).clicked(){
-                                        self.activate_wiggle();ui.close_menu();
-                                    }
-                                    for (preset, en, ar) in KritaBrushPreset::MENU {
-
-                                        let label = tr(lang, en, ar);
-                                        if ui.selectable_label(!self.motion.active && self.active_krita_brush == preset, label).clicked() {
-                                            self.motion.active=false;
-                                            self.active_custom_brush = None;
-                                            self.active_krita_brush = preset;
-                                            self.brush_opacity = preset.default_opacity();
-                                            self.active_tool_ui = ActiveToolUI::Brush;
-                                            ui.close_menu();
-                                        }
-                                    }
-                                }
-                                ActiveToolUI::EraserRed | ActiveToolUI::EraserGreen => {
-                                    ui.add(egui::Slider::new(&mut self.eraser_full_size,2.0..=120.0)
-                                        .text(tr(lang,"Size","الحجم")));
-                                    ui.selectable_value(&mut self.eraser_mode,eraser_tools::EraserMode::Partial,
-                                        tr(lang,"Partial erase","مسح جزئي"));
-                                    ui.selectable_value(&mut self.eraser_mode,eraser_tools::EraserMode::WholeStroke,
-                                        tr(lang,"Whole-stroke erase","مسح كامل"));
-                                }
-                                ActiveToolUI::HandCanvas => {
-                                    if ui.button(tr(lang,"Mirror view left/right","عكس الكانفا يمين/شمال")).clicked(){
-                                        self.canvas_flip_h=!self.canvas_flip_h;ui.close_menu();
-                                    }
-                                    if ui.button(tr(lang,"Flip view top/bottom","عكس الكانفا فوق/تحت")).clicked(){
-                                        self.canvas_flip_v=!self.canvas_flip_v;ui.close_menu();
-                                    }
-                                    if ui.button(tr(lang, "Reset canvas view", "إرجاع عرض الكانفا")).clicked() {
-                                        self.canvas_rotation_deg = 0.0;
-                                        self.canvas_flip_h = false;
-                                        self.canvas_flip_v = false;
-                                        ui.close_menu();
-                                    }
-                                }
-                                _ => {
-                                    if ui.button(tr(lang, "Open tool properties", "افتح خصائص الأداة")).clicked() {
-                                        self.active_tool_ui = tool;
-                                        self.config.show_right_dock = true;
-                                        self.config.save();
-                                        ui.close_menu();
-                                    }
-                                }
-                            }
-                        });
-                        if response.clicked() {
-                            self.active_tool_ui = if tool==ActiveToolUI::EraserGreen {
-                                ActiveToolUI::EraserRed
-                            } else {tool};
-                            self.right_panel_tab = 0;
-                            self.play_sfx(SfxType::ToolSelect(tool as u8));
-                        }
-                        ui.add_space(3.0);
-                    }
-                });
-                ui.separator();
-                if ui.small_button(tr(lang, "? Keyboard Shortcuts (F1)", "؟ شرح الاختصارات (F1)")).clicked() {
-                    self.show_shortcuts_dialog = true;
-                }
-                ui.label(tr(lang, "Current color", "اللون الحالي"));
-                ui.color_edit_button_srgba_unmultiplied(&mut self.brush_color);
-            });
-        });
-
-        } else {
-            egui::Area::new(egui::Id::new("restore_left_dock_edge"))
-                .anchor(egui::Align2::LEFT_CENTER,egui::vec2(0.0,0.0))
-                .order(egui::Order::Foreground)
-                .show(ctx,|ui| {
-                    if ui.add_sized([24.0,64.0],egui::Button::new("▶"))
-                        .on_hover_text(tr(lang,"Show tools panel","إظهار شريط الأدوات"))
-                        .clicked() {
-                        self.config.show_left_dock=true;
-                        self.config.save();
-                    }
-                });
-        }
+        self.tool_rail(ctx,lang,210.);
         // Split dock: tools keep their own scrolling upper section; layers
         // remain in a dedicated lower section, like a painting editor.
         let mut layer_menu_action: Option<(usize, layer_ops::LayerAction)> = None;
@@ -12693,6 +12725,25 @@ mod tool_discovery_tests {
         apply_interface_preset(&mut cfg,7);
         assert_eq!(cfg.ui_style_preset,7);
         assert_eq!(cfg.ui_accent_color,[0,216,255,255]);
+    }
+
+    #[test]
+    fn narrow_rail_retains_keycaps_and_hides_names_in_both_languages(){
+        for lang in [AppLang::English,AppLang::Arabic] {
+            for width in [94.,230.] {
+                let ctx=egui::Context::default();
+                let mut app=StickApp::new(&ctx);
+                app.config.show_left_dock=true;
+                let input=egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1024.,1100.))),..Default::default()};
+                let out=ctx.run(input,|ctx|app.tool_rail(ctx,lang,width));
+                let name=tool_display_name(ActiveToolUI::Brush,lang);
+                let key=tool_shortcut(ActiveToolUI::Brush,&app.config);
+                let visible=|label:&str|out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==label));
+                assert_eq!(visible(&name),width>150.);
+                assert!(visible(key));
+                assert!(egui::containers::panel::PanelState::load(&ctx,egui::Id::new("tools_panel")).unwrap().size().x<=width+2.);
+            }
+        }
     }
 
     #[test]

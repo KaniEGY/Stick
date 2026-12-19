@@ -1,4 +1,4 @@
-use crate::{fix_ar, tr, AppLang};
+use crate::{tr, AppLang};
 use eframe::egui;
 
 // The release page and first-launch window use the SAME checked-in notes.
@@ -104,13 +104,10 @@ pub fn render_whats_new_modal(
                     ui.label(tr(lang, "No feature notes were provided.", "مفيش تفاصيل إضافية للمميزات في الإصدار ده."));
                 }
                 for item in &features {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(egui::Color32::from_rgb(34, 197, 94), "•");
-                        ui.label(match lang {
-                            AppLang::English => item.clone(),
-                            AppLang::Arabic => fix_ar(item),
-                        });
-                    });
+                    egui::Frame::none().inner_margin(7.).rounding(6.)
+                        .fill(egui::Color32::from_rgb(34, 197, 94).gamma_multiply(0.08))
+                        .show(ui,|ui|{let ink=ui.visuals().text_color();crate::room_ui::paragraph(ui,lang,item,item,ink);});
+                    ui.add_space(3.);
                 }
                 ui.add_space(10.0);
                 ui.separator();
@@ -124,13 +121,10 @@ pub fn render_whats_new_modal(
                     ui.label(tr(lang, "No additional bug fixes were listed.", "مفيش إصلاحات إضافية متسجلة للإصدار ده."));
                 }
                 for item in &bugfixes {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(egui::Color32::from_rgb(249, 115, 22), "✔");
-                        ui.label(match lang {
-                            AppLang::English => item.clone(),
-                            AppLang::Arabic => fix_ar(item),
-                        });
-                    });
+                    egui::Frame::none().inner_margin(7.).rounding(6.)
+                        .fill(egui::Color32::from_rgb(249, 115, 22).gamma_multiply(0.08))
+                        .show(ui,|ui|{let ink=ui.visuals().text_color();crate::room_ui::paragraph(ui,lang,item,item,ink);});
+                    ui.add_space(3.);
                 }
             });
 

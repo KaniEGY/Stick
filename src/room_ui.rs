@@ -39,6 +39,10 @@ pub fn paragraph(ui:&mut Ui,lang:AppLang,en:&str,ar:&str,color:C){
     }
 }
 
+pub fn guide_font(size:f32)->egui::FontId{
+    egui::FontId::new(size,egui::FontFamily::Name("Stick Guide".into()))
+}
+
 fn heading(ui:&mut Ui,lang:AppLang,icon:Icon,en:&str,ar:&str,color:C){
     let layout=if lang==AppLang::Arabic {egui::Layout::right_to_left(egui::Align::Center)}
         else {egui::Layout::left_to_right(egui::Align::Center)};
@@ -46,7 +50,7 @@ fn heading(ui:&mut Ui,lang:AppLang,icon:Icon,en:&str,ar:&str,color:C){
         let (r,_)=ui.allocate_exact_size(vec2(30.,30.),egui::Sense::hover());
         ui.painter().rect_filled(r,8.,color.gamma_multiply(0.13));
         studio_ui::icon(ui.painter(),r.center(),19.,icon,color);
-        ui.label(RichText::new(tr(lang,en,ar)).size(18.).strong().color(color));
+        ui.label(RichText::new(tr(lang,en,ar)).font(guide_font(18.)).strong().color(color));
     });
 }
 pub fn avatar(ui:&mut Ui,member:&Participant,textures:&std::collections::HashMap<u64,egui::TextureHandle>){
@@ -111,6 +115,7 @@ impl StickApp {
             project.total_frames=self.timeline_length.max(1);
             let start=if self.online_internet {OnlineSession::host_internet}else{OnlineSession::host_room};
             let session=start(title,pass,self.online_capacity,self.online_mode,project,name,level)?;
+            if !self.online_internet {self.refresh_online_rooms();}
             self.online_code_input=session.room_code.clone();
             self.online_members=1;
             self.online_session=Some(session);
@@ -251,6 +256,8 @@ impl StickApp {
         if !self.online_message.is_empty(){
             let msg=match self.online_message.as_str() {
                 "Incorrect room password"=>label("Incorrect room password","كلمة السر مش صحيحة"),
+                "Internet relay unavailable. Try LAN."|"No supported relay available"=>label("Cannot reach the relay. Retry or choose LAN.","خادم الربط مش متاح. جرّب تاني أو اختار الشبكة المحلية."),
+                "Internet room unreachable. Ask for a fresh invitation or try LAN."=>label("Ask for a fresh invitation or try LAN.","اطلب دعوة جديدة من المضيف أو جرّب الشبكة المحلية."),
                 "Room is full"=>label("Room is full","الغرفة كاملة"),
                 "Invalid name or client protocol"=>label("Update both copies of Stick.","حدّث البرنامج على الجهازين."),
                 _=>self.online_message.clone(),

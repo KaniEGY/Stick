@@ -110,7 +110,7 @@ enum Packet {
     Auth { proof: String, route:String, seat:String },
     Avatar(String),
     Receipt,
-    Welcome { project: Box<AniProject>, id:u64, can_draw:bool },
+    Welcome { project: Box<AniProject>, id:u64, can_draw:bool, title:String, room_code:String },
     Rejected { reason: String },
     Strokes { layer: usize, frame: usize, strokes: Vec<Stroke> },
     Edits { edits: Vec<ProjectEdit> },
@@ -127,7 +127,7 @@ enum Packet {
 
 #[derive(Debug)]
 pub enum OnlineEvent {
-    Connected(AniProject),
+    Connected(AniProject,String,String),
     Disconnected(String),
     Strokes { layer: usize, frame: usize, strokes: Vec<Stroke> },
     Edits(Vec<ProjectEdit>),
@@ -349,7 +349,7 @@ fn host_peer(mut stream: TcpStream, host: Arc<HostShared>, remote:Option<String>
         }
         id=previous.as_ref().map_or_else(||host.peer_ids.fetch_add(1,Ordering::Relaxed),|m|m.id);
         let can_draw=previous.as_ref().is_none_or(|m|m.can_draw);
-        packet_write(&mut stream,&Packet::Welcome{project:Box::new(public_project(project)),id,can_draw})?;
+        packet_write(&mut stream,&Packet::Welcome{project:Box::new(public_project(project)),id,can_draw,title:host.title.clone(),room_code:host.room_code.clone()})?;
         let local_color = host.local_color.lock().map(|color| *color).unwrap_or(host.local.color);
         let color = (0..MEMBER_COLORS.len()).map(|offset| member_color(id.wrapping_add(offset as u64)))
             .find(|color| *color != local_color && peers.values().all(|(_, member, _)| member.color != *color))
@@ -474,7 +474,7 @@ impl OnlineSession {
         if password.trim().chars().count()<4 {
             return Err("Internet rooms require a password of at least 4 characters".into());
         }
-        let snapshot=Packet::Welcome{project:Box::new(public_project(project.clone())),id:u64::MAX,can_draw:false};
+        let snapshot=Packet::Welcome{project:Box::new(public_project(project.clone())),id:u64::MAX,can_draw:false,title:title.clone(),room_code:"00000000".into()};
         if serde_json::to_vec(&snapshot).map_err(|e|e.to_string())?.len()>MAX_PACKET {
             return Err("Project too large for an Internet room (8 MiB snapshot limit)".into());
         }
@@ -487,7 +487,7 @@ impl OnlineSession {
         internet:bool,standby:Option<crate::internet::Standby>,transfer:Transfer) -> Result<Self, String> {
         if !transfer.validate(){return Err("Bad room transfer".into());}
         let first_id=transfer.seats.values().map(|m|m.id).max().unwrap_or(0)+1;
-        if title.trim().is_empty() || title.chars().count() > 48 { return Err("Room name must have 1–48 characters".into()); }
+        if title.trim().is_empty() || title.chars().count() > 48 || title.chars().any(char::is_control) { return Err("Room name must have 1–48 characters".into()); }
         if password.chars().count() > 128 { return Err("Password is too long".into()); }
         if !(2..=MAX_MEMBERS).contains(&limit) { return Err("Room capacity must be 2–12".into()); }
         let (event_tx, event_rx) = mpsc::channel();
@@ -653,7 +653,15 @@ impl OnlineSession {
                 };
                 packet_write(&mut stream, &Packet::Auth { proof: proof(&password, &nonce),route,seat }).map_err(|e| e.to_string())?;
                 match packet_read(&mut stream, &running_worker).map_err(|e| e.to_string())? {
-                    Packet::Welcome { project,id,can_draw } => { self_id.store(id,Ordering::Release);permission.store(can_draw,Ordering::Release); let _ = event_tx.send(OnlineEvent::Connected(checked_snapshot(*project)?)); }
+                    Packet::Welcome { project,id,can_draw,title,room_code } => {
+                        if title.trim().is_empty() || title.chars().count()>48 || title.chars().any(char::is_control)
+                            || room_code.len()!=8 || !room_code.bytes().all(|c|c.is_ascii_digit()) {
+                            return Err("Invalid room identity".into());
+                        }
+                        self_id.store(id,Ordering::Release);
+                        permission.store(can_draw,Ordering::Release);
+                        let _=event_tx.send(OnlineEvent::Connected(checked_snapshot(*project)?,title,room_code));
+                    }
                     Packet::Rejected { reason } => return Err(reason),
                     _ => return Err("Room rejected the connection".into()),
                 }
@@ -1052,7 +1060,9 @@ mod tests {
         let mut connected = false;
         while std::time::Instant::now() < deadline {
             for event in guest.events() {
-                if let OnlineEvent::Connected(project) = event {
+                if let OnlineEvent::Connected(project,title,code) = event {
+                    assert_eq!(title,host.title);
+                    assert_eq!(code,host.room_code);
                     assert_eq!(project.layers.len(), 1);
                     connected = true;
                 }
@@ -1075,7 +1085,7 @@ mod tests {
                         assert!(reason.contains("Incorrect room password"));
                         rejected = true;
                     }
-                    OnlineEvent::Connected(_) => panic!("invalid password joined the room"),
+                    OnlineEvent::Connected(..) => panic!("invalid password joined the room"),
                     _ => {}
                 }
             }
@@ -1092,7 +1102,7 @@ mod tests {
         let mut peer_connected = false;
         while std::time::Instant::now() < peer_deadline {
             for event in guest_two.events() {
-                if matches!(event, OnlineEvent::Connected(_)) { peer_connected = true; }
+                if matches!(event, OnlineEvent::Connected(..)) { peer_connected = true; }
             }
             if peer_connected { break; }
             thread::sleep(Duration::from_millis(25));
@@ -1287,8 +1297,11 @@ mod succession {
             if check(&event){return Ok(event);}
         }
     }
-    fn connected(s:&OnlineSession)->Result<AniProject,String>{
-        let OnlineEvent::Connected(p)=wait(s,|e|matches!(e,OnlineEvent::Connected(_)))? else {unreachable!()};
+    fn connected(s:&mut OnlineSession)->Result<AniProject,String>{
+        let OnlineEvent::Connected(p,title,code)=wait(s,|e|matches!(e,OnlineEvent::Connected(..)))? else {unreachable!()};
+        if !s.room_code.is_empty() {assert_eq!(code,s.room_code);}
+        s.title=title;
+        s.room_code=code;
         s.set_baseline(&p);
         Ok(p)
     }
@@ -1318,10 +1331,12 @@ mod succession {
         let link=crate::online_invite::make_invite(&target,&host.room_code,false)?;
         let join=|name:&str|OnlineSession::join_room(crate::online_invite::parse_invite(&link)?.address,
             pass.clone(),name.to_string(),7,OnlineMode::Drawing);
-        let first=join("B")?;
-        connected(&first)?;
-        let second=join("C")?;
-        let original=connected(&second)?;
+        let mut first=join("B")?;
+        connected(&mut first)?;
+        assert_eq!(first.room_code,host.room_code);
+        assert_eq!(first.title,host.title);
+        let mut second=join("C")?;
+        let original=connected(&mut second)?;
         let id=second.member_id();
         assert!(id>first.member_id());
         assert!(second.allow_drawing(first.member_id(),false).is_err());
@@ -1342,8 +1357,8 @@ mod succession {
         host.close();
 
         let next=follow(first,true)?;
-        let guest=follow(second,false)?;
-        assert_eq!(connected(&guest)?,original);
+        let mut guest=follow(second,false)?;
+        assert_eq!(connected(&mut guest)?,original);
         assert_eq!(guest.member_id(),id);
         assert!(!guest.can_draw());
         wait(&next,|e|matches!(e,OnlineEvent::Roster(r) if r.iter().any(|m|m.id==id && m.avatar==photo && m.name=="ضيف" && !m.can_draw)))?;
@@ -1361,7 +1376,7 @@ mod succession {
 
     #[test]
     fn encrypted_room_two_successions_avatar_permissions_and_edits(){
-        let _lock=TRANSPORT.lock().unwrap();
+        let _lock=TRANSPORT.lock().unwrap_or_else(|e|e.into_inner());
         struct Reset;
         impl Drop for Reset {fn drop(&mut self){crate::internet::use_loopback(false);}}
         let _reset=Reset;
@@ -1374,7 +1389,7 @@ mod succession {
         if std::env::var_os("GITHUB_ACTIONS").is_none() && std::env::var_os("STICK_TEST_RELAY").is_none() {return;}
         // Relay reachability is environment-dependent. Report it separately
         // from the required loopback test above. Only synthetic data is sent.
-        let _lock=TRANSPORT.lock().unwrap();
+        let _lock=TRANSPORT.lock().unwrap_or_else(|e|e.into_inner());
         let outcome=exercise(false);
         let _=writeln!(std::io::stdout(),"Stick external relay exercise: {outcome:?}");
     }
