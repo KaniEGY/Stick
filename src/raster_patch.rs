@@ -37,13 +37,17 @@ pub fn from_pixmap(p:&Pixmap,origin:(u32,u32))->Option<Stroke> {
     }
     if x0>=x1 || y0>=y1 {return None;}
     let (cw,ch)=(x1-x0,y1-y0);
-    let mut data=Vec::with_capacity(cw as usize*ch as usize*4);
-    for y in y0..y1 {
-        let start=(y as usize*w as usize+x0 as usize)*4;
-        data.extend_from_slice(&p.data()[start..start+cw as usize*4]);
-    }
-    let crop=Pixmap::from_vec(data,IntSize::from_wh(cw,ch)?)?;
-    let png=STANDARD.encode(crop.encode_png().ok()?);
+    let png = if (cw,ch) == (w,h) {
+        STANDARD.encode(p.encode_png().ok()?)
+    } else {
+        let mut data=Vec::with_capacity(cw as usize*ch as usize*4);
+        for y in y0..y1 {
+            let start=(y as usize*w as usize+x0 as usize)*4;
+            data.extend_from_slice(&p.data()[start..start+cw as usize*4]);
+        }
+        let crop=Pixmap::from_vec(data,IntSize::from_wh(cw,ch)?)?;
+        STANDARD.encode(crop.encode_png().ok()?)
+    };
     if png.len()>MAX_ENCODED {return None;}
     let (x,y)=((origin.0+x0) as f32,(origin.1+y0) as f32);
     let (r,b)=(x+cw as f32,y+ch as f32);
@@ -51,6 +55,17 @@ pub fn from_pixmap(p:&Pixmap,origin:(u32,u32))->Option<Stroke> {
     Some(Stroke{points,color:[0,0,0,0],fill_color:None,base_width:1.,
         is_vector:false,brush_preset:KritaBrushPreset::GPenInk,opacity:1.,
         brush_texture_id:Some(format!("{PREFIX}{png}")),tip_shape:BrushTipShape::Round})
+}
+
+/// Allocate paint only inside the mask's bounds. Clipping uses canvas
+/// coordinates so edge coverage survives the change in buffer origin.
+pub fn solid_selection(mask: &crate::pixel_selection::PixelSelection, color: [u8;4]) -> Option<Stroke> {
+    if color[3] == 0 { return None; }
+    let (origin, size) = mask.bounds()?;
+    let mut paint = Pixmap::new(size.0, size.1)?;
+    paint.fill(tiny_skia::Color::from_rgba8(color[0],color[1],color[2],color[3]));
+    if !mask.clip_brush_crop(paint.data_mut(),origin,size) { return None; }
+    from_pixmap(&paint,origin)
 }
 
 pub fn render(p:&mut Pixmap,s:&Stroke,ts:Transform) {
@@ -220,6 +235,25 @@ pub fn clipped(s:&Stroke,w:u32,h:u32,mask:&crate::pixel_selection::PixelSelectio
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cropped_bucket_preserves_offset_and_transparent_holes() {
+        let mut mask=crate::pixel_selection::PixelSelection::empty(6,4).unwrap();
+        let mut source=vec![0;6*4*4];
+        for i in [8,10,16] { source[i*4+3]=255; }
+        assert!(mask.select_color(&source,(2,1),0,crate::pixel_selection::EditMode::Replace));
+        let color=[255,0,0,128];
+        let patch=solid_selection(&mask,color).unwrap();
+        assert_eq!((patch.points[0].x,patch.points[0].y),(2.,1.));
+        let pix=decode(&patch).unwrap();
+        assert_eq!((pix.width(),pix.height()),(3,2));
+        let mut out=Pixmap::new(6,4).unwrap();
+        render(&mut out,&patch,Transform::identity());
+        let mut expected=vec![0;6*4*4];
+        assert!(mask.paint_color(&mut expected,color));
+        assert_eq!(out.data(),expected.as_slice());
+        assert!(solid_selection(&mask,[0;4]).is_none());
+    }
+
     #[test]
     fn raster_partial_eraser_preserves_other_pixels_and_corners() {
         let mut src=Pixmap::new(4,1).unwrap();

@@ -26,6 +26,20 @@ pub enum EditMode {
     Subtract,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct BucketOptions {
+    pub tolerance: u8,
+    pub connected: bool,
+    pub smooth: bool,
+    pub margin: i8,
+}
+
+impl Default for BucketOptions {
+    fn default() -> Self {
+        Self { tolerance: 12, connected: true, smooth: false, margin: 0 }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PixelSelection {
     width: u32,
@@ -127,8 +141,13 @@ impl PixelSelection {
         let Some(start)=self.index(seed.0,seed.1) else {return false;};
         let reference=straight_rgba(&rgba[start*4..start*4+4]);
         if !self.select_color(rgba,seed,tolerance,EditMode::Replace) {return false;}
+        self.recover_edges(rgba, reference, tolerance, correct_composite);
+        true
+    }
+
+    fn recover_edges(&mut self, rgba: &[u8], reference: [u8;4], tolerance: u8, correct_composite: bool) {
         let w=self.width as usize; let h=self.height as usize;
-        let core=self.selected.clone();
+        let core=&self.selected;
         let mut edges=Vec::new();
         // Inspect one native-pixel band, including diagonal neighbors.
         // This bounds the refinement and prevents gradient chaining.
@@ -171,34 +190,112 @@ impl PixelSelection {
         }
         for edge in &edges {self.selected[edge.index]=true;}
         self.smart_edges=edges;
-        true
     }
 
     /// Four-connected color flood, unlike the global magic wand.
     pub fn select_connected_color(&mut self, rgba:&[u8], seed:(u32,u32), tolerance:u8)->bool {
+        self.flood_inside(rgba, seed, tolerance, None)
+    }
+
+    fn flood_inside(&mut self, rgba:&[u8], seed:(u32,u32), tolerance:u8, mask:Option<&Self>)->bool {
         if !self.valid_pixels(rgba) {return false;}
         let Some(start)=self.index(seed.0,seed.1) else {return false;};
         let reference=straight_rgba(&rgba[start*4..start*4+4]);
         self.clear();
-        let mut visited=vec![false;self.selected.len()];
-        let mut queue=std::collections::VecDeque::new();
-        queue.push_back(start);
-        visited[start]=true;
-        let w=self.width as usize; let h=self.height as usize;
-        while let Some(i)=queue.pop_front() {
-            let candidate=straight_rgba(&rgba[i*4..i*4+4]);
-            if reference[3]==0 {
-                if candidate[3]!=0 {continue;}
-            } else if candidate[3]==0 || !candidate.iter().zip(reference).all(|(&a,b)|a.abs_diff(b)<=tolerance) {
-                continue;
-            }
-            self.selected[i]=true;
-            let x=i%w; let y=i/w;
-            for next in [(x>0).then(||i-1),(x+1<w).then(||i+1),(y>0).then(||i-w),(y+1<h).then(||i+w)].into_iter().flatten() {
-                if !visited[next] {visited[next]=true;queue.push_back(next);}
-            }
+        // The canvas limit fits u32. Mark a matching pixel on enqueue so
+        // the selection doubles as the visited map, without another canvas.
+        let mut queue = std::collections::VecDeque::from([start as u32]);
+        self.selected[start] = true;
+        let w = self.width as usize;
+        while let Some(index) = queue.pop_front() {
+            let i = index as usize;
+            let mut enqueue = |next: usize| {
+                if self.selected[next] || mask.is_some_and(|m| !m.selected[next]) { return; }
+                let pixel = &rgba[next*4..next*4+4];
+                if reference[3] == 0 {
+                    if pixel[3] != 0 { return; }
+                } else if pixel[3] == 0 || straight_rgba(pixel).iter().zip(reference)
+                    .any(|(&a,b)| a.abs_diff(b) > tolerance) { return; }
+                self.selected[next] = true;
+                queue.push_back(next as u32);
+            };
+            let x = i % w;
+            if x > 0 { enqueue(i-1); }
+            if x+1 < w { enqueue(i+1); }
+            if i >= w { enqueue(i-w); }
+            if i+w < rgba.len()/4 { enqueue(i+w); }
         }
         true
+    }
+
+    /// A selection is a traversal boundary as well as a final paint mask.
+    /// A click outside it must never sample a color from another island.
+    pub fn bucket_region(&mut self, rgba: &[u8], seed: (u32,u32), options: BucketOptions,
+                         mask: Option<&Self>, correct_composite: bool) -> bool {
+        let Some(start) = self.index(seed.0,seed.1) else { return false; };
+        if !self.valid_pixels(rgba) || mask.is_some_and(|m|
+            m.width != self.width || m.height != self.height || !m.selected[start]) {
+            return false;
+        }
+        let ok = if !options.connected {
+            self.select_color(rgba,seed,options.tolerance,EditMode::Replace)
+        } else if mask.is_some() {
+            self.flood_inside(rgba,seed,options.tolerance,mask)
+        } else {
+            self.select_connected_color(rgba,seed,options.tolerance)
+        };
+        if !ok { return false; }
+        if let Some(m) = mask {
+            for (value, &allowed) in self.selected.iter_mut().zip(&m.selected) { *value &= allowed; }
+        }
+        if options.margin != 0 {
+            self.adjust_margin(options.margin.clamp(-12,12), mask);
+        } else if options.smooth {
+            let reference = straight_rgba(&rgba[start*4..start*4+4]);
+            self.recover_edges(rgba, reference, options.tolerance, correct_composite);
+        }
+        if let Some(m) = mask { self.intersect(m); }
+        true
+    }
+
+    // Manhattan distance in two linear scans. One scratch byte per pixel,
+    // independent of the chosen radius. The canvas edge clips contractions.
+    fn adjust_margin(&mut self, margin: i8, mask: Option<&Self>) {
+        let grow = margin > 0;
+        let r = margin.unsigned_abs();
+        let w = self.width as usize;
+        let n = self.selected.len();
+        let mut dist = vec![r+1; n];
+        for i in 0..n {
+            if self.selected[i] == grow { dist[i] = 0; continue; }
+            if grow && mask.is_some_and(|m| !m.selected[i]) { continue; }
+            let mut d = r+1;
+            if i % w > 0 { d = d.min(dist[i-1]+1); } else if !grow { d = 1; }
+            if i >= w { d = d.min(dist[i-w]+1); } else if !grow { d = 1; }
+            dist[i] = d;
+        }
+        for i in (0..n).rev() {
+            if grow && mask.is_some_and(|m| !m.selected[i]) { continue; }
+            let mut d = dist[i];
+            if i % w + 1 < w { d = d.min(dist[i+1]+1); } else if !grow { d = d.min(1); }
+            if i+w < n { d = d.min(dist[i+w]+1); } else if !grow { d = d.min(1); }
+            dist[i] = d;
+            self.selected[i] = (d <= r) == grow;
+        }
+    }
+
+    /// Exact origin and size of the smallest paint buffer for this mask.
+    pub fn bounds(&self) -> Option<((u32,u32),(u32,u32))> {
+        let (mut left,mut top,mut right,mut bottom)=(self.width,self.height,0,0);
+        for (y,row) in self.selected.chunks_exact(self.width as usize).enumerate() {
+            let Some(x) = row.iter().position(|&v| v) else { continue; };
+            left = left.min(x as u32);
+            right = right.max(row.iter().rposition(|&v| v).unwrap_or(x) as u32+1);
+            top = top.min(y as u32);
+            bottom = y as u32+1;
+        }
+        if bottom == 0 { return None; }
+        Some(((left, top), (right-left, bottom-top)))
     }
 
     pub fn intersect(&mut self, other:&Self) -> bool {
@@ -407,6 +504,74 @@ fn source_over(dst: &mut [u8], src: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bucket_tolerance_global_and_alpha() {
+        let pixels=[80,40,0,255, 84,40,0,255, 0,0,0,0, 80,40,0,255];
+        let mut m=PixelSelection::empty(4,1).unwrap();
+        let mut opts=BucketOptions { tolerance:3, ..Default::default() };
+        assert!(m.bucket_region(&pixels,(0,0),opts,None,false));
+        assert_eq!(m.count(),1);
+        opts.tolerance=4;
+        assert!(m.bucket_region(&pixels,(0,0),opts,None,false));
+        assert_eq!(m.count(),2);
+        opts.connected=false;
+        assert!(m.bucket_region(&pixels,(0,0),opts,None,false));
+        assert_eq!(m.count(),3);
+        assert!(!m.contains(2,0));
+        assert!(m.bucket_region(&pixels,(2,0),opts,None,false));
+        assert_eq!(m.count(),1);
+    }
+
+    #[test]
+    fn bucket_cannot_walk_outside_selection_and_back_in() {
+        let mut mask=PixelSelection::empty(5,2).unwrap();
+        mask.selected[0]=true; mask.selected[1]=true; mask.selected[3]=true;
+        let mut m=PixelSelection::empty(5,2).unwrap();
+        let mut opts=BucketOptions::default();
+        assert!(m.bucket_region(&[0;40],(0,0),opts,Some(&mask),false));
+        assert_eq!(m.bounds(),Some(((0,0),(2,1))));
+        assert!(!m.bucket_region(&[0;40],(2,0),opts,Some(&mask),false));
+        assert!(!m.bucket_region(&[0;40],(0,0),opts,Some(&PixelSelection::empty(1,1).unwrap()),false));
+        opts.margin=5;
+        assert!(m.bucket_region(&[0;40],(0,0),opts,Some(&mask),false));
+        assert_eq!(m.count(),2);
+        opts.connected=false;
+        assert!(m.bucket_region(&[0;40],(0,0),opts,Some(&mask),false));
+        assert_eq!(m.count(),3);
+    }
+
+    #[test]
+    fn bucket_margin_and_clipping() {
+        let mut pixels=[0u8;100];
+        pixels[12*4+3]=255;
+        let mut m=PixelSelection::empty(5,5).unwrap();
+        let mut opts=BucketOptions { margin:1, ..Default::default() };
+        assert!(m.bucket_region(&pixels,(2,2),opts,None,false));
+        assert_eq!(m.count(),5);
+        assert_eq!(m.bounds(),Some(((1,1),(3,3))));
+        opts.margin=-1;
+        assert!(m.bucket_region(&[0;100],(2,2),opts,None,false));
+        assert_eq!(m.count(),9);
+        opts.margin=-12;
+        assert!(m.bucket_region(&[0;100],(2,2),opts,None,false));
+        assert_eq!(m.bounds(),None);
+        assert!(PixelSelection::empty(3840,2160).is_some());
+        assert!(PixelSelection::empty(7680,4320).is_none());
+    }
+
+    #[test]
+    fn bucket_edge_correction_keeps_solid_outline_and_other_island() {
+        let pixels=[255,0,0,255, 128,0,127,255, 0,0,255,255, 255,0,0,255];
+        let mut m=PixelSelection::empty(4,1).unwrap();
+        let opts=BucketOptions{smooth:true,..Default::default()};
+        assert!(m.bucket_region(&pixels,(0,0),opts,None,true));
+        assert_eq!(m.count(),2);
+        let mut out=[0;16];
+        assert!(m.paint_color(&mut out,[0,255,0,255]));
+        assert_eq!(&out[4..8],&[0,128,127,255]);
+        assert_eq!(&out[8..],&[0;8]);
+    }
 
     #[test]
     fn same_color_selects_disconnected_islands_and_not_other_colors() {

@@ -2146,6 +2146,7 @@ struct StickApp {
     pixel_drag_origin: Option<egui::Pos2>,
     pixel_drag_end: Option<egui::Pos2>,
     bucket_vector: bool,
+    raster_options: pixel_selection::BucketOptions,
     selected_text_item_index: Option<usize>,
     selected_media_idx: Option<usize>,
     selection_rect_start: Option<egui::Pos2>,
@@ -2378,6 +2379,7 @@ impl StickApp {
             pixel_drag_origin: None,
             pixel_drag_end: None,
             bucket_vector: true,
+            raster_options: pixel_selection::BucketOptions::default(),
             selected_text_item_index: None,
             selected_media_idx: None,
             selection_rect_start: None,
@@ -3496,22 +3498,42 @@ impl StickApp {
 
     fn raster_bucket_fill(&mut self,seed:egui::Pos2) {
         let (w,h)=(self.project.width,self.project.height);
-        if seed.x<0. || seed.y<0. || seed.x>=w as f32 || seed.y>=h as f32 {return;}
-        let Some(mut region)=pixel_selection::PixelSelection::empty(w,h) else {
-            self.status_message=tr(self.config.lang,"Canvas too large for raster fill","الكانفا كبيرة على التعبئة الراستر");return;
-        };
-        let mut reference=self.project.clone();
-        for (index,layer) in reference.layers.iter_mut().enumerate() {
-            if self.bucket_reference_only {layer.visible &= layer.is_reference;}
-            else if !self.bucket_reference_all_layers {layer.visible &= index==self.active_layer_idx;}
+        if !(0.0..w as f32).contains(&seed.x) || !(0.0..h as f32).contains(&seed.y) {return;}
+        let lang=self.config.lang;
+        let Some(layer)=self.project.layers.get(self.active_layer_idx) else {return;};
+        if self.is_active_layer_locked() || !layer.visible || layer.is_guide || layer.opacity <= 0.0 {
+            self.status_message=tr(lang,"Choose a visible, unlocked paint layer.","اختار لير رسم ظاهر ومفتوح.");return;
         }
-        let image=exporter::render_frame_pixmap(&reference,self.current_frame,
-            reference.background_transparent,reference.background_color);
-        if !region.select_connected_color(image.data(),(seed.x.floor() as u32,seed.y.floor() as u32),12) {return;}
-        if let Some(mask)=self.pixel_selection.as_ref() {region.intersect(mask);}
-        let Some(mut paint)=tiny_skia::Pixmap::new(w,h) else {return;};
-        region.paint_color(paint.data_mut(),self.brush_color);
-        let Some(patch)=raster_patch::from_pixmap(&paint,(0,0)) else {return;};
+        if self.brush_color[3]==0 {
+            self.status_message=tr(lang,"The fill color is transparent.","لون التعبئة شفاف بالكامل.");return;
+        }
+        if self.pixel_selection.is_some() && !self.pixel_mask_contains(seed) {
+            self.status_message=tr(lang,"Click inside the selection.","اضغط جوّه التحديد.");return;
+        }
+        if self.bucket_reference_only && !self.project.layers.iter()
+            .any(|l| l.visible && !l.is_guide && l.is_reference && l.opacity>0.) {
+            self.status_message=tr(lang,"Choose a visible reference layer first.","حدّد لير مرجع ظاهر الأول.");return;
+        }
+        let Some(mut region)=pixel_selection::PixelSelection::empty(w,h) else {
+            self.status_message=tr(lang,"Canvas too large for raster fill","الكانفا كبيرة على التعبئة الراستر");return;
+        };
+        let image=exporter::render_filtered_frame(&self.project,self.current_frame,
+            self.project.background_transparent,self.project.background_color,|idx,l| {
+                if self.bucket_reference_only { l.is_reference }
+                else { self.bucket_reference_all_layers || idx==self.active_layer_idx }
+            });
+        let correct_composite=!self.bucket_reference_only && layer.opacity>=0.999
+            && layer.effect==LayerEffectPreset::None
+            && !self.project.layers.iter().take(self.active_layer_idx)
+                .any(|l|l.visible && l.opacity>0.0 && !l.is_guide);
+        if !region.bucket_region(image.data(),(seed.x as u32,seed.y as u32),
+            self.raster_options,self.pixel_selection.as_ref(),correct_composite) {return;}
+        drop(image);
+        let Some(patch)=raster_patch::solid_selection(&region,self.brush_color) else {
+            self.status_message=tr(lang,"No paint added. Check the selection and margin.",
+                "مفيش لون اتضاف. راجع التحديد ومقدار الانكماش.");return;
+        };
+        drop(region);
         self.save_undo_state();
         self.ensure_editable_keyframe();
         if let Some(frame)=self.project.layers.get_mut(self.active_layer_idx)
@@ -3608,9 +3630,7 @@ impl StickApp {
     fn fill_last_selection(&mut self) {
         if !self.is_active_layer_locked() {
             if let Some(mask)=self.pixel_selection.as_ref() {
-                let Some(mut pix)=tiny_skia::Pixmap::new(self.project.width,self.project.height) else {return;};
-                mask.paint_color(pix.data_mut(),self.brush_color);
-                let Some(patch)=raster_patch::from_pixmap(&pix,(0,0)) else {return;};
+                let Some(patch)=raster_patch::solid_selection(mask,self.brush_color) else {return;};
                 self.save_undo_state();
                 self.ensure_editable_keyframe();
                 if let Some(frame)=self.project.layers.get_mut(self.active_layer_idx)
@@ -6458,25 +6478,54 @@ impl StickApp {
                 ui.add(egui::Slider::new(&mut self.canvas_rotation_deg, -180.0..=180.0));
             }
             ActiveToolUI::Bucket => {
-                ui.strong(tr(lang, "Paint Bucket • Bounded Regions", "الدلو • تلوين المساحات المقفولة"));
+                ui.strong(tr(lang, "Paint Bucket", "دلو التلوين"));
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.bucket_vector,true,"Vector");
-                    ui.selectable_value(&mut self.bucket_vector,false,"Raster");
+                    ui.selectable_value(&mut self.bucket_vector,true,tr(lang,"Vector","فيكتور"));
+                    ui.selectable_value(&mut self.bucket_vector,false,tr(lang,"Raster","راستر"));
                 });
                 ui.color_edit_button_srgba_unmultiplied(&mut self.brush_color);
-                ui.add(egui::Slider::new(&mut self.bucket_gap_close, 0.0..=12.0)
-                    .text(tr(lang, "Close small gaps", "قفل الفجوات الصغيرة")));
-                ui.separator();
-                ui.strong(tr(lang, "Advanced fill controls", "إعدادات التعبئة المتقدمة"));
-                ui.add(egui::Slider::new(&mut self.bucket_precision, 0.5..=2.5)
-                    .text(tr(lang, "Precision", "الدقة")));
-                ui.add(egui::Slider::new(&mut self.bucket_dilate_contract, -12.0..=12.0)
-                    .text(tr(lang, "Dilate / Contract (px)", "تمدد / انكماش (بكسل)")));
-                ui.add(egui::Slider::new(&mut self.bucket_thickness, 0.0..=20.0)
-                    .text(tr(lang, "Boundary Thickness (px)", "سُمك حدود التعبئة (بكسل)")));
-                ui.small(tr(lang,
-                    "Precision balances detail and memory. Positive dilate reaches under ink; negative shrinks the fill. Thickness changes the temporary boundary mask, not your strokes.",
-                    "الدقة بتوازن بين التفاصيل والذاكرة. التمدد الموجب بيدخل اللون تحت الخط، والسالب بيقلصه. السُمك بيغير قناع التعبئة المؤقت مش الرسمة."));
+                if !self.bucket_vector || self.pixel_selection.is_some() {
+                    if self.bucket_vector {
+                        ui.small(tr(lang,"A pixel selection uses Raster controls.",
+                            "مع تحديد البكسلات بنستخدم إعدادات الراستر."));
+                    }
+                    let opt=&mut self.raster_options;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut opt.connected,true,tr(lang,"Connected","مساحة متصلة"));
+                        ui.selectable_value(&mut opt.connected,false,tr(lang,"All matches","كل المساحات المشابهة"));
+                    });
+                    ui.add(egui::Slider::new(&mut opt.tolerance,0..=128)
+                        .text(tr(lang,"Color tolerance","تفاوت اللون")));
+                    ui.add(egui::Slider::new(&mut opt.margin,-12..=12)
+                        .text(tr(lang,"Shrink / grow (px)","انكماش / تمدد بالبكسل")));
+                    ui.add_enabled(opt.margin==0,egui::Checkbox::new(&mut opt.smooth,
+                        tr(lang,"Smooth color edges","تنعيم حواف اللون")));
+                    if opt.margin!=0 {
+                        ui.small(tr(lang,"Set margin to zero for edge smoothing. Growth can cover thin lines.",
+                            "صفّر التمدد لتفعيل التنعيم. التمدد ممكن يغطّي الخطوط الرفيعة."));
+                    }
+                    if !opt.connected {
+                        ui.small(tr(lang,"Includes separate matching regions. Make a selection to limit the fill.",
+                            "بيشمل المناطق المنفصلة بنفس اللون. اعمل تحديد لحصر التعبئة."));
+                    }
+                    if ui.small_button(tr(lang,"Reset raster fill","استعادة إعدادات الراستر")).clicked() {
+                        *opt=pixel_selection::BucketOptions::default();
+                    }
+                } else {
+                    ui.add(egui::Slider::new(&mut self.bucket_gap_close, 0.0..=12.0)
+                        .text(tr(lang, "Close small gaps", "قفل الفجوات الصغيرة")));
+                    ui.separator();
+                    ui.strong(tr(lang, "Advanced fill controls", "إعدادات التعبئة المتقدمة"));
+                    ui.add(egui::Slider::new(&mut self.bucket_precision, 0.5..=2.5)
+                        .text(tr(lang, "Precision", "الدقة")));
+                    ui.add(egui::Slider::new(&mut self.bucket_dilate_contract, -12.0..=12.0)
+                        .text(tr(lang, "Dilate / Contract (px)", "تمدد / انكماش (بكسل)")));
+                    ui.add(egui::Slider::new(&mut self.bucket_thickness, 0.0..=20.0)
+                        .text(tr(lang, "Boundary Thickness (px)", "سُمك حدود التعبئة (بكسل)")));
+                    ui.small(tr(lang,
+                        "Precision balances detail and memory. Positive dilate reaches under ink; negative shrinks the fill. Thickness changes the temporary boundary mask, not your strokes.",
+                        "الدقة بتوازن بين التفاصيل والذاكرة. التمدد الموجب بيدخل اللون تحت الخط، والسالب بيقلصه. السُمك بيغير قناع التعبئة المؤقت مش الرسمة."));
+                }
                 ui.strong(tr(lang,"Fill reference source","مصدر حدود التعبئة"));
                 ui.horizontal_wrapped(|ui|{
                     if ui.selectable_label(!self.bucket_reference_all_layers && !self.bucket_reference_only,
@@ -13224,6 +13273,30 @@ mod tool_discovery_tests {
         app.set_perspective_visible(false);
         assert!(!app.perspective_visible());
         assert!(app.project.layers[idx].locked);
+    }
+
+    #[test]
+    fn raster_bucket_guards_and_undo_are_atomic() {
+        let mut app = StickApp::new(&egui::Context::default());
+        app.config.sound_effects_enabled = false;
+        app.project.width=12;
+        app.project.height=8;
+        app.brush_color=[20,80,200,255];
+        let seed=egui::pos2(3.,3.);
+        app.project.layers[0].locked=true;
+        app.raster_bucket_fill(seed);
+        app.project.layers[0].locked=false;
+        app.bucket_reference_only=true;
+        app.raster_bucket_fill(seed);
+        assert!(app.undo_stack.is_empty());
+        app.bucket_reference_only=false;
+        app.raster_bucket_fill(seed);
+        assert_eq!(app.undo_stack.len(),1);
+        assert_eq!(app.project.layers[0].keyframes[&1].strokes.len(),1);
+        app.undo();
+        assert!(app.project.layers[0].keyframes[&1].strokes.is_empty());
+        app.redo();
+        assert!(raster_patch::is_patch(&app.project.layers[0].keyframes[&1].strokes[0]));
     }
 
     #[test]

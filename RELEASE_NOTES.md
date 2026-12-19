@@ -1,29 +1,31 @@
-# Stick 4.1.2 — Timeline navigation and audio alignment
+# Stick 4.1.3 — Raster paint bucket
 
 ## العربية (المصري)
 
 ### إيه الجديد؟
-- اضغط على رقم الفريم واكتب الرقم اللي عايز تروحه، أو اسحب الرقم للتنقّل. التايم لاين بيتحرّك عشان يبيّن الفريم المختار.
-- السهمين جنب رقم الفريم بينقلوك للكي فريم السابق أو التالي على اللير الحالي، حتى لو فيه فريمات ثابتة كتير بينهم.
-- التوقيت جنب الرقم بيعرض الدقائق والثواني والفريمات حسب سرعة المشروع. الخط الأصفر على موجة الصوت بيحدّد مكان الفريم الحالي.
-- للتحديث من جوّه Stick، احفظ مشروعك واضغط «تحديث البرنامج» من شاشة البداية أو مساحة العمل.
+- افتح دلو التلوين واختار «راستر». «مساحة متصلة» بتلوّن المنطقة اللي ضغطت عليها. «كل المساحات المشابهة» بتلوّن نفس اللون في أماكن منفصلة بضغطة واحدة.
+- زوّد «تفاوت اللون» عشان تشمل درجات قريبة، أو خلّيه صفر عشان تختار اللون المطابق بس. البكسلات الشفافة بالكامل بتفضل منفصلة عن الألوان الظاهرة.
+- كبّر أو صغّر منطقة التعبئة لحد 12 بكسل. خلّي القيمة صفر لتفعيل تنعيم حواف اللون. التمدد الزائد ممكن يغطّي خطوط رفيعة.
+- تقدر ترجع لإعدادات الراستر الافتراضية بزر واحد. لو عندك تحديد بكسلات، البرنامج بيعرض أدوات الراستر اللي بتشتغل جوّه التحديد.
+- احفظ مشروعك واضغط «تحديث البرنامج» من شاشة البداية أو مساحة العمل.
 
 ### المشاكل اللي اتصلحت
-- وحّدنا عرض خلايا الفريمات مع مسارات الصوت والصور والفيديو عشان فرق المسافات ما يتراكمش مع طول المشهد.
-- خفّفنا رسم الموجات الصوتية الطويلة وخلايا الليرات البعيدة عن الجزء الظاهر، مع الحفاظ على موضع الموجة أثناء التمرير.
-- أزرار التنقّل بتوقّف التشغيل قبل الانتقال. ضغطات الماوس فوق النوافذ العائمة أو خارج الجزء الظاهر من المسار ما بتبدأش سحب مقاطع في الخلفية.
+- التعبئة المتصلة مبقتش تخرج من التحديد وترجع تلوّن جزء منفصل منه. الضغط برّه التحديد بيسيب الرسمة زي ما هي.
+- لو اخترت ليرات المرجع ومفيش مرجع ظاهر، هتظهر رسالة بدل ما الدلو يلوّن الخلفية كلها.
+- الدلو بيقرأ الليرات المطلوبة من غير نسخ المشروع بالكامل. التلوين بيستخدم مساحة الجزء المحدد، وبيحافظ على موضعه والفراغات الشفافة.
 
 ## English (US)
 
 ### What's new
-- Click the frame number to type a destination or drag it to scrub. Transport jumps bring the destination into view.
-- Step directly to the previous or next keyframe on the active layer, including blank keys.
-- Read minutes, seconds and frames at project FPS. A yellow playhead marks the current frame on audio clips.
-- Save your project and select Check for updates from the home screen or editor to install the update.
+- Choose Paint Bucket → Raster. Use Connected for one area or All matches to recolor separate regions in one click.
+- Adjust color tolerance to include nearby shades. Zero requires an exact match. Fully transparent pixels stay separate from visible colors.
+- Shrink or grow by up to 12 pixels. Set the margin to zero to enable edge smoothing. Growth can cover narrow outlines.
+- Reset raster controls in one click. Pixel selections now show the applicable raster controls.
+- Save your work and select Check for updates on the home screen or in the editor.
 
 ### Bugs fixed
-- Ruler and frame cells now use the same horizontal stride as audio, still images and video. Vertical frame drags account for the space between rows.
-- Long waveforms draw only visible bars at their actual positions. Distant offscreen layer rows skip exposure and thumbnail work.
-- Transport jumps pause playback. Hidden or covered track regions no longer start media drags.
+- Connected fill respects selection boundaries during traversal. Clicks outside the selection leave artwork unchanged.
+- Reference-only fill warns when no visible reference layer is available.
+- Raster sampling avoids copying the full project. Paint buffers are cropped to the selection bounds with offsets and holes preserved.
 
-[Previous release notes](https://github.com/KaniEGY/Stick/blob/main/docs/RELEASE_NOTES_4.1.1.md)
+[Stick 4.1.2](https://github.com/KaniEGY/Stick/blob/main/docs/RELEASE_NOTES_4.1.2.md)

@@ -142,6 +142,15 @@ pub fn ensure_ffmpeg_installed(target_dir: &Path) -> Result<PathBuf, String> {
 }
 
 pub fn render_frame_pixmap(project: &AniProject, frame_idx: usize, transparent_bg: bool, bg_rgba: [u8; 4]) -> Pixmap {
+    render_filtered_frame(project, frame_idx, transparent_bg, bg_rgba, |_, _| true)
+}
+
+/// Render a reference directly from the borrowed project. Changing the source
+/// for the bucket must not clone all animation frames or mutate visibility.
+pub(crate) fn render_filtered_frame(
+    project: &AniProject, frame_idx: usize, transparent_bg: bool, bg_rgba: [u8; 4],
+    include: impl Fn(usize, &crate::project::Layer) -> bool,
+) -> Pixmap {
     let w = project.width.max(1);
     let h = project.height.max(1);
     let mut pixmap = Pixmap::new(w, h).unwrap();
@@ -152,8 +161,8 @@ pub fn render_frame_pixmap(project: &AniProject, frame_idx: usize, transparent_b
 
     // Composite every layer only once with its opacity. This ensures that
     // overlapping strokes in a layer are not individually dimmed again.
-    for layer in project.layers.iter().rev() {
-        if !layer.visible || layer.is_guide {
+    for (index, layer) in project.layers.iter().enumerate().rev() {
+        if !layer.visible || layer.is_guide || !include(index, layer) {
             continue;
         }
         let layer_alpha = if layer.opacity.is_finite() {
