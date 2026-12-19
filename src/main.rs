@@ -10,6 +10,8 @@ mod stylus;
 mod input_sampling;
 mod updater;
 mod changelog;
+mod workspace;
+mod export_audio;
 mod exporter;
 mod persistence;
 mod onion_skin;
@@ -136,7 +138,7 @@ enum SymmetryMode {
 #[derive(Clone, PartialEq)]
 enum ExportTaskState {
     Idle,
-    Running(String),
+    Running(usize),
     Done(String, PathBuf),
     Failed(String),
 }
@@ -1987,6 +1989,10 @@ struct StickApp {
     show_project_notice: bool,
     project_notice_title: String,
     project_notice_body: String,
+    recovery_job: Option<std::sync::mpsc::Receiver<Result<(),String>>>,
+    recovery_cache: Option<Vec<persistence::atomic_save::RecoveryEntry>>,
+    export_audio_enabled: bool,
+    export_progress: Arc<exporter::ExportProgress>,
     show_recovery_dialog: bool,
     show_project_details: bool,
     timeline_length: usize,
@@ -2225,6 +2231,10 @@ impl StickApp {
             show_project_notice: false,
             project_notice_title: String::new(),
             project_notice_body: String::new(),
+            recovery_job: None,
+            recovery_cache: None,
+            export_audio_enabled: true,
+            export_progress: Default::default(),
             show_recovery_dialog: false,
             show_project_details: false,
             timeline_length: 1,
@@ -2429,6 +2439,11 @@ impl StickApp {
         self.active_layer_idx = self.active_layer_idx.min(self.project.layers.len().saturating_sub(1));
         self.loop_start_frame = self.loop_start_frame.clamp(1, self.timeline_length);
         self.loop_end_frame = self.loop_end_frame.clamp(self.loop_start_frame, self.timeline_length);
+        self.canvas_width_edit=self.project.width;
+        self.canvas_height_edit=self.project.height;
+        if self.project.layers.get(self.active_layer_idx).is_some_and(|layer|layer.is_perspective_guide()) {
+            self.active_layer_idx=self.project.layers.iter().position(|l|!l.is_pose_rig && !l.is_perspective_guide()).unwrap_or(0);
+        }
         self.clear_cel_selection();
     }
 
@@ -2488,6 +2503,8 @@ impl StickApp {
                         .map(|session| session.ingest_remote_edits(&mut self.project, &edits));
                     match result {
                         Some(Ok(())) => {
+                            if project_sync::invalidates_targets(&edits) {self.reset_edit_targets();}
+                            if self.is_playing && project_sync::affects_playback(&edits) {self.stop_playback();}
                             self.refresh_online_timeline();
                             self.undo_stack.clear();
                             self.redo_stack.clear();
@@ -2507,6 +2524,8 @@ impl StickApp {
                             continue;
                         }
                     }
+                    self.reset_edit_targets();
+                    self.stop_playback();
                     self.project = project;
                     self.layer_settings_window = None;
                     self.layer_effect_window = None;
@@ -2551,6 +2570,8 @@ impl StickApp {
                                     if self.project!=snapshot {
                                         let _=persistence::atomic_save::write_recovery_snapshot(&self.project,"before_promotion");
                                     }
+                                    self.reset_edit_targets();
+                                    self.stop_playback();
                                     self.project=snapshot;
                                     self.current_stroke=None;
                                     self.refresh_online_timeline();
@@ -2576,11 +2597,12 @@ impl StickApp {
                     }
                     self.online_message = message;
                     self.online_session = None;
-            self.room_view.avatars.clear(); self.pending_online_rename=None;
+                    self.room_view.avatars.clear();
+                    self.pending_online_rename=None;
                     self.online_participants.clear();
                     self.online_members = 1;
-                    // Keep the local project and any unsaved edits intact after disconnect.
-                    self.has_unsaved_changes = true;
+                    // A rejected connection must not mark a previously saved project dirty.
+                    // Accepted snapshots and actual edits already set the dirty flag.
                     self.status_message = self.online_message.clone();
                 }
             }
@@ -2668,8 +2690,9 @@ impl StickApp {
                     self.cloud_message=format!("{count} Google Drive backup item(s) found.");
                 }
                 cloud_sync::Event::RestoredProject(path)=>{
-                    self.open_project_at_path(path.clone());
-                    self.cloud_message=format!("Restored backup as a new local copy: {}",path.display());
+                    let opened=self.open_project_at_path(path.clone());
+                    self.cloud_message=if opened {format!("Restored backup as a new local copy: {}",path.display())}
+                        else {format!("Backup downloaded to {}. The current document stayed open.",path.display())};
                 }
                 cloud_sync::Event::RestoredProfile(profile)=>{
                     profile.apply(&mut self.user_profile);
@@ -2734,22 +2757,29 @@ impl StickApp {
 
     fn start_background_video_export(&mut self, output_path: PathBuf, ctx: egui::Context) {
         self.project.total_frames = self.timeline_length;
-        let proj_clone = self.project.clone();
+        let mut proj_clone = self.project.clone();
+        if !self.export_audio_enabled {proj_clone.audio_tracks.clear();}
+        self.stop_playback();
+        self.export_progress=Default::default();
+        let progress=self.export_progress.clone();
+        let english=self.config.lang==AppLang::English;
         let fmt = self.selected_export_format;
         let bg = self.project.background_color;
         let sfx_ok = self.config.sound_effects_enabled;
         let export_sound = self.config.sound_options.get(&sfx_key(SfxType::ExportSuccess)).cloned().unwrap_or_default();
         let state_arc = Arc::clone(&self.export_task_state);
-        *state_arc.lock().unwrap_or_else(|poison| poison.into_inner()) = ExportTaskState::Running("جاري تصدير الفريمات بالتوازي فائق السرعة...".to_string());
+        *state_arc.lock().unwrap_or_else(|e|e.into_inner())=ExportTaskState::Running(proj_clone.total_frames);
 
-        std::thread::spawn(move || {
-            let res = exporter::export_video_multi_format(&proj_clone, &output_path, fmt, bg);
+        let result=std::thread::Builder::new().name("Stick export".into()).spawn(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+                exporter::export_video_multi_format(&proj_clone,&output_path,fmt,bg,&progress)
+            )).unwrap_or_else(|_|Err("The encoder stopped. The previous export was preserved.\nالتصدير اتوقف. الملف القديم محفوظ.".into()));
             let mut st = state_arc.lock().unwrap_or_else(|poison| poison.into_inner());
             match res {
                 Ok(_) => {
                     if sfx_ok {queue_sfx(SfxType::ExportSuccess, export_sound);}
                     *st = ExportTaskState::Done(
-                        format!("تم التصدير بنجاح بصيغة .{}!", fmt.ext().to_uppercase()),
+                        if english {format!("Exported {}",fmt.ext().to_uppercase())}else{format!("تم التصدير بنجاح بصيغة .{}!", fmt.ext().to_uppercase())},
                         output_path.clone(),
                     );
                 }
@@ -2757,6 +2787,9 @@ impl StickApp {
             }
             ctx.request_repaint();
         });
+        if let Err(err)=result{
+            *self.export_task_state.lock().unwrap_or_else(|e|e.into_inner())=ExportTaskState::Failed(err.to_string());
+        }
     }
 
     fn play_sfx(&self, sfx: SfxType) {
@@ -2890,6 +2923,7 @@ impl StickApp {
         self.stop_audio_scrub_preview();
         self.timeline_cel_drag=None;
         self.timeline_scrub_active=false;
+        self.reset_edit_targets();
         self.project = snap.project;
         self.canvas_width_edit = self.project.width;
         self.canvas_height_edit = self.project.height;
@@ -3653,6 +3687,7 @@ impl StickApp {
         if self.project.layers.get(layer).is_none_or(|l|l.is_perspective_guide()) || !(1..=timeline_ops::MAX_TIMELINE_FRAMES).contains(&frame) {
             return;
         }
+        if self.is_playing {self.stop_playback();}
         if self.active_layer_idx != layer || self.current_frame != frame {
             self.clear_cel_selection();
             self.active_layer_idx = layer;
@@ -4284,6 +4319,7 @@ impl StickApp {
     }
 
     fn insert_next_keyframe(&mut self, blank: bool, now_time: f64) {
+        if self.is_active_layer_locked() {return;}
         let layer_index = self.active_layer_idx;
         let Some(layer) = self.project.layers.get(layer_index) else { return };
         if layer.locked || self.current_frame >= timeline_ops::MAX_TIMELINE_FRAMES {
@@ -4337,8 +4373,9 @@ impl StickApp {
     }
 
     fn cut_frame(&mut self, layer_idx:usize, frame_idx:usize)->bool {
+        if self.view_only(){return false;}
         if !(1..=self.project.total_frames).contains(&frame_idx)
-            || !self.project.layers.get(layer_idx).is_some_and(|layer|!layer.locked) {
+            || !self.project.layers.get(layer_idx).is_some_and(|layer|!layer.locked && !layer.is_perspective_guide()) {
             return false;
         }
         let Some(layer)=self.project.layers.get(layer_idx) else{return false};
@@ -4347,6 +4384,7 @@ impl StickApp {
     }
 
     fn paste_frame(&mut self, layer_idx: usize, frame_idx: usize) {
+        if self.view_only(){return;}
         if !(1..=timeline_ops::MAX_TIMELINE_FRAMES).contains(&frame_idx)
             || !self.project.layers.get(layer_idx).is_some_and(|layer| !layer.locked && !layer.is_perspective_guide())
         {
@@ -4366,6 +4404,7 @@ impl StickApp {
     }
 
     fn edit_timeline_frame(&mut self, layer: usize, frame: usize, action: timeline_ops::FrameAction) -> bool {
+        if self.view_only(){return false;}
         if action==timeline_ops::FrameAction::DeleteLayerFrame {
             let address=advanced_timeline::CelAddress{layer,frame};
             let targets=if self.advanced_selected_cels.contains(&address) {
@@ -4631,6 +4670,12 @@ impl StickApp {
 
     fn trigger_audio_stream_scrub(&mut self) {
         if self.is_playing { return; }
+        if !self.project.audio_tracks.iter().any(|track|track.sync_mode==AudioSyncMode::Stream &&
+            !track.muted && track.gain>0. && !track.file_path.is_empty() &&
+            (track.start_frame..=track.end_frame).contains(&self.current_frame)) {
+            self.stop_audio_scrub_preview();
+            return;
+        }
         // Frame-by-frame lip-sync preview must not overlap old snippets; the
         // previous thread-per-frame implementation stacked tiny clips and made
         // speech sound muddy. Reuse one output stream and replace its sinks.
@@ -4663,6 +4708,8 @@ impl StickApp {
     fn start_audio_playback(&mut self) {
         self.stop_audio_scrub_preview();
         self.stop_audio_playback();
+        if !self.project.audio_tracks.iter().any(|track|
+            !track.file_path.is_empty() && audio_timeline::playback_window(track,self.current_frame,self.project.fps).is_some()) {return;}
         let Ok((stream, handle)) = OutputStream::try_default() else { return; };
         let mut sinks = Vec::new();
         for track in &self.project.audio_tracks {
@@ -4741,6 +4788,7 @@ impl StickApp {
                     self.current_project_path = Some(path);
                     self.has_unsaved_changes = false;
                     self.play_sfx(SfxType::NewFrame);
+                    if self.config.cloud_auto_backup { self.start_cloud_backup(); }
                     self.status_message = tr(self.config.lang, "Project Saved!", "تم حفظ المشروع بالكامل!");
                     return true;
                 }
@@ -4781,6 +4829,10 @@ impl StickApp {
     }
 
     fn replace_document(&mut self, project: AniProject) {
+        self.reset_edit_targets();
+        self.last_autosave_time=0.;
+        self.loop_enabled=false;
+        self.layer_filter.clear();
         self.stop_audio_playback();
         self.stop_audio_scrub_preview();
         self.is_playing = false;
@@ -4817,16 +4869,13 @@ impl StickApp {
         }
     }
 
-    fn open_project_at_path(&mut self, p: PathBuf) {
+    fn open_project_at_path(&mut self, p: PathBuf) -> bool {
         match persistence::open_project_safe(&p) {
                 Ok(outcome) => {
+                    if !self.checkpoint_before_open() {return false;}
                     self.remember_recent_project(&p);
                     self.replace_document(outcome.project);
-                    if self.workspace_mode==WorkspaceMode::Launcher {
-                        self.workspace_mode=if self.timeline_length>1 || !self.project.audio_tracks.is_empty() {
-                            WorkspaceMode::AnimationStudio
-                        } else {WorkspaceMode::DrawingOnly};
-                    }
+                    self.pick_workspace_for_document();
                     self.has_unsaved_changes = false;
                     self.play_sfx(SfxType::NewFrame);
 
@@ -4860,11 +4909,13 @@ impl StickApp {
                             self.show_project_notice = true;
                         }
                     }
+                    true
                 }
                 Err(err_msg) => {
                     self.project_notice_title = "تعذر فتح ملف المشروع (مشروعك الحالي سليم)".to_string();
                     self.project_notice_body = err_msg;
                     self.show_project_notice = true;
+                    false
                 }
             }
     }
@@ -4901,6 +4952,10 @@ impl StickApp {
     }
 
     fn import_svg_dialog(&mut self) {
+        if self.is_active_layer_locked(){
+            self.status_message=tr(self.config.lang,"Select an unlocked drawing layer first.","اختار طبقة رسم مفتوحة الأول.");
+            return;
+        }
         if let Some(path) = rfd::FileDialog::new().add_filter("SVG", &["svg"]).pick_file() {
             if let Ok(strokes) = project::parse_svg_to_strokes(&path) {
                 self.save_undo_state();
@@ -4920,7 +4975,9 @@ impl StickApp {
                 persistence::validate_project_bounds(&p)?;
                 Ok(p)
             }) {
+                if !self.checkpoint_before_open(){return;}
                 self.replace_document(proj);
+                self.pick_workspace_for_document();
                 self.has_unsaved_changes = true;
                 self.play_sfx(SfxType::NewFrame);
             }
@@ -5038,6 +5095,12 @@ impl StickApp {
             UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::ReadyToRestart { .. }) {
             return;
         }
+        if self.online_session.is_some() || self.export_running() {
+            self.project_notice_title="Stick".into();
+            self.project_notice_body="Leave the room and finish any export before installing.\nغادر الغرفة وخلّص أي تصدير شغّال قبل تثبيت التحديث.".into();
+            self.show_project_notice=true;
+            return;
+        }
         if self.has_unsaved_changes || self.current_stroke.is_some() {
             self.project_notice_title = tr_notice(self.config.lang, "Save your work first", "احفظ شغلك الأول");
             self.project_notice_body = tr_notice(
@@ -5078,6 +5141,12 @@ impl StickApp {
     }
 
     fn restart_with_new_exe(&mut self, version: String, staged_exe: PathBuf) {
+        if self.online_session.is_some() || self.export_running() {
+            self.project_notice_title="Stick".into();
+            self.project_notice_body="Leave the room and finish any export before installing.\nغادر الغرفة وخلّص أي تصدير شغّال قبل تثبيت التحديث.".into();
+            self.show_project_notice=true;
+            return;
+        }
         if self.has_unsaved_changes || self.current_stroke.is_some() {
             self.project_notice_title = tr_notice(self.config.lang, "Save before restarting", "احفظ قبل إعادة التشغيل");
             self.project_notice_body = tr_notice(
@@ -5147,7 +5216,10 @@ impl StickApp {
                             }
                         }
                         UpdateState::ReadyToRestart { version, staged_exe } => {
-                            if self.has_unsaved_changes || self.current_stroke.is_some() {
+                            if self.online_session.is_some() || self.export_running() {
+                                ui.label(tr(lang,"Leave the room or finish exporting before restarting.","غادر الغرفة أو خلّص التصدير قبل إعادة التشغيل."));
+                                if ui.button(tr(lang,"Later","بعدين")).clicked(){self.show_update_dialog=false;}
+                            } else if self.has_unsaved_changes || self.current_stroke.is_some() {
                                 ui.label(tr(lang, "Update downloaded. Save your project before restarting.", "التحديث اتنزّل. احفظ مشروعك قبل ما البرنامج يعيد التشغيل."));
                                 if ui.button(tr(lang, "Save and restart", "احفظ واعمل إعادة تشغيل")).clicked() {
                                     if self.trigger_save() {
@@ -6390,18 +6462,10 @@ impl eframe::App for StickApp {
             self.show_shortcuts_dialog = !self.show_shortcuts_dialog;
         }
 
-        // الحفظ التلقائي الدوري (Auto-Save Recovery) كل 5 دقائق عند وجود تعديلات
-        let autosave_secs = (self.config.autosave_interval_minutes.max(1) * 60) as f64;
-        if self.last_autosave_time == 0.0 {
-            self.last_autosave_time = now_time;
-        } else if self.has_unsaved_changes && (now_time - self.last_autosave_time >= autosave_secs) {
-            self.last_autosave_time = now_time;
-            let label = self.current_project_path
-                .as_ref()
-                .and_then(|p| p.file_stem())
-                .and_then(|s| s.to_str())
-                .unwrap_or("unsaved_project");
-            let _ = persistence::atomic_save::write_recovery_snapshot(&self.project, label);
+        self.periodic_recovery(ctx,now_time);
+        if self.workspace_mode!=WorkspaceMode::InstallerSetup {
+            self.handle_close(ctx,lang);
+            if self.allow_close {return;}
         }
 
         if self.workspace_mode == WorkspaceMode::InstallerSetup {
@@ -6543,7 +6607,12 @@ impl eframe::App for StickApp {
         }
 
         if self.workspace_mode == WorkspaceMode::Launcher {
+            if self.has_unsaved_changes && !self.show_exit_dialog && !ctx.wants_keyboard_input()
+                && ctx.input(|i|i.modifiers.ctrl && i.key_pressed(egui::Key::S)) {
+                self.trigger_save();
+            }
             self.home(ctx);
+            self.recovery_window(ctx,lang);
             self.project_notice(ctx);
             // Show version notes on the first run after an update, even
             // before the user chooses Drawing or Animation workspace.
@@ -6568,6 +6637,7 @@ impl eframe::App for StickApp {
         if self.workspace_mode == WorkspaceMode::OnlineLobby {
             self.render_online_lobby(ctx);
             self.render_guides(ctx,lang);
+            self.project_notice(ctx);
             return;
         }
 
@@ -6589,7 +6659,7 @@ impl eframe::App for StickApp {
         let (
             now, ctrl_z, ctrl_y, ctrl_s, ctrl_shift_s, ctrl_c, ctrl_v, ctrl_k, del_pressed, f10_pressed,
             space_down, ctrl_down, alt_down, zoom_in_nav, zoom_out_nav, pan_right_nav, pan_left_nav,
-            scroll_y, close_req, pointer_down, pointer_pressed, pointer_released, pointer_pos, primary_press_pos,
+            scroll_y, pointer_down, pointer_pressed, pointer_released, pointer_pos, primary_press_pos,
             sc_select, sc_lasso, sc_free_tr, sc_vec_sel, sc_vec_eraser, sc_sculpt, sc_puppet,
             sc_pen, sc_brush, sc_eraser, sc_eraser_partial,
             sc_bucket, sc_eyedropper, sc_text, sc_shape, sc_hand, sc_del_frame, sc_extend_frame, sc_f6, sc_f7, sc_f8,
@@ -6629,7 +6699,7 @@ impl eframe::App for StickApp {
                 i.modifiers.alt,
                 z_in, z_out, p_right, p_left,
                 i.raw_scroll_delta.y,
-                i.viewport().close_requested(),
+
                 i.pointer.primary_down(),
                 i.pointer.primary_pressed(),
                 i.pointer.primary_released(),
@@ -6789,11 +6859,10 @@ impl eframe::App for StickApp {
                 if sc_f7 { self.insert_next_keyframe(true, now_time); }
                 if sc_f8 { self.show_symbol_dialog = true; }
                 if sc_play {
-                    self.is_playing = !self.is_playing;
-                    if self.is_playing { self.start_audio_playback(); } else { self.stop_audio_playback(); }
+                    self.toggle_playback(now);
                 }
-                if sc_prev && self.current_frame > 1 { self.seek_timeline(self.active_layer_idx, self.current_frame - 1); }
-                if sc_next && self.current_frame < self.timeline_length.max(30) { self.seek_timeline(self.active_layer_idx, self.current_frame + 1); }
+                if sc_prev && self.current_frame > 1 { self.jump_to_frame(self.current_frame - 1); }
+                if sc_next && self.current_frame < self.timeline_length.max(30) { self.jump_to_frame(self.current_frame + 1); }
             }
 
             if sc_reset_canvas { self.pan_offset = egui::Vec2::ZERO; self.zoom_level = 0.75; self.canvas_rotation_deg = 0.0; self.canvas_flip_h = false; self.canvas_flip_v = false; }
@@ -6824,7 +6893,7 @@ impl eframe::App for StickApp {
             }
             if sc_smaller { self.adjust_active_sizable_tool_size(-2.0); }
             if sc_larger { self.adjust_active_sizable_tool_size(2.0); }
-            if del_pressed && !(self.workspace_mode==WorkspaceMode::AnimationStudio && sc_del_frame) {
+            if del_pressed && !self.view_only() && !(self.workspace_mode==WorkspaceMode::AnimationStudio && sc_del_frame) {
                 if self.workspace_mode==WorkspaceMode::AnimationStudio && self.timeline_delete_focus && self.advanced_selected_cels.len()>1 {
                     let cell=*self.advanced_selected_cels.last().unwrap();
                     let _=self.edit_timeline_frame(cell.layer,cell.frame,timeline_ops::FrameAction::DeleteLayerFrame);
@@ -6859,60 +6928,12 @@ impl eframe::App for StickApp {
             }
         }
 
-        if self.is_playing && self.workspace_mode == WorkspaceMode::AnimationStudio {
-            if now - self.last_frame_time >= 1.0 / (self.project.fps.max(1) as f64) {
-                self.current_frame += 1;
-                let max_b = if self.loop_enabled { self.loop_end_frame.clamp(1, self.timeline_length) } else { self.timeline_length };
-                let min_b = if self.loop_enabled { self.loop_start_frame.clamp(1, max_b) } else { 1 };
-                if self.current_frame > max_b { self.current_frame = min_b; self.stop_audio_playback(); self.start_audio_playback(); }
-                self.last_frame_time = now;
-            }
-            ctx.request_repaint();
-        }
+        self.tick_playback(ctx,now);
 
         // نافذة تنبيهات وتقارير توافق المشاريع والأخطاء
         self.project_notice(ctx);
 
-        // نافذة استرجاع النسخ الاحتياطية (File -> Recover Project)
-        if self.show_recovery_dialog {
-            let snapshots = persistence::atomic_save::list_recovery_snapshots();
-            egui::Window::new(tr(lang, "Recover Project (Auto-Saves)", "استعادة مشروع من النسخ الاحتياطية"))
-                .collapsible(false)
-                .resizable(false)
-                .default_width(500.0)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label(tr(
-                        lang,
-                        "Select a recovery snapshot to open safely without overwriting your original file:",
-                        "اختر نسخة استرجاع لفتحها بأمان دون استبدال ملف المشروع الأصلي:",
-                    ));
-                    ui.separator();
-                    if snapshots.is_empty() {
-                        ui.label(tr(lang, "No recovery snapshots found yet.", "لا توجد نسخ استرجاع تلقائية محفوظة حالياً."));
-                    } else {
-                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                            for entry in &snapshots {
-                                ui.horizontal(|ui| {
-                                    ui.label(format!("📄 {} ({} KB)", entry.file_name, (entry.size_bytes / 1024).max(1)));
-                                    if ui.button(tr(lang, "Restore", "استعادة")).clicked() {
-                                        if let Ok(outcome) = persistence::open_project_safe(&entry.path) {
-                                            self.replace_document(outcome.project);
-                                            self.has_unsaved_changes = true;
-                                            self.show_recovery_dialog = false;
-                                            self.play_sfx(SfxType::NewFrame);
-                                        }
-                                    }
-                                });
-                            }
-                        });
-                    }
-                    ui.separator();
-                    if ui.button(tr(lang, "Close", "إغلاق")).clicked() {
-                        self.show_recovery_dialog = false;
-                    }
-                });
-        }
+        self.recovery_window(ctx,lang);
 
         // نافذة تفاصيل إصدار المشروع (Project Version Details)
         if self.show_project_details {
@@ -6953,7 +6974,21 @@ impl eframe::App for StickApp {
                 });
                 ui.separator();
                 match task_st {
-                    ExportTaskState::Running(msg) => { ui.horizontal(|ui| { ui.spinner(); ui.label(fix_ar(&msg)); }); ctx.request_repaint(); }
+                    ExportTaskState::Running(total) => {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        let done=self.export_progress.frames.load(Relaxed).min(total);
+                        let fraction=done as f32/total.max(1) as f32;
+                        ui.label(tr(lang,"Encoding frames","تصدير الفريمات"));
+                        ui.add(egui::ProgressBar::new(fraction).text(format!("{done} / {total}    {:.0}%",fraction*100.)));
+                        if self.export_progress.cancel.load(Relaxed) {
+                            ui.label(tr(lang,"Cancelling…","جاري الإلغاء…"));
+                        } else if done>=total {
+                            ui.label(tr(lang,"Finishing file…","جاري حفظ الملف…"));
+                        } else if ui.button(tr(lang,"Cancel export","إلغاء التصدير")).clicked(){
+                            self.export_progress.cancel.store(true,Relaxed);
+                        }
+                        ctx.request_repaint_after(Duration::from_millis(100));
+                    }
                     ExportTaskState::Done(msg, output_path) => {
                         ui.colored_label(egui::Color32::GREEN, fix_ar(&msg));
                         ui.horizontal(|ui| {
@@ -6980,6 +7015,14 @@ impl eframe::App for StickApp {
                         if self.export_studio_tab == 0 {
                             for fmt in [VideoExportFormat::GifInstant, VideoExportFormat::Mp4, VideoExportFormat::Mov, VideoExportFormat::Avi, VideoExportFormat::Mkv, VideoExportFormat::Webm] {
                                 ui.radio_value(&mut self.selected_export_format, fmt, fix_ar(fmt.label()));
+                            }
+                            let tracks=export_audio::active(&self.project.audio_tracks,self.timeline_length,self.project.fps);
+                            if self.selected_export_format==VideoExportFormat::GifInstant {
+                                ui.small(tr(lang,"GIF is silent. Choose a video format for audio.","صيغة GIF من غير صوت. اختار فيديو لو محتاج صوت."));
+                            } else {
+                                ui.add_enabled(tracks>0,egui::Checkbox::new(&mut self.export_audio_enabled,
+                                    tr(lang,"Include timeline audio","تصدير صوت التايم لاين")));
+                                ui.small(tr(lang,&format!("Audible tracks • {tracks}"),&format!("المسارات المسموعة • {tracks}")));
                             }
                             ui.horizontal(|ui| {
                                 if ui.button(tr(lang, "🚀 Export Now...", "🚀 تصدير الآن...")).clicked() {
@@ -7934,37 +7977,7 @@ impl eframe::App for StickApp {
             });
         }
 
-        if close_req && !self.allow_close {
-            if self.has_unsaved_changes {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.show_exit_dialog = true;
-            } else {
-                // Never block window teardown on an audio device/worker.
-                // The old wait_finish=true could keep Windows waiting forever.
-                self.leave_online_session();
-                self.allow_close = true;
-            }
-        }
 
-        if self.show_exit_dialog {
-            egui::Window::new("Exit").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button(tr(lang,"Save & Exit","احفظ واخرج")).clicked() && self.trigger_save() {
-                        self.show_exit_dialog=false;
-                        self.allow_close = true;
-                        self.leave_online_session();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    if ui.button(tr(lang,"Exit without saving","اخرج من غير حفظ")).clicked() {
-                        self.show_exit_dialog=false;
-                        self.allow_close = true;
-                        self.leave_online_session();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    if ui.button(tr(lang,"Cancel","إلغاء")).clicked(){self.show_exit_dialog=false;}
-                });
-            });
-        }
 
         // Online status appears above the editor independently of customizable toolbars.
         if let Some(session) = self.online_session.as_ref() {
@@ -9283,15 +9296,16 @@ impl eframe::App for StickApp {
                     if control(ui,Icon::Back,"",SKY,self.current_frame>1,false).on_hover_text(tr(lang,"Previous frame","الفريم السابق")).clicked(){jump=Some(self.current_frame-1);}
                     let (transport,label)=if self.is_playing {(Icon::Pause,tr(lang,"Pause","إيقاف"))}else{(Icon::Play,tr(lang,"Play","تشغيل"))};
                     if control(ui,transport,&label,MINT,true,true).clicked(){
-                        self.is_playing=!self.is_playing;
-                        if self.is_playing {self.start_audio_playback();}else{self.stop_audio_playback();}
+                        self.toggle_playback(now_time);
                     }
                     if control(ui,Icon::Next,"",SKY,self.current_frame<self.timeline_length.max(30),false)
                         .on_hover_text(tr(lang,"Next frame","الفريم الجاي")).clicked(){jump=Some(self.current_frame+1);}
                     if control(ui,Icon::Last,"",SKY,self.current_frame!=self.timeline_length,false)
                         .on_hover_text(tr(lang,"Last frame","آخر فريم")).clicked(){jump=Some(self.timeline_length);}
                     if control(ui,Icon::Loop,"",MINT,true,self.loop_enabled)
-                        .on_hover_text(tr(lang,"Loop range","تكرار جزء")).clicked(){self.loop_enabled=!self.loop_enabled;}
+                        .on_hover_text(tr(lang,"Loop range","تكرار جزء")).clicked(){self.loop_enabled=!self.loop_enabled;
+                            if self.loop_enabled && self.loop_start_frame==1 && self.loop_end_frame<=1 {self.loop_end_frame=self.timeline_length;}
+                            if self.is_playing {self.stop_playback();self.toggle_playback(now_time);}}
                     ui.separator();
                     let (prev, next) = self.project.layers.get(self.active_layer_idx)
                         .filter(|l| !l.is_perspective_guide())
@@ -9389,10 +9403,10 @@ impl eframe::App for StickApp {
                         ui.label(tr(lang, "to", "لحد"));
                         ui.add(egui::DragValue::new(&mut self.loop_end_frame).range(1..=self.timeline_length.max(1)));
                         if ui.small_button(tr(lang, "Start = current", "البداية = الحالي")).clicked() {
-                            self.loop_start_frame = self.current_frame;
+                            self.loop_start_frame = self.current_frame.min(self.timeline_length);
                         }
                         if ui.small_button(tr(lang, "End = current", "النهاية = الحالي")).clicked() {
-                            self.loop_end_frame = self.current_frame;
+                            self.loop_end_frame = self.current_frame.min(self.timeline_length);
                         }
                     });
                     if self.loop_start_frame > self.loop_end_frame {
@@ -9426,7 +9440,7 @@ impl eframe::App for StickApp {
                     if ui.add_enabled(self.timeline_length < timeline_ops::MAX_TIMELINE_FRAMES,
                         egui::Button::new(tr(lang, "+24 frames", "زوّد 24 فريم")).small()).clicked() {
                         self.save_undo_state();
-                        self.timeline_length = (self.timeline_length + 24).min(timeline_ops::MAX_TIMELINE_FRAMES);
+                        self.timeline_length = self.timeline_length.saturating_add(24).min(timeline_ops::MAX_TIMELINE_FRAMES);
                         self.project.total_frames = self.timeline_length;
                         self.has_unsaved_changes = true;
                     }
@@ -12574,6 +12588,37 @@ mod tool_discovery_tests {
         assert_eq!((app.canvas_width_edit, app.canvas_height_edit), original);
         app.apply_canvas_size(8192, 8192);
         assert_eq!((app.project.width, app.project.height), original);
+    }
+
+    #[test]
+    fn stale_targets_cannot_cross_document_boundaries(){
+        let mut app=StickApp::new(&egui::Context::default());
+        app.timeline_delete_focus=true;
+        app.loop_enabled=true;
+        app.pending_delete_layer=Some(0);
+        app.selected_audio_idx=Some(0);
+        app.audio_drag_origin=Some((0,1));
+        app.timeline_scrub_active=true;
+        app.pending_canvas_resize=Some((64,64));
+        app.replace_document(AniProject::default());
+        assert!(!app.loop_enabled && !app.timeline_delete_focus && !app.timeline_scrub_active);
+        assert!(app.pending_delete_layer.is_none() && app.selected_audio_idx.is_none());
+        assert!(app.audio_drag_origin.is_none() && app.pending_canvas_resize.is_none());
+    }
+
+    #[test]
+    fn transport_starts_inside_range_and_seeking_stops_it(){
+        let mut app=StickApp::new(&egui::Context::default());
+        app.timeline_length=12;
+        app.loop_enabled=true;
+        app.loop_start_frame=3;
+        app.loop_end_frame=7;
+        app.current_frame=19;
+        app.toggle_playback(41.);
+        assert_eq!((app.current_frame,app.last_frame_time),(3,41.));
+        app.seek_timeline(0,4);
+        assert!(!app.is_playing);
+        assert_eq!(app.current_frame,4);
     }
 
     #[test]

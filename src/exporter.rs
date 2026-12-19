@@ -742,50 +742,114 @@ fn export_batch_size(project: &AniProject) -> usize {
         .min(8)
 }
 
-// GIF stores whole centiseconds. Round frame boundaries so errors don't accumulate.
+#[derive(Default)]
+pub struct ExportProgress {
+    pub frames: std::sync::atomic::AtomicUsize,
+    pub cancel: std::sync::atomic::AtomicBool,
+}
+impl ExportProgress {
+    fn checkpoint(&self, frames: usize) -> Result<(), String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.frames.store(frames, Relaxed);
+        if self.cancel.load(Relaxed) {
+            Err("Export cancelled. Original file unchanged.\nتم إلغاء التصدير. الملف القديم زي ما هو.".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+// Keep the last good export in place through cancellation, encoder errors
+// and disk-full failures. The same-directory rename is the only commit.
+struct PendingOutput(PathBuf);
+impl Drop for PendingOutput {
+    fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
+}
+
+fn staged_output(target: &Path, ext: &str,
+    write: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    let mut nonce = [0_u8; 12];
+    getrandom::getrandom(&mut nonce).map_err(|e| e.to_string())?;
+    let path = target.with_file_name(format!(".stick-{:016x}-{:08x}.{ext}",
+        u64::from_le_bytes(nonce[..8].try_into().unwrap()),
+        u32::from_le_bytes(nonce[8..].try_into().unwrap())));
+    fs::File::create_new(&path).map_err(|e| e.to_string())?;
+    let stage = PendingOutput(path);
+    write(&stage.0)?;
+    let file = fs::OpenOptions::new().write(true).open(&stage.0).map_err(|e| e.to_string())?;
+    if file.metadata().map_err(|e|e.to_string())?.len()==0 {
+        return Err("The encoder produced an empty file.".into());
+    }
+    file.sync_all().map_err(|e|e.to_string())?;
+    drop(file);
+    fs::rename(&stage.0, target).map_err(|e|format!("Could not replace the previous export: {e}"))
+}
+
+// GIF stores whole centiseconds. Round frame boundaries, including above 100 fps.
 fn gif_delay_ms(frame: usize, fps: u32) -> u32 {
-    let fps = u64::from(fps.clamp(1, 100));
+    let fps = u64::from(fps.max(1));
     let boundary = |n: u64| (n * 100 + fps / 2) / fps;
     let start = (frame - 1) as u64;
     ((boundary(start + 1) - boundary(start)) * 10) as u32
 }
 
-pub fn export_instant_gif(project: &AniProject, out_path: &Path, bg_rgba: [u8; 4]) -> Result<(), String> {
-    crate::persistence::validate_project_bounds(project)?;
-    let fps = project.fps.max(1);
-    let file = BufWriter::new(fs::File::create(out_path).map_err(|e| e.to_string())?);
-    let mut encoder = GifEncoder::new_with_speed(file, 10);
+fn encode_gif(project: &AniProject, out_path: &Path, bg_rgba: [u8; 4],
+              progress: &ExportProgress) -> Result<(), String> {
+    let mut file = BufWriter::new(fs::File::create(out_path).map_err(|e| e.to_string())?);
+    let mut encoder = GifEncoder::new_with_speed(&mut file, 10);
     encoder.set_repeat(Repeat::Infinite).map_err(|e| e.to_string())?;
     let runs = export_frame_runs(project);
     for batch in runs.chunks(export_batch_size(project)) {
+        progress.checkpoint(batch[0].0 - 1)?;
         let images: Vec<RgbaImage> = batch.par_iter().map(|&(frame, _)| {
             pixmap_to_rgba_image(&render_frame_pixmap(project, frame, false, bg_rgba))
         }).collect();
         for (img, &(start, repeats)) in images.into_iter().zip(batch) {
-            for frame_idx in start..start + repeats - 1 {
-                let delay_ms = gif_delay_ms(frame_idx, fps);
-                let frame = Frame::from_parts(img.clone(), 0, 0, Delay::from_numer_denom_ms(delay_ms, 1));
+            // A held drawing needs one GIF frame, split only at GIF's u16 delay limit.
+            let mut delay: u64 = (start..start + repeats)
+                .map(|f|u64::from(gif_delay_ms(f, project.fps))).sum();
+            if runs.len()==1 { delay=delay.max(10); }
+            let mut img=Some(img);
+            while delay>0 {
+                progress.checkpoint(start-1)?;
+                let ms=delay.min(u16::MAX as u64 * 10) as u32;
+                delay-=u64::from(ms);
+                let image=if delay==0 {img.take().unwrap()} else {img.as_ref().unwrap().clone()};
+                let frame=Frame::from_parts(image,0,0,Delay::from_numer_denom_ms(ms,1));
                 encoder.encode_frame(frame).map_err(|e| e.to_string())?;
+                if delay==0 {break;}
             }
-            let delay_ms = gif_delay_ms(start + repeats - 1, fps);
-            let frame = Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(delay_ms, 1));
-            encoder.encode_frame(frame).map_err(|e| e.to_string())?;
+            progress.checkpoint(start + repeats - 1)?;
         }
     }
-    Ok(())
+    drop(encoder);
+    file.flush().map_err(|e|e.to_string())
 }
 
 pub fn export_video_multi_format(
-    project: &AniProject,
-    output_path: &Path,
-    format: VideoExportFormat,
-    bg_rgba: [u8; 4],
+    project: &AniProject, target: &Path, format: VideoExportFormat, bg_rgba: [u8; 4],
+    progress: &ExportProgress,
 ) -> Result<(), String> {
     crate::persistence::validate_project_bounds(project)?;
-    if format == VideoExportFormat::GifInstant {
-        return export_instant_gif(project, output_path, bg_rgba);
+    if project.total_frames>crate::timeline_ops::MAX_TIMELINE_FRAMES {
+        return Err("Timeline exceeds the export frame limit.".into());
     }
+    if !target.extension().and_then(|e|e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(format.ext())) {
+        return Err(format!("Choose a .{} filename.",format.ext()));
+    }
+    staged_output(target,format.ext(),|path|{
+        progress.checkpoint(0)?;
+        if format==VideoExportFormat::GifInstant {
+            encode_gif(project,path,bg_rgba,progress)?;
+        } else {
+            encode_video(project,path,format,bg_rgba,progress)?;
+        }
+        progress.checkpoint(project.total_frames)
+    })
+}
 
+fn encode_video(project:&AniProject, output_path:&Path, format:VideoExportFormat,
+    bg_rgba:[u8;4], progress:&ExportProgress) -> Result<(),String> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
@@ -800,7 +864,10 @@ pub fn export_video_multi_format(
     let mut cmd = Command::new(&ffmpeg_bin);
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo",
         "-pixel_format", "rgba", "-video_size", &size, "-framerate", &fps,
-        "-i", "pipe:0", "-an"]);
+        "-i", "pipe:0"]);
+    crate::export_audio::configure(&mut cmd,&project.audio_tracks,project.total_frames,
+        project.fps,format.ext())?;
+    progress.checkpoint(0)?;
     // Make the RGB -> YUV matrix and output metadata agree. Keep 4:2:0
     // compatibility for common video players; PNG remains the exact RGB output.
     let even_bt709 = "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv";
@@ -834,23 +901,26 @@ pub fn export_video_multi_format(
     // Drain stderr concurrently so an encoder error can never block the pipe.
     let stderr_reader = std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        let _ = stderr.read_to_end(&mut bytes);
+        let _ = (&mut stderr).take(8192).read_to_end(&mut bytes);
+        let _ = std::io::copy(&mut stderr,&mut std::io::sink());
         bytes
     });
 
     let write_result: Result<(), String> = (|| {
         let runs = export_frame_runs(project);
         for batch in runs.chunks(export_batch_size(project)) {
+            progress.checkpoint(batch[0].0-1)?;
             let rendered: Vec<Pixmap> = batch.par_iter().map(|&(frame, _)| {
                 render_frame_pixmap(project, frame, transparent, bg_rgba)
             }).collect();
-            for (pixmap, &(_, repeats)) in rendered.into_iter().zip(batch) {
+            for (pixmap, &(start, repeats)) in rendered.into_iter().zip(batch) {
                 // An opaque Pixmap already contains straight RGB because alpha=255.
                 // Transparent WebM needs explicit unpremultiplication.
                 let straight = transparent.then(|| pixmap_to_rgba_image(&pixmap));
                 let bytes = straight.as_ref().map(|img| img.as_raw().as_slice())
                     .unwrap_or_else(|| pixmap.data());
-                for _ in 0..repeats {
+                for index in start..start+repeats {
+                    progress.checkpoint(index-1)?;
                     stdin.write_all(bytes).map_err(|e| format!("FFmpeg frame write error: {e}"))?;
                 }
             }
@@ -861,6 +931,7 @@ pub fn export_video_multi_format(
     if write_result.is_err() { let _ = child.kill(); }
     let status = child.wait().map_err(|e| format!("FFmpeg wait error: {e}"))?;
     let stderr = stderr_reader.join().unwrap_or_default();
+    progress.checkpoint(project.total_frames)?;
     if !status.success() {
         let detail = String::from_utf8_lossy(&stderr);
         if !detail.trim().is_empty() {
@@ -928,10 +999,42 @@ mod layer_opacity_tests {
 
     #[test]
     fn gif_timing_preserves_a_second_at_fractional_tick_rates() {
-        for fps in [12, 24, 30, 60] {
+        for fps in [12, 24, 30, 60, 100, 120] {
             let delays = (1..=fps as usize).map(|frame| gif_delay_ms(frame, fps));
             assert_eq!(delays.sum::<u32>(), 1000);
         }
+    }
+
+
+    #[test]
+    fn failed_or_cancelled_video_keeps_prior_file_and_held_gif_preserves_duration() {
+        use image::AnimationDecoder;
+        let dir=std::env::temp_dir().join(format!("Stick-staging-{}",std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file=dir.join("مشهد.gif");
+        fs::write(&file,b"previous").unwrap();
+        assert!(staged_output(&file,"gif",|temp|{
+            fs::write(temp,b"partial").unwrap();
+            Err("intentional failure".into())
+        }).is_err());
+        let mut project=project_with_solid_dab(1.);
+        project.total_frames=24;
+        project.fps=24;
+        let progress=ExportProgress::default();
+        progress.cancel.store(true,std::sync::atomic::Ordering::Relaxed);
+        let save=||export_video_multi_format(&project,&file,VideoExportFormat::GifInstant,[255;4],&progress);
+        assert!(save().is_err());
+        assert_eq!(fs::read(&file).unwrap(),b"previous");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(),1);
+        progress.cancel.store(false,std::sync::atomic::Ordering::Relaxed);
+        save().unwrap();
+        let gif=image::codecs::gif::GifDecoder::new(Cursor::new(fs::read(&file).unwrap())).unwrap();
+        let frames=gif.into_frames().collect_frames().unwrap();
+        assert_eq!(frames.len(),1);
+        assert_eq!(frames[0].delay().numer_denom_ms(),(1000,1));
+        assert_eq!(progress.frames.load(std::sync::atomic::Ordering::Relaxed),24);
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

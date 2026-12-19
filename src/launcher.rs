@@ -1,23 +1,9 @@
 use crate::{egui, fix_ar, launcher_app_icon_texture, tr, AppLang, OnlinePage, SfxType, StickApp, WorkspaceMode};
 use crate::studio_ui::{control, mode_card, Icon, LILAC, MINT, ROSE, SKY};
 use egui::{vec2, Color32 as C, RichText};
-use std::path::{Path,PathBuf};
+use std::path::Path;
 
 impl StickApp {
-    fn open_from_home(&mut self, path:PathBuf) {
-        // Home can also be reached with a document already in progress.
-        if self.has_unsaved_changes {
-            if let Err(reason)=crate::persistence::atomic_save::write_recovery_snapshot(
-                &self.project,"before_open_project") {
-                self.project_notice_title="Stick".into();
-                self.project_notice_body=reason.to_string();
-                self.show_project_notice=true;
-                return;
-            }
-        }
-        self.open_project_at_path(path);
-    }
-
     pub(crate) fn home(&mut self,ctx:&egui::Context) {
         let lang=self.config.lang;
         let rtl=lang==AppLang::Arabic;
@@ -44,7 +30,7 @@ impl StickApp {
                             ui.add_space((ui.available_width()-reserve-ui.spacing().item_spacing.x).max(0.));
                             if control(ui,Icon::Open,&open,SKY,true,true).clicked() {
                                 if let Some(path)=rfd::FileDialog::new().add_filter("Stick",&["stick","ah2d"]).pick_file(){
-                                    self.open_from_home(path);
+                                    self.open_project_at_path(path);
                                 }
                             }
                         });
@@ -82,6 +68,9 @@ impl StickApp {
                             if control(ui,Icon::Update,&tr(lang,"Check for Updates","تحديث البرنامج"),SKY,true,false).clicked(){
                                 self.check_for_updates(ctx.clone());
                             }
+                            if control(ui,Icon::Undo,&tr(lang,"Recover project","استرجاع مشروع"),MINT,true,false).clicked(){
+                                self.show_recovery_dialog=true;
+                            }
                             if control(ui,Icon::Help,&tr(lang,"Feature guide","دليل المميزات"),LILAC,true,false).clicked(){
                                 self.show_features_guide=true;
                             }
@@ -92,6 +81,13 @@ impl StickApp {
                                 self.show_support_dialog=true;
                             }
                         });
+                        if self.has_unsaved_changes {
+                            ui.horizontal_wrapped(|ui|{
+                                ui.colored_label(ROSE,tr(lang,"Unsaved project","عندك شغل لسه ما اتحفظش"));
+                                if ui.button(tr(lang,"Resume","كمّل شغلك")).clicked(){self.pick_workspace_for_document();}
+                                if ui.button(tr(lang,"Save","حفظ")).clicked(){self.trigger_save();}
+                            });
+                        }
                         if !self.config.recent_projects.is_empty() {
                             ui.add_space(10.);
                             ui.separator();
@@ -108,7 +104,7 @@ impl StickApp {
                                 let row=egui::Button::new(RichText::new(fix_ar(filename)).size(14.))
                                     .min_size(vec2(width,37.)).truncate().rounding(8.);
                                 if ui.add(row).on_hover_text(recent.as_str()).clicked() {
-                                    self.open_from_home(path.to_owned());
+                                    self.open_project_at_path(path.to_owned());
                                 }
                             }
                         }
@@ -124,7 +120,16 @@ impl StickApp {
             egui::Window::new(fix_ar(&self.project_notice_title))
                 .collapsible(false).resizable(false).default_width(470.)
                 .anchor(egui::Align2::CENTER_CENTER, [0.,0.]).show(ctx,|ui|{
-                    ui.label(fix_ar(&self.project_notice_body));
+                    egui::ScrollArea::vertical().max_height(285.).show(ui,|ui|{
+                        let ink=ui.visuals().text_color();
+                        for line in self.project_notice_body.lines() {
+                            if line.contains('\\') || line.starts_with('/') {
+                                ui.label(egui::RichText::new(line).monospace());
+                            }else{
+                                crate::room_ui::paragraph(ui,self.config.lang,line,line,ink);
+                            }
+                        }
+                    });
                     ui.add_space(10.);
                     if ui.button(tr(self.config.lang,"OK","حسناً")).clicked() {self.show_project_notice=false;}
                 });

@@ -26,6 +26,7 @@ pub enum FrameAction {
 fn delete_time(project: &mut AniProject, frame: usize) {
     for index in 0..project.layers.len() {
         let layer = &project.layers[index];
+        if layer.is_perspective_guide() {continue;}
         let continued = (frame < project.total_frames
             && layer.keyframes.contains_key(&frame)
             && !layer.keyframes.contains_key(&(frame + 1)))
@@ -42,6 +43,8 @@ fn delete_time(project: &mut AniProject, frame: usize) {
         }
         keys.entry(1).or_default();
     }
+    // A one-frame sound that lies entirely in the deleted time disappears.
+    project.audio_tracks.retain(|t|t.start_frame!=frame || t.end_frame!=frame);
     for track in &mut project.audio_tracks {
         if track.start_frame > frame
             || (track.start_frame == frame && frame == project.total_frames)
@@ -68,7 +71,8 @@ fn delete_time(project: &mut AniProject, frame: usize) {
 /// Multi-track projects retain independent cel deletion (including the
 /// existing explicit deletion exception for locked drawing layers).
 pub fn owns_time(project:&AniProject) -> bool {
-    project.layers.len()==1 && project.audio_tracks.is_empty()
+    project.audio_tracks.is_empty() &&
+        project.layers.iter().filter(|l|!l.is_perspective_guide()).count()==1
 }
 
 /// Validate all targets before mutation and rebuild each affected map once.
@@ -181,7 +185,7 @@ pub fn apply_frame_edit(
         if project.total_frames <= 1 {
             return Err("Cannot delete the last frame.");
         }
-        if project.layers.iter().any(|layer| layer.locked) {
+        if project.layers.iter().any(|layer| layer.locked && !layer.is_perspective_guide()) {
             return Err("Unlock all layers before deleting time across the timeline.");
         }
         delete_time(project, frame);
@@ -683,5 +687,38 @@ mod tests {
         assert_eq!(app.project,extended);
         app.redo();
         assert_eq!(app.project,before);
+    }
+}
+
+#[cfg(test)]
+mod guide_deletion_tests {
+    use super::*;
+    #[test]
+    fn perspective_is_not_a_second_animation_track(){
+        let mut p=AniProject::default();
+        p.total_frames=6;
+        let mut guide=p.layers[0].clone();
+        guide.name="Perspective Guide".into();
+        guide.is_guide=true;
+        guide.locked=true;
+        p.layers.push(guide.clone());
+        assert!(owns_time(&p));
+        apply_frame_edit(&mut p,0,3,FrameAction::DeleteLayerFrame).unwrap();
+        assert_eq!(p.total_frames,5);
+        apply_frame_edit(&mut p,0,1,FrameAction::DeleteFrame).unwrap();
+        assert_eq!(p.layers[1],guide);
+        assert_eq!(p.total_frames,4);
+    }
+    #[test]
+    fn deleting_time_drops_covered_audio_not_the_neighbor(){
+        let mut p=AniProject::default();
+        p.total_frames=4;
+        for f in [3,4]{p.audio_tracks.push(serde_json::from_value(serde_json::json!({
+            "start_frame":f,"end_frame":f,"name":format!("clip{f}")
+        })).unwrap());}
+        apply_frame_edit(&mut p,0,3,FrameAction::DeleteFrame).unwrap();
+        assert_eq!(p.audio_tracks.len(),1);
+        assert_eq!(p.audio_tracks[0].name,"clip4");
+        assert_eq!(p.audio_tracks[0].start_frame,3);
     }
 }

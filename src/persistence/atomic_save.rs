@@ -31,13 +31,20 @@ pub fn get_recovery_dir() -> PathBuf {
 pub fn serialize_and_compress_project(project: &AniProject) -> Result<Vec<u8>, String> {
     super::validate_project_bounds(project)?;
 
-    let mut clean_proj = project.clone();
-    clean_proj.schema_version = PROJECT_SCHEMA_VERSION;
+    // Current projects can be streamed straight from their immutable snapshot.
+    let mut migrated;
+    let clean_proj = if project.schema_version == PROJECT_SCHEMA_VERSION {
+        project
+    } else {
+        migrated = project.clone();
+        migrated.schema_version = PROJECT_SCHEMA_VERSION;
+        &migrated
+    };
 
     let env = EnvelopeWrite {
         magic: "STICK_STUDIO_PROJECT",
         schema_version: PROJECT_SCHEMA_VERSION,
-        project: &clean_proj,
+        project: clean_proj,
     };
 
     let json = serde_json::to_vec(&env)
@@ -104,11 +111,24 @@ pub fn save_project_atomic(project: &AniProject, target_path: &Path) -> Result<(
     }
 
     // إذا كان الملف الأصلي موجوداً، أنشئ نسخة احتياطية .bak قبل الاستبدال
-    let bak_path = target_path.with_extension("stick.bak");
+    let mut bak_name = target_path.as_os_str().to_owned();
+    bak_name.push(".bak");
+    let bak_path = PathBuf::from(bak_name);
     if target_path.exists() {
         // لا نتابع الاستبدال إن فشل النسخ الاحتياطي: الكتابة لا تستحق المخاطرة
         // بضياع النسخة الموجودة لدى المستخدم.
-        if let Err(e) = fs::copy(target_path, &bak_path) {
+        // If copying fails, the previous backup must still be usable.
+        let pending = tmp_path.with_extension("backup.tmp");
+        let backup = (|| -> std::io::Result<()> {
+            let mut source = File::open(target_path)?;
+            let mut file = File::create_new(&pending)?;
+            std::io::copy(&mut source,&mut file)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&pending,&bak_path)
+        })();
+        if let Err(e) = backup {
+            let _ = fs::remove_file(&pending);
             let _ = fs::remove_file(&tmp_path);
             return Err(format!("تم إلغاء الحفظ لأن إنشاء النسخة الاحتياطية فشل: {}", e));
         }
@@ -154,67 +174,130 @@ pub fn create_legacy_backup_copy(original_path: &Path) -> Result<PathBuf, String
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("stick");
-    let backup_path = parent.join(format!("{}.legacy-backup.{}", stem, ext));
-    if !backup_path.exists() {
-        fs::copy(original_path, &backup_path)
-            .map_err(|e| format!("فشل إنشاء نسخة احتياطية من الملف القديم: {}", e))?;
-    }
-    Ok(backup_path)
-}
-
-/// حفظ لقطة استرجاع تلقائية (Auto-Save / Recovery) في مجلد مستقل مع سياسة احتفاظ (آخر 10 نسخ)
-pub fn write_recovery_snapshot(project: &AniProject, project_label: &str) -> Result<PathBuf, String> {
-    let dir = get_recovery_dir();
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-
-    let safe_label: String = project_label
-        .chars()
-        .map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-        .take(32)
-        .collect();
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-
-    let snap_path = dir.join(format!("autosave_{}_{}.stick", safe_label, ts));
-    save_project_atomic(project, &snap_path)?;
-
-    // الاحتفاظ بآخر 10 نسخ استرجاع فقط لتوفير المساحة
-    let mut entries = list_recovery_snapshots();
-    if entries.len() > 10 {
-        for old in entries.drain(10..) {
-            let _ = fs::remove_file(old.path);
-        }
-    }
-
-    Ok(snap_path)
-}
-
-pub fn list_recovery_snapshots() -> Vec<RecoveryEntry> {
-    let dir = get_recovery_dir();
-    let mut list = Vec::new();
-    if let Ok(rd) = fs::read_dir(&dir) {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("stick") {
-                if let Ok(meta) = entry.metadata() {
-                    let ts = meta
-                        .modified()
-                        .ok()
-                        .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    list.push(RecoveryEntry {
-                        file_name: entry.file_name().to_string_lossy().to_string(),
-                        path: p,
-                        timestamp_secs: ts,
-                        size_bytes: meta.len(),
-                    });
+    // The same legacy filename may have been reused for another document.
+    let bytes = fs::read(original_path).map_err(|e|e.to_string())?;
+    for index in 0..1000 {
+        let suffix=if index==0 {String::new()} else {format!("-{index}")};
+        let backup = parent.join(format!("{stem}.legacy-backup{suffix}.{ext}"));
+        match File::create_new(&backup) {
+            Ok(mut out) => {
+                if let Err(e)=out.write_all(&bytes).and_then(|_|out.sync_all()){
+                    drop(out);
+                    let _=fs::remove_file(&backup);
+                    return Err(e.to_string());
                 }
+                return Ok(backup);
             }
+            Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists => {
+                if fs::symlink_metadata(&backup).is_ok_and(|m|m.is_file() && m.len()==bytes.len() as u64)
+                    && fs::read(&backup).is_ok_and(|b| b==bytes) {return Ok(backup);}
+            }
+            Err(e)=>return Err(e.to_string()),
         }
     }
-    list.sort_by(|a, b| b.timestamp_secs.cmp(&a.timestamp_secs));
-    list
+    Err("No free legacy backup name".into())
+}
+
+const PREFIX: &str = "stick-auto-v2-";
+
+fn managed_label(stem:&str)->Option<&str>{
+    let (id,label)=stem.strip_prefix(PREFIX)?.split_once('-')?;
+    (id.len()==32 && id.bytes().all(|x|x.is_ascii_hexdigit()) && !label.is_empty()).then_some(label)
+}
+
+pub fn write_recovery_snapshot(project: &AniProject, label: &str) -> Result<PathBuf, String> {
+    snapshot_in(&get_recovery_dir(),project,label)
+}
+
+fn snapshot_in(dir:&Path,project:&AniProject,label:&str)->Result<PathBuf,String> {
+    let label:String=label.chars().map(|c|if c.is_alphanumeric()||c=='-' {c}else{'_'}).take(32).collect();
+    let label=if label.is_empty() {"project"}else{label.as_str()};
+    let mut nonce=[0u8;16];
+    getrandom::getrandom(&mut nonce).map_err(|e|e.to_string())?;
+    let path=dir.join(format!("{PREFIX}{:032x}-{label}.stick",u128::from_le_bytes(nonce)));
+    save_project_atomic(project,&path)?;
+    // Never delete manual projects, legacy recovery files or another type of backup.
+    // Preserve the just-written copy even on volumes with coarse timestamps.
+    for old in snapshots_in(dir).into_iter().filter(|entry|entry.path!=path &&
+        entry.path.file_stem().and_then(|s|s.to_str()).and_then(managed_label).is_some()).skip(9) {
+        let _=fs::remove_file(old.path);
+    }
+    Ok(path)
+}
+
+pub fn list_recovery_snapshots()->Vec<RecoveryEntry> {snapshots_in(&get_recovery_dir())}
+fn snapshots_in(dir:&Path)->Vec<RecoveryEntry>{
+    let mut entries:Vec<(SystemTime,RecoveryEntry)>=vec![];
+    let Ok(files)=fs::read_dir(dir) else {return vec![];};
+    for entry in files.flatten() {
+        let path=entry.path();
+        if path.extension().and_then(|e|e.to_str())!=Some("stick") {continue;}
+        let Some(stem)=path.file_stem().and_then(|s|s.to_str()) else {continue};
+        let Some(label)=managed_label(stem).or_else(||stem.strip_prefix("autosave_")) else {continue};
+        let Ok(meta)=entry.metadata() else {continue};
+        if !meta.is_file(){continue;}
+        let time=meta.modified().unwrap_or(UNIX_EPOCH);
+        entries.push((time,RecoveryEntry{
+            file_name:label.to_owned(),path,
+            timestamp_secs:time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+            size_bytes:meta.len(),
+        }));
+    }
+    entries.sort_by_key(|(time,_)|std::cmp::Reverse(*time));
+    entries.into_iter().map(|(_,e)|e).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn temp(name:&str)->PathBuf{
+        let dir=std::env::temp_dir().join(format!("stick-{}-{}-{}",name,std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn fast_snapshots_are_distinct_and_only_managed_files_expire(){
+        let dir=temp("retention");
+        let manual=dir.join("رسم.stick");
+        let legacy=dir.join("autosave_art_1682340000.stick");
+        fs::write(&manual,b"manual").unwrap();
+        fs::write(&legacy,b"legacy").unwrap();
+        let mut seen=std::collections::HashSet::new();
+        let mut p=AniProject::default();
+        for i in 0..14 {
+            p.layers[0].name=format!("frame {i}");
+            let file=snapshot_in(&dir,&p,"تجربة").unwrap();
+            assert!(file.exists());
+            assert!(seen.insert(file));
+        }
+        assert_eq!(snapshots_in(&dir).len(),11);
+        assert_eq!(fs::read(manual).unwrap(),b"manual");
+        assert_eq!(fs::read(legacy).unwrap(),b"legacy");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(),12);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sibling_extensions_and_changed_legacy_originals_keep_distinct_backups(){
+        let dir=temp("backups");
+        for ext in ["stick","ah2d"] {
+            let path=dir.join(format!("art.{ext}"));
+            fs::write(&path,ext).unwrap();
+            save_project_atomic(&AniProject::default(),&path).unwrap();
+        }
+        for ext in ["stick","ah2d"] {
+            assert_eq!(fs::read_to_string(dir.join(format!("art.{ext}.bak"))).unwrap(),ext);
+        }
+        let path=dir.join("archive.stick");
+        fs::write(&path,"first").unwrap();
+        let first=create_legacy_backup_copy(&path).unwrap();
+        assert_eq!(create_legacy_backup_copy(&path).unwrap(),first);
+        fs::write(&path,"second").unwrap();
+        let second=create_legacy_backup_copy(&path).unwrap();
+        assert_ne!(first,second);
+        assert_eq!(fs::read(first).unwrap(),b"first");
+        assert_eq!(fs::read(second).unwrap(),b"second");
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

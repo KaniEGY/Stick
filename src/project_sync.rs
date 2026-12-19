@@ -14,6 +14,39 @@ pub enum ProjectEdit {
     Remove { path: Vec<String>, index: usize },
 }
 
+impl ProjectEdit {
+    fn path(&self) -> &[String] {
+        match self {
+            Self::Set {path,..}| Self::Delete {path}| Self::Insert {path,..}| Self::Remove {path,..} => path,
+        }
+    }
+}
+
+pub fn affects_playback(edits: &[ProjectEdit]) -> bool {
+    edits.iter().any(|edit|matches!(edit.path().first().map(String::as_str),
+        Some("fps"|"audio_tracks"|"total_frames")))
+}
+
+pub fn invalidates_targets(edits: &[ProjectEdit]) -> bool {
+    edits.iter().any(|edit|{
+        let path=edit.path();
+        match path.first().map(String::as_str) {
+            Some("layers") => path.len()<=2 || matches!(path[2].as_str(),"locked"|"is_guide"|"is_pose_rig"),
+            Some("width"|"height")=>true,
+            Some("audio_tracks")=>path.len()<=2,
+            _=>false,
+        }
+    })
+}
+
+// Find the earliest single contiguous change. Matching the suffix once
+// avoids comparing every prefix on each new stroke of a long drawing.
+fn splice_index(short: &[Value],long: &[Value]) -> Option<usize> {
+    let suffix=short.iter().rev().zip(long.iter().rev()).take_while(|(a,b)|a==b).count();
+    let at=short.len()-suffix;
+    (short[..at]==long[..at]).then_some(at)
+}
+
 fn diff_value(old: &Value, new: &Value, path: &mut Vec<String>, ops: &mut Vec<ProjectEdit>) {
     if old == new { return; }
     match (old, new) {
@@ -35,25 +68,18 @@ fn diff_value(old: &Value, new: &Value, path: &mut Vec<String>, ops: &mut Vec<Pr
         (Value::Array(a), Value::Array(b)) => {
             if b.len() > a.len() {
                 let count = b.len() - a.len();
-                for at in 0..=a.len() {
-                    if a[..at] == b[..at] && a[at..] == b[at + count..] {
-                        for (offset, item) in b[at..at + count].iter().enumerate() {
-                            ops.push(ProjectEdit::Insert {
-                                path: path.clone(), index: at + offset, value: item.clone()
-                            });
-                        }
-                        return;
+                if let Some(at)=splice_index(a,b) {
+                    for (offset,item) in b[at..at+count].iter().enumerate() {
+                        ops.push(ProjectEdit::Insert {path:path.clone(),index:at+offset,value:item.clone()});
                     }
+                    return;
                 }
-            } else if a.len() > b.len() {
-                let count = a.len() - b.len();
-                for at in 0..=b.len() {
-                    if a[..at] == b[..at] && a[at + count..] == b[at..] {
-                        for _ in 0..count {
-                            ops.push(ProjectEdit::Remove { path: path.clone(), index: at });
-                        }
-                        return;
+            } else if a.len()>b.len() {
+                if let Some(at)=splice_index(b,a) {
+                    for _ in b.len()..a.len() {
+                        ops.push(ProjectEdit::Remove {path:path.clone(),index:at});
                     }
+                    return;
                 }
             } else {
                 for (idx, (before, after)) in a.iter().zip(b.iter()).enumerate() {
@@ -258,5 +284,36 @@ mod tests {
         let edits=diff_projects(&before,&after).unwrap();
         assert!(apply_edits(&mut before,&edits).is_err());
         assert!(before.audio_tracks.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod change_tests {
+    use super::*;
+
+    #[test]
+    fn linear_splice_matches_original_order_including_repeated_values() {
+        let values=|bits:usize,len:usize| (0..len).map(|i|Value::from((bits>>i)&1)).collect::<Vec<_>>();
+        for n in 0..6 {
+            for m in n+1..8 {
+                for a in 0..1<<n {
+                    for b in 0..1<<m {
+                        let (x,y)=(values(a,n),values(b,m));
+                        let expected=(0..=n).find(|&i|x[..i]==y[..i] && x[i..]==y[i+m-n..]);
+                        assert_eq!(splice_index(&x,&y),expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_structural_changes_cancel_drawing_targets() {
+        let delete=|path:&[&str]|ProjectEdit::Delete{path:path.iter().map(|s|s.to_string()).collect()};
+        assert!(invalidates_targets(&[delete(&["layers","0"])]));
+        assert!(affects_playback(&[delete(&["audio_tracks","0","gain"])]));
+        let edit=delete(&["layers","0","keyframes","1","strokes","0"]);
+        assert!(!invalidates_targets(std::slice::from_ref(&edit)));
+        assert!(!affects_playback(&[edit]));
     }
 }
