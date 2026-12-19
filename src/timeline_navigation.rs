@@ -67,3 +67,40 @@ mod tests {
         assert_eq!(waveform_bars(-7., 12., 0., 40.), (2, 1..2));
     }
 }
+
+/// Move by elapsed time, preserving the fractional frame for the next repaint.
+pub fn advance_clock(frame:usize,start:usize,end:usize,fps:u32,last:&mut f64,now:f64)->(usize,bool) {
+    if frame<start || frame>end || now+1e-9<*last {
+        *last=now;
+        return (start,true);
+    }
+    let fps=fps.max(1) as f64;
+    let steps=((now-*last)*fps+1e-8).floor() as usize;
+    let span=end-start+1;
+    let offset=frame-start;
+    *last+=steps as f64/fps;
+    (start+(offset+steps%span)%span,steps>=span-offset)
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    #[test]
+    fn irregular_refresh_does_not_slow_playback() {
+        for fps in [24,25,30,60,120] {
+            let mut last=10.;
+            let mut frame=1;
+            for i in 1..=600 {
+                frame=advance_clock(frame,1,2000,fps,&mut last,10.+i as f64/60.).0;
+            }
+            assert_eq!(frame,1+10*fps as usize);
+        }
+    }
+    #[test]
+    fn range_wraps_even_when_several_loops_elapsed(){
+        let mut clock=0.;
+        assert_eq!(advance_clock(4,4,8,24,&mut clock,12./24.),(6,true));
+        assert_eq!(advance_clock(14,4,8,24,&mut clock,1.),(4,true));
+        assert_eq!(advance_clock(4,4,8,24,&mut clock,1.01),(4,false));
+    }
+}

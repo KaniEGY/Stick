@@ -1,33 +1,35 @@
-# Stick 4.4.0 — Wiggle & shared studios
+# Stick 4.4.1 — Playback, recovery and video sound
 
 ## العربية (المصري)
 
 ### إيه الجديد؟
 
-- اسحب طرف شريط الأدوات للشمال لحد ما تفضل الأيقونات وحروف الاختصارات بس. حرّك الماوس فوق الأداة عشان تشوف اسمها.
-- جرّب «متحرّكة» من مكتبة الفرش. كل خط بيحتفظ بسرعته ومدى حركته من ١٪ لحد ١٠٪ من أكبر بُعد له. تقدر تثبّت المعاينة مؤقتًا وتمدّ المشهد لثانيتين من إعدادات الفرشة.
-- جهاز صاحب الغرفة هو السيرفر. عند المغادرة العادية، أقدم ضيف متصل بيستلم الغرفة. المضيف يقدر يغيّر اسم الضيف في الغرفة ويوقف رسمه أو يسمح له تاني.
-- تقدر تخفي صورة حسابك قبل الدخول. دعوة الإنترنت بتحتاج ٤ حروف أو أرقام على الأقل. ابعت كلمة السر بشكل منفصل. اتصال الإنترنت بيستخدم خوادم ربط خارجية.
-- كل المشاركين محتاجين نفس إصدار الأونلاين. احفظ شغلك واختار «تحديث البرنامج» من الرئيسية.
+- تصدير الفيديو بقى يشمل صوت التايم لاين تلقائيًا مع توقيت كل مسار ومستوى صوته والكتم. تقدر تلغي الصوت من شاشة التصدير. صيغة GIF بتفضل من غير صوت.
+- تابع عدد الفريمات ونسبة التصدير، أو الغِ العملية من نفس النافذة. الملف السابق بيفضل موجود لحد ما التصدير الجديد يكتمل.
+- افتح «استرجاع مشروع» من الرئيسية أو ارجع لشغلك اللي لسه ما اتحفظش. الاسترجاع بيفتح نسخة مستقلة تقدر تحفظها باسم جديد.
+- احفظ شغلك واختار «تحديث البرنامج» من الرئيسية أو من المحرّر.
 
 ### المشاكل اللي اتصلحت
 
-- تقدر تحذف طبقة المنظور من علامة الحذف أو من قائمة الشبكة وترجّعها بالتراجع.
-- مؤشر الفرشة بقى نقطة بيضا بحافة سودا. حدّثنا أيقونة البرنامج مع الحفاظ على ألوانها ورتّبنا السطور العربية في الدليل وشاشات الغرف.
-- بعد نقل الاستضافة، المشاركين بيرجعوا بنفس ترتيب الدخول وصلاحيات الرسم. انسخ دعوة جديدة للضيوف الجدد. انقطاع الكهرباء أو الاتصال المفاجئ ممكن ينهي الجلسة.
+- إشعار الحفظ قبل الخروج بيظهر كمان من الرئيسية وشاشة الغرف. قبل فتح مشروع تاني بنحفظ نسخة استرجاع لو عندك تعديلات، ولو الحفظ فشل المشروع الحالي بيفضل مفتوح.
+- ضغط وكتابة النسخ الدورية بيتمّوا في الخلفية. كل نسخة لها اسم مختلف، والتنظيف بيحتفظ بآخر ١٠ نسخ تلقائية جديدة وبيسيب الملفات اليدوية والنسخ القديمة.
+- التشغيل بيتابع الوقت الفعلي مع تأخر الواجهة. بداية التكرار والتنقل بين الفريمات متوافقين مع معاينة الصوت.
+- طبقة المنظور ما بتعطّلش تقصير مشروع بطبقة رسم واحدة. حذف زمن مسار صوت قصير بالكامل بيشيله من التايم لاين.
+- قلّلنا شغل المزامنة في الرسومات الكبيرة ومنعنا فتح مشروع مختلف أثناء الاتصال بالغرفة. غادر الغرفة قبل تبديل المشروع أو تثبيت التحديث.
 
 ## English (US)
 
 ### What's new
 
-- Drag the tools divider left to keep icons and shortcut letters. Hover to see the full tool name.
-- Wiggle is a raster brush with independent speed and travel per stroke. Freeze the canvas preview or extend a single-frame scene to two seconds for export.
-- Your computer hosts the room. On normal departure, hosting passes to the earliest remaining guest. Rename guests in the room or grant and revoke drawing access.
-- Photos appear as small artist thumbnails unless hidden before joining. Internet rooms use external relays. Passwords require at least four characters. Share them separately.
-- Everyone needs the new room protocol. Save your work and use Check for updates from Home.
+- Video export includes timeline sound by default and honors clip timing, gain and mute. Disable audio in the export window for silent video. GIF remains silent.
+- Track encoding progress by frame or cancel. Video and GIF exports replace the previous file only after successful completion.
+- Recover a separate project copy or resume unsaved work directly from Home.
+- Save your project and use Check for updates from Home or the editor.
 
 ### Bugs fixed
 
-- Delete a perspective layer from the dock, grid or timeline and restore it with Undo.
-- The brush pointer is a white dot with a dark outline. Updated artwork retains the original Stick palette. Guide paragraphs wrap before Arabic shaping.
-- Reconnecting guests keep their admission order and drawing rights. Share a fresh invitation after transfer. Abrupt disconnections can still end a room.
+- Closing Home or the room lobby now prompts for unsaved edits. Switching projects first preserves a recovery copy. Failed backups leave the current work open.
+- Periodic saves compress and write in the background. Snapshots have unique filenames. Cleanup retains ten new automatic copies and preserves manual files and older recovery formats.
+- Preview timing follows elapsed time at uneven display rates. Seeking stops audio and playback starts inside the selected loop.
+- A perspective guide no longer prevents shortening a single drawing track. Deleting a frame of time removes sound clips fully covered by that frame.
+- Large collaborative edits need fewer comparisons. Leave your room before switching projects or installing an update.
