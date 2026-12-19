@@ -248,4 +248,15 @@ mod tests {
         apply_edits(&mut base, &b_ops).unwrap();
         assert_eq!(base.layers[0].keyframes[&1].strokes.len(), 2);
     }
+
+    #[test]
+    fn remote_edit_cannot_introduce_a_local_audio_path() {
+        let mut before=AniProject::default();
+        let mut after=before.clone();
+        after.audio_tracks.push(serde_json::from_value(
+            serde_json::json!({"file_path":"C:/private/track.wav"})).unwrap());
+        let edits=diff_projects(&before,&after).unwrap();
+        assert!(apply_edits(&mut before,&edits).is_err());
+        assert!(before.audio_tracks.is_empty());
+    }
 }

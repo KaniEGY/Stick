@@ -88,4 +88,22 @@ mod tests {
             lib.query.clear();
         }
     }
+
+    #[test]
+    fn all_sixteen_swatches_render_on_a_narrow_panel() {
+        let lib=Library::default();
+        let ctx=egui::Context::default();
+        let output=ctx.run(egui::RawInput {
+            screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(180.0,1200.0))),
+            ..Default::default()
+        },|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|{
+                for (preset,en,_) in Preset::MENU {
+                    let r=lib.swatch(ui,en,preset,None,false,false);
+                    assert!(ui.is_rect_visible(r.rect));
+                }
+            });
+        });
+        assert!(output.shapes.len()>2*Preset::MENU.len());
+    }
 }

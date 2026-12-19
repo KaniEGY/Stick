@@ -55,12 +55,14 @@ Stick is provider-neutral here. If an external service gives the host a reachabl
 
 ## Troubleshooting
 
+- **Internet invitation unavailable** — Check both connections and create a fresh room. If n0 relay access is blocked, try LAN or Tailscale. The port guidance below applies to LAN / direct mode only.
+
 - **Windows error 10061 / actively refused:** there is no accepting server at the chosen IP and TCP port, or software is blocking it. Confirm the room is open on the host, the IP is correct, and that inbound **TCP 47554** is allowed for Stick from trusted devices.
 - **192.168.x.x or 10.x.x.x works at home but not from your friend's network:** that address is LAN-only. Use the **100.x** Tailscale host IP instead. Public IPv4 port forwarding is an advanced alternative only if the host actually has a reachable public address.
 - **Tailscale not connected:** install it, sign in, connect and make sure the friend is permitted to reach the host device. Press **Refresh rooms** after it is running.
 - **Room not listed but direct address works:** UDP **47553** discovery may be blocked. If desired, allow UDP discovery traffic **only from trusted LAN/Tailscale devices**; manual IP joining does not need the UDP discovery port.
 - **Connection times out:** Tailscale peer visibility, access policies and host firewall may prevent reaching TCP 47554. Do not switch off Windows Firewall globally.
-- **Graceful host exit:** Stick sends a host-handoff message to the oldest currently admitted guest, who creates a new host on TCP 47554. Other participants automatically reconnect to the new host with their existing room password and eight-digit room code; the latest host document snapshot is handed to the successor. Every new host can repeat this handoff on graceful departure. This requires that peers can reach the successor on LAN or Tailscale and permit incoming TCP 47554. Brief reconnection is expected. This does **not** recover unexpected power loss, crashes, or unreachable successors; save local copies.
+- **Graceful LAN / Tailscale host exit:** Stick sends a host-handoff message to the oldest currently admitted guest, who creates a new host on TCP 47554. Other participants automatically reconnect to the new host with their existing room password and eight-digit room code; the latest host document snapshot is handed to the successor. Every new host can repeat this handoff on graceful departure. This requires that peers can reach the successor on LAN or Tailscale and permit incoming TCP 47554. Brief reconnection is expected. This does **not** recover unexpected power loss, crashes, or unreachable successors; save local copies.
 - **Host controls:** only the room host can kick guests or choose their roster/tool cursor colors. Kicked clients receive a reason and cannot keep contributing to the previous connection. Color choices can reset when a new host takes over.
 - **Order caveat:** after takeover, reconnecting guests receive a new admission order. The oldest guest of the *currently hosted connection* is selected at each subsequent handoff, not a permanent global history.
 - Rooms are not a cloud-synced permanent service, and there is no worldwide central room directory.
@@ -70,7 +72,7 @@ Stick is provider-neutral here. If an external service gives the host a reachabl
 - The host serializes edits, including legacy stroke packets and structural document edits, under the same ordering gate, so a stroke cannot overtake a simultaneous layer/frame edit. Actual cross-network two-PC latency and reconnect behavior still need GUI QA.
 - Concurrent edits to the same array position can still conflict. The host can use **Sync full project** to restore participants to the same document.
 - External image/audio **file contents are not transferred** through Stick; absolute local asset paths are deliberately suppressed. Saving and reopening a legacy project needs its original files.
-- There is no dedicated reconnect/replay service, global player directory or end-to-end transport encryption **inside Stick**. Tailscale encrypts its transport when used; plain LAN/direct TCP is not independently encrypted by Stick.
+- There is no dedicated reconnect/replay service, or global player directory. Internet invitations use encrypted Iroh connections between each guest and the host. Plain LAN/direct TCP is unencrypted unless wrapped by a separate secure network.
 - Keep a unique password for private rooms, limit device sharing to trusted friends and review what tailnet access you grant.
 
 ## مطلوب اختبار Windows بين جهازين حقيقيين

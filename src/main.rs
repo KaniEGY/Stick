@@ -5772,16 +5772,16 @@ impl StickApp {
                             "٦. اختيار متقدم: أي نفق أو عنوان TCP عام يحوّل للبورت المحلي 47554 ينفع مع الدخول المباشر. الصق host:port؛ Stick مش مربوط بخدمة نفق معينة."));
                         ui.add_space(6.0);
                         ui.label(tr(lang,
-                            "7. Keep the host open and use matching Stick versions. A room code or invitation is not a global rendezvous or NAT traversal relay.",
-                            "٧. خليك فاتح الهوست واستخدموا نسخ Stick متوافقة. كود الغرفة أو رابط الدعوة مش سيرفر بحث عالمي ومش بيتجاوز حجب الراوتر."));
+                            "7. Keep the host open and use matching Stick versions. Use the full internet invitation when connecting across networks.",
+                            "٧. خليك فاتح الهوست واستخدموا نسخ Stick متوافقة. استخدم دعوة الإنترنت كاملة لو على شبكات مختلفة."));
                         ui.add_space(8.0);
                         ui.colored_label(egui::Color32::from_rgb(255,204,105),tr(lang,
                             "Security: direct LAN traffic is not end-to-end encrypted by Stick. Do not disable your firewall. Allow TCP 47554 and UDP 47553 only as appropriate.",
                             "الأمان: اتصال الشبكة المباشر مش مشفّر من طرف لطرف داخل Stick. متوقفش جدار الحماية؛ اسمح بـTCP 47554 وUDP 47553 حسب حاجتك."));
                         ui.add_space(8.0);
                         ui.small(tr(lang,
-                            "Graceful host handoff may work, but sudden disconnects are not guaranteed. Test the room between two computers before important sessions.",
-                            "نقل الهوست ممكن يشتغل عند الخروج الطبيعي، لكن مش مضمون عند انقطاع الجهاز فجأة. جرّب على جهازين قبل الشغل المهم."));
+                            "LAN host handoff may work, but sudden disconnects are not guaranteed. Test the room between two computers before important sessions.",
+                            "نقل الهوست في LAN ممكن يشتغل عند الخروج الطبيعي، لكن مش مضمون عند انقطاع الجهاز فجأة. جرّب على جهازين قبل الشغل المهم."));
                         ui.hyperlink_to(tr(lang,"Online guide on GitHub","الدليل الكامل على GitHub"),
                             "https://github.com/KaniEGY/Stick/blob/main/STICK_ONLINE_GUIDE.md");
                     });
