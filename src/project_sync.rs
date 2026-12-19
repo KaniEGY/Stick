@@ -141,6 +141,19 @@ pub fn apply_edits(project: &mut AniProject, ops: &[ProjectEdit]) -> Result<(), 
         updated.layers.iter().any(|l| l.keyframes.keys().any(|f| *f == 0 || *f > 20_000)) {
         return Err("Invalid project dimensions, layers or frames".into());
     }
+    crate::persistence::validate_project_bounds(&updated)?;
+    // Existing local paths can move with their layers. A remote packet may
+    // never introduce a new local file to open, including through a full Set.
+    fn paths(doc:&AniProject) -> impl Iterator<Item=&str> {
+        doc.audio_tracks.iter().map(|t|t.file_path.as_str())
+            .chain(doc.layers.iter().flat_map(|l|l.keyframes.values())
+                .flat_map(|f|f.media_items.iter()).map(|m|m.path.as_str()))
+            .filter(|path| !path.is_empty())
+    }
+    let local:std::collections::HashSet<_>=paths(project).collect();
+    if paths(&updated).any(|path|!local.contains(path)) {
+        return Err("Remote media paths are not supported".into());
+    }
     *project = updated;
     Ok(())
 }

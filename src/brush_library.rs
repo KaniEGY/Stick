@@ -1,0 +1,91 @@
+//! Sidebar swatches use the same renderer, custom texture and pressure data as canvas strokes.
+use crate::project::{BrushTipShape, KritaBrushPreset as Preset, Stroke, StrokePoint};
+use egui::{Color32,Ui};
+
+#[derive(Default)]
+pub struct Library {
+    pub category: usize,
+    pub query: String,
+    pub engine: crate::brush_dynamics::Dynamics,
+}
+
+fn group(preset:Preset)->usize {
+    use Preset::*;
+    match preset {
+        GPenInk | Fineliner | SmoothInk | TaperedPen | Calligraphy => 1,
+        SketchPencil | GraphitePencil | SoftSketchPencil | SketchBrush => 2,
+        ChiselMarker | Watercolor | SoftAirbrush | DryBrush => 3,
+        Chalk | Charcoal | SoftPastel => 4,
+    }
+}
+
+impl Library {
+    pub fn matches(&self, preset:Option<Preset>, en:&str, ar:&str)->bool {
+        let q=self.query.trim().to_lowercase();
+        (self.category==0 || self.category==preset.map_or(5,group))
+            && (q.is_empty() || en.to_lowercase().contains(&q) || ar.contains(&q))
+    }
+
+    pub fn swatch(&self, ui:&mut Ui, label:&str, preset:Preset, custom:Option<&str>,
+                  selected:bool, unavailable:bool)->egui::Response {
+        let (rect,response)=ui.allocate_exact_size(egui::vec2(ui.available_width(),55.0),egui::Sense::click());
+        if !ui.is_rect_visible(rect) {return response;}
+        let painter=ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+        let bg=if unavailable {Color32::from_rgb(85,45,53)}
+            else if selected {Color32::from_rgb(20,100,195)}
+            else if response.hovered(){Color32::from_rgb(55,61,72)}
+            else {Color32::from_rgb(37,40,47)};
+        painter.rect_filled(rect,7.0,bg);
+        let ink=Color32::from_rgb(238,242,251);
+        painter.text(rect.left_top()+egui::vec2(10.0,5.0),egui::Align2::LEFT_TOP,
+            label,egui::FontId::proportional(12.5),ink);
+        if unavailable {
+            painter.text(rect.right_bottom()-egui::vec2(10.0,6.0),egui::Align2::RIGHT_BOTTOM,
+                "!",egui::FontId::proportional(15.0),Color32::LIGHT_RED);
+            return response;
+        }
+        let origin=rect.left_top()+egui::vec2(12.0,36.0);
+        let span=(rect.width()-24.0).max(1.0);
+        let width=match preset {
+            Preset::Fineliner=>2.0,
+            Preset::Watercolor | Preset::SoftAirbrush | Preset::ChiselMarker=>12.0,
+            Preset::GraphitePencil | Preset::SketchPencil=>4.0,
+            _=>7.0,
+        };
+        let mut points=Vec::with_capacity(49);
+        for i in 0..=48 {
+            let t=i as f32/48.0;
+            let phase=t*std::f32::consts::PI;
+            let mut point=StrokePoint{x:span*t,y:5.0*(2.0*phase).sin()+3.0*(1.0-2.0*t),
+                pressure:0.18+0.82*phase.sin().max(0.0)};
+            if let Some(prev)=points.last() {self.engine.filter(prev,&mut point,width);}
+            points.push(point);
+        }
+        self.engine.finish(&mut points,width);
+        let stroke=Stroke{points,color:ink.to_array(),base_width:width,is_vector:false,
+            brush_preset:preset,fill_color:None,opacity:preset.default_opacity(),
+            brush_texture_id:custom.map(|id|format!("custom:{id}")),tip_shape:BrushTipShape::Round};
+        crate::brushes::draw_stroke_cached(&painter,&stroke,None,1.0,1.0,0.0,0.0,
+            &|p|origin+p.to_vec2());
+        response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn each_brush_has_one_group_and_a_bilingual_search_name() {
+        let mut lib=Library::default();
+        for (preset,en,ar) in Preset::MENU {
+            let p=Some(preset);
+            assert_eq!((1..=5).filter(|i|{lib.category=*i;lib.matches(p,en,ar)}).count(),1);
+            lib.category=0;
+            for key in [en.to_uppercase(),ar.into()] {
+                lib.query=key;
+                assert!(lib.matches(p,en,ar));
+            }
+            lib.query.clear();
+        }
+    }
+}

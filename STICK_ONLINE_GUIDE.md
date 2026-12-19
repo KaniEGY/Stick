@@ -1,21 +1,28 @@
 # Stick Online — friends over the Internet and LAN
 
-Stick is **hosted on the creator's own computer**. It listens on TCP 47554 for collaborators and uses UDP 47553 to discover rooms. Protocol v5 carries document edits and live canvas pointers through the host.
+Stick is **hosted on the creator's own computer**. In LAN mode it listens on TCP 47554 for collaborators and uses UDP 47553 to discover rooms. Protocol v5 carries document edits and live canvas pointers through the host.
 
 While viewing the same frame, you see each artist's name and roster color beside their pointer. Each viewer can zoom, pan, rotate or flip the canvas independently. The pointer hides when the artist leaves the stage, switches frames or disconnects. Stick also hides a pointer after six seconds without a fresh position. Pointers exist only during the session.
 
-## Play with friends on different Internet connections (recommended)
+## Internet invitation (Stick 4.2 or later)
+
+1. Both people save their work and update Stick. The host chooses **Online → Draw Together / Animate Together → Create Room → Internet invitation**. Set a name, capacity and a unique password of at least eight characters. Choose **Create and Start**.
+2. Wait for **Copy internet invite** above the canvas. Send that text privately to trusted friends and send the password separately. Choose **Join Room**, paste the entire invite and enter the password. A room code alone cannot locate a remote host.
+3. This option uses encrypted Iroh connections and n0 relays. Network providers and relays may see connection metadata and peers may see each other's IP addresses. Only invite people you trust with the shared project and editing access. Use a new invitation if the host restarts. Internet rooms end when the host leaves.
+4. External media and brush files stay local. Use built-in brushes or install the same brushes on each PC. Keep snapshots below 8 MiB of serialized room data. If relays are unavailable, try again later or use the LAN / Tailscale option below.
+
+## LAN / Tailscale rooms on different networks
 
 1. Each person installs [Tailscale for Windows](https://tailscale.com/download) and signs in. Tailscale is **optional third-party software**, not bundled with Stick.
 2. The host can **share only their computer** with a friend's Tailscale account, or invite that friend to the same tailnet. Do not share passwords or accounts. Review access policies before inviting people to a wider network. [Official sharing instructions](https://tailscale.com/docs/features/sharing).
 3. In Stick, choose **Online → Draw Together / Animate Together → Create Room**. The creator's PC stays the host. Keep Stick and Tailscale running.
 4. The host can copy the **Friends 100.x.y.z:47554** button at the top of the editor and send the address to their invited friend. This is a private Tailscale IP, **not** the router's public IP.
 5. The friend chooses **Online → Join Room**, clicks **Refresh rooms**, and selects the room if it is discovered. If no room appears, paste the host's **100.x.y.z:47554** into the Host IP field and press Join. Use the room password if required.
-6. Tailscale establishes a private encrypted path and can use its own DERP relay when direct NAT traversal fails. Stick itself still uses TCP and does **not** implement additional application-level encrypted transport. You do **not** need port forwarding for the Tailscale route.
+6. Tailscale establishes a private encrypted path and can use its own DERP relay when direct NAT traversal fails. In this mode Stick still uses TCP and does **not** implement additional application-level encrypted transport. You do **not** need port forwarding for the Tailscale route.
 
 **Important:** An eight-digit Stick room code resolves only among rooms **actually discovered** on the LAN or accessible tailnet peers. It is not a worldwide invite service. Use the host's Tailscale address when discovery fails.
 
-## New: paste a Stick invitation link (optional)
+## LAN / Tailscale invitation links
 
 1. Create a room as host, then open **🔗 Invite link** in the online status bar.
 2. Choose an address the guest can actually reach: LAN IPv4, a private-network IPv4 (Tailscale or ZeroTier), or your publicly reachable IPv4/DNS name with the needed TCP port. Leave the field blank for the default LAN address.

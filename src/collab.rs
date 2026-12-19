@@ -1,7 +1,5 @@
-//! Local-first collaborative rooms for Stick Studio.
-//! A participant hosts the TCP session; UDP broadcast discovers rooms on a LAN.
-//! Internet peers can use host-IP:port with appropriate router/firewall rules.
-//! This is not an encrypted Internet service or a global room directory.
+//! Opt-in Stick rooms. LAN uses TCP/UDP. Internet rooms use a separate
+//! encrypted Iroh endpoint and are not advertised on the local network.
 use crate::project::{AniProject, Stroke};
 use crate::cursor_sync::{CursorPosition, CursorSender, RemoteCursors};
 use crate::project_sync::{self, ProjectEdit};
@@ -176,6 +174,15 @@ fn public_project(mut project: AniProject) -> AniProject {
         }
     }
     project
+}
+
+fn checked_snapshot(project:AniProject)->Result<AniProject,String> {
+    crate::persistence::validate_project_bounds(&project)?;
+    if project.layers.len()>256 || project.total_frames>MAX_FRAME ||
+        project.layers.iter().any(|layer|layer.keyframes.keys().any(|k| !(1..=MAX_FRAME).contains(k))) {
+        return Err("Invalid online project".into());
+    }
+    Ok(public_project(project))
 }
 
 fn local_address() -> String {
@@ -356,6 +363,8 @@ fn host_peer(mut stream: TcpStream, host: Arc<HostShared>) -> io::Result<()> {
 type CursorWake = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
 
 pub struct OnlineSession {
+    pub internet: bool,
+    pub internet_invite: crate::internet::Invite,
     pub title: String,
     pub mode: OnlineMode,
     pub address: String,
@@ -383,12 +392,28 @@ impl OnlineSession {
     pub fn host_room_with_code(title: String, password: String, limit: usize,
         mode: OnlineMode, project: AniProject, nickname: String, level: u32,
         retained_code: Option<String>) -> Result<Self, String> {
+        Self::start_room(title,password,limit,mode,project,nickname,level,retained_code,false)
+    }
+
+    pub fn host_internet(title: String, password: String, limit: usize, mode: OnlineMode,
+                         project: AniProject, nickname: String, level: u32) -> Result<Self,String> {
+        if password.trim().chars().count()<8 {
+            return Err("Internet rooms require a password of at least 8 characters".into());
+        }
+        let snapshot=Packet::Welcome{project:Box::new(public_project(project.clone()))};
+        if serde_json::to_vec(&snapshot).map_err(|e|e.to_string())?.len()>MAX_PACKET {
+            return Err("Project too large for an Internet room (8 MiB snapshot limit)".into());
+        }
+        Self::start_room(title,password,limit,mode,project,nickname,level,None,true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_room(title: String, password: String, limit: usize, mode: OnlineMode,
+        project: AniProject, nickname: String, level: u32, retained_code: Option<String>,
+        internet:bool) -> Result<Self, String> {
         if title.trim().is_empty() || title.chars().count() > 48 { return Err("Room name must have 1–48 characters".into()); }
         if password.chars().count() > 128 { return Err("Password is too long".into()); }
         if !(2..=MAX_MEMBERS).contains(&limit) { return Err("Room capacity must be 2–12".into()); }
-        let listener = TcpListener::bind(("0.0.0.0", TCP_PORT)).map_err(|e|
-            format!("Cannot host on port {}: {} (allow Stick through the firewall)", TCP_PORT, e))?;
-        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let (event_tx, event_rx) = mpsc::channel();
         let running = Arc::new(AtomicBool::new(true));
         let room_code = retained_code.filter(|code|
@@ -404,46 +429,59 @@ impl OnlineSession {
             title: title.clone(), mode, limit, events: event_tx, cursor_wake: cursor_wake.clone(),
             peer_ids: AtomicU64::new(1),
         });
-        let host_accept = host.clone();
-        thread::spawn(move || {
-            while host_accept.running.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let shared = host_accept.clone();
-                        thread::spawn(move || { let _ = host_peer(stream, shared); });
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(100)),
-                    Err(_) => break,
-                }
-            }
-        });
-        let host_discover = host.clone();
-        thread::spawn(move || {
-            let socket = match UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)) {
-                Ok(s) => s,
-                Err(_) => {
-                    let _ = host_discover.events.send(OnlineEvent::Notice("LAN discovery unavailable. Direct-IP join still works.".into()));
-                    return;
-                }
-            };
-            let _ = socket.set_read_timeout(Some(Duration::from_millis(400)));
-            let mut buf = [0u8; 512];
-            while host_discover.running.load(Ordering::Relaxed) {
-                if let Ok((len, address)) = socket.recv_from(&mut buf) {
-                    if &buf[..len] == DISCOVER_REQUEST {
-                        let listing = RoomListing {
-                            title: host_discover.title.clone(), address: String::new(),
-                            mode: host_discover.mode, members: host_discover.member_count(),
-                            limit: host_discover.limit, locked: !host_discover.password.is_empty(),
-                            port: TCP_PORT, protocol: PROTOCOL,
-                            room_code: host_discover.room_code.clone(),
-                        };
-                        if let Ok(json) = serde_json::to_vec(&listing) { let _ = socket.send_to(&json, address); }
+        let internet_invite=crate::internet::Invite::default();
+        if internet {
+            let peers=host.clone();
+            let errors=host.events.clone();
+            crate::internet::host(running.clone(),internet_invite.clone(),move |stream|{
+                let shared=peers.clone();
+                thread::spawn(move || { let _=host_peer(stream,shared); });
+            },move |reason| {let _=errors.send(OnlineEvent::Disconnected(reason));})?;
+        } else {
+            let listener = TcpListener::bind(("0.0.0.0", TCP_PORT)).map_err(|e|
+                format!("Cannot host on port {}: {} (allow Stick through the firewall)", TCP_PORT, e))?;
+            listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+            let host_accept = host.clone();
+            thread::spawn(move || {
+                while host_accept.running.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let shared = host_accept.clone();
+                            thread::spawn(move || { let _ = host_peer(stream, shared); });
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(100)),
+                        Err(_) => break,
                     }
                 }
-            }
-        });
-        Ok(Self { title, mode, address: local_address(), is_host: true, members: 1,
+            });
+            let host_discover = host.clone();
+            thread::spawn(move || {
+                let socket = match UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        let _ = host_discover.events.send(OnlineEvent::Notice("LAN discovery unavailable. Direct-IP join still works.".into()));
+                        return;
+                    }
+                };
+                let _ = socket.set_read_timeout(Some(Duration::from_millis(400)));
+                let mut buf = [0u8; 512];
+                while host_discover.running.load(Ordering::Relaxed) {
+                    if let Ok((len, address)) = socket.recv_from(&mut buf) {
+                        if &buf[..len] == DISCOVER_REQUEST {
+                            let listing = RoomListing {
+                                title: host_discover.title.clone(), address: String::new(),
+                                mode: host_discover.mode, members: host_discover.member_count(),
+                                limit: host_discover.limit, locked: !host_discover.password.is_empty(),
+                                port: TCP_PORT, protocol: PROTOCOL,
+                                room_code: host_discover.room_code.clone(),
+                            };
+                            if let Ok(json) = serde_json::to_vec(&listing) { let _ = socket.send_to(&json, address); }
+                        }
+                    }
+                }
+            });
+        }
+        Ok(Self { internet,internet_invite,title, mode, address: if internet {String::new()} else {local_address()}, is_host: true, members: 1,
             room_code, password, event_rx, outgoing: None, host: Some(host),
             baseline: Mutex::new(Some(project)), cursor_sender: Default::default(), cursor_wake, cursors: Default::default(), running })
     }
@@ -462,7 +500,9 @@ impl OnlineSession {
         level: u32, mode: OnlineMode, is_handoff: bool) -> Result<Self, String> {
         let address = crate::online_invite::validate_endpoint(&address)
             .map_err(|reason| reason.to_string())?;
-        let address = if address.starts_with('[') {
+        let internet=address.starts_with("iroh-");
+        if internet && is_handoff {return Err("Internet rooms require a new invitation".into());}
+        let address = if internet {address} else if address.starts_with('[') {
             if address.ends_with(']') { format!("{}:{}", address, TCP_PORT) } else { address }
         } else if address.contains(':') { address } else { format!("{}:{}", address, TCP_PORT) };
         // Resolve DNS inside the connection worker, never block egui's event loop.
@@ -476,34 +516,36 @@ impl OnlineSession {
         let address_for_worker=address.clone();
         thread::spawn(move || {
             let result = (|| -> Result<(), String> {
-                let addrs: Vec<SocketAddr> = address_for_worker.to_socket_addrs()
-                    .map_err(|_| format!("Cannot resolve host address: {address_for_worker}"))?
-                    .take(8).collect();
-                if addrs.is_empty() { return Err("No IP addresses found for this host".into()); }
-                let mut retry_count = 0;
-                let mut stream = loop {
-                    let mut connected = None;
-                    let mut last_error = None;
-                    for addr in &addrs {
-                        match TcpStream::connect_timeout(addr, if is_handoff {
-                            Duration::from_millis(500)
-                        } else { Duration::from_secs(3) }) {
-                            Ok(stream) => { connected = Some(stream); break; }
-                            Err(error) => last_error = Some(error),
+                let mut stream = if internet {
+                    crate::internet::dial(&address_for_worker,running_worker.clone())?
+                } else {
+                    let addrs: Vec<SocketAddr> = address_for_worker.to_socket_addrs()
+                        .map_err(|_| format!("Cannot resolve host address: {address_for_worker}"))?
+                        .take(8).collect();
+                    if addrs.is_empty() { return Err("No IP addresses found for this host".into()); }
+                    let mut retry_count = 0;
+                    loop {
+                        let mut connected = None;
+                        let mut last_error = None;
+                        for addr in &addrs {
+                            match TcpStream::connect_timeout(addr, if is_handoff {
+                                Duration::from_millis(500)
+                            } else { Duration::from_secs(3) }) {
+                                Ok(stream) => { connected = Some(stream); break; }
+                                Err(error) => last_error = Some(error),
+                            }
                         }
+                        if let Some(stream) = connected { break stream; }
+                        if is_handoff && retry_count < 25 {
+                            retry_count += 1;
+                            thread::sleep(Duration::from_millis(220));
+                            continue;
+                        }
+                        return Err(format!(
+                            "Connection failed: {}. Check host TCP 47554, firewall and network reachability. A room code or invite does not bypass NAT.",
+                            last_error.map(|e| e.to_string()).unwrap_or_else(|| "no route".into())));
                     }
-                    if let Some(stream) = connected { break stream; }
-                    if is_handoff && retry_count < 25 {
-                        retry_count += 1;
-                        thread::sleep(Duration::from_millis(220));
-                        continue;
-                    }
-                    return Err(format!(
-                        "Connection failed: {}. Check host TCP 47554, firewall and network reachability. A room code or invite does not bypass NAT.",
-                        last_error.map(|e| e.to_string()).unwrap_or_else(|| "no route".into())));
                 };
-                // All connection attempts use the intended address, never
-                // a public proxy or an untrusted third-party room directory.
                 stream.set_nodelay(true).map_err(|e| e.to_string())?;
                 stream.set_read_timeout(Some(Duration::from_millis(300))).map_err(|e| e.to_string())?;
                 stream.set_write_timeout(Some(Duration::from_secs(3))).map_err(|e| e.to_string())?;
@@ -515,7 +557,7 @@ impl OnlineSession {
                 };
                 packet_write(&mut stream, &Packet::Auth { proof: proof(&password, &nonce) }).map_err(|e| e.to_string())?;
                 match packet_read(&mut stream, &running_worker).map_err(|e| e.to_string())? {
-                    Packet::Welcome { project } => { let _ = event_tx.send(OnlineEvent::Connected(*project)); }
+                    Packet::Welcome { project } => { let _ = event_tx.send(OnlineEvent::Connected(checked_snapshot(*project)?)); }
                     Packet::Rejected { reason } => return Err(reason),
                     _ => return Err("Room rejected the connection".into()),
                 }
@@ -531,12 +573,13 @@ impl OnlineSession {
                         Ok(Packet::Strokes { layer, frame, strokes }) => {
                             let _ = event_tx.send(OnlineEvent::Strokes { layer, frame, strokes });
                         }
-                        Ok(Packet::Snapshot { project }) => { let _ = event_tx.send(OnlineEvent::Snapshot(*project)); }
+                        Ok(Packet::Snapshot { project }) => { let _ = event_tx.send(OnlineEvent::Snapshot(checked_snapshot(*project)?)); }
                         Ok(Packet::Edits { edits }) => { let _ = event_tx.send(OnlineEvent::Edits(edits)); }
                         Ok(Packet::Members { count }) => { let _ = event_tx.send(OnlineEvent::Members(count)); }
                         Ok(Packet::Roster { participants }) => { let _ = event_tx.send(OnlineEvent::Roster(participants)); }
                         Ok(Packet::Kicked { reason }) => return Err(reason),
                         Ok(Packet::HostHandoff { address, promote, title, room_code, limit, project }) => {
+                            if internet {return Err("Internet host left the room".into());}
                             let _ = event_tx.send(OnlineEvent::HostHandoff {
                                 address, promote, title, room_code, limit, project: project.map(|p| *p),
                             });
@@ -554,7 +597,7 @@ impl OnlineSession {
                 let _ = event_tx.send(OnlineEvent::Disconnected(result.err().unwrap_or_else(|| "Room closed".into())));
             }
         });
-        Ok(Self { title: String::new(), mode, address, is_host: false, members: 1,
+        Ok(Self { internet,internet_invite:Default::default(),title: String::new(), mode, address, is_host: false, members: 1,
             room_code: String::new(), password: guest_password, event_rx, outgoing: Some(out_tx),
             host: None, baseline: Mutex::new(None), cursor_sender: Default::default(), cursor_wake, cursors: Default::default(), running })
     }
@@ -648,6 +691,7 @@ impl OnlineSession {
     /// First admitted guest inherits this room on a graceful host exit.
     /// A crashed/offline old host cannot send this transfer without a relay.
     pub fn handoff_before_leave(&self) -> Result<bool, String> {
+        if self.internet {return Ok(false);}
         let Some(host) = &self.host else { return Ok(false); };
         let _gate = host.edit_order.lock().map_err(|_| "Room edit gate poisoned")?;
         let peers = host.peers.lock().map_err(|_| "Room participants unavailable")?;
@@ -792,6 +836,15 @@ fn discover_rooms_from_peers(peer_ips: &[Ipv4Addr]) -> Vec<RoomListing> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn internet_requires_a_password_before_starting_any_transport() {
+        assert!(OnlineSession::host_internet("Studio".into(),"".into(),2,
+            OnlineMode::Drawing,AniProject::default(),"Artist".into(),1).is_err());
+        let mut p=AniProject::default();
+        p.layers.clear();
+        assert!(checked_snapshot(p).is_err());
+    }
+
     #[test]
     fn room_code_is_eight_digits_and_resolves_only_discovered_rooms() {
         let code = new_room_code();
