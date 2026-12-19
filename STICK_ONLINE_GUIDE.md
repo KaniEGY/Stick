@@ -1,23 +1,35 @@
 # Stick Online — friends over the Internet and LAN
 
-Stick is **hosted on the creator's own computer**. In LAN mode it listens on TCP 47554 for collaborators and uses UDP 47553 to discover rooms. Protocol v5 carries document edits and live canvas pointers through the host.
+Stick is **hosted on the creator's own computer**. In LAN mode it listens on TCP 47554 for collaborators and uses UDP 47553 to discover rooms. Protocol v6 carries document edits and live canvas pointers through the host.
 
 While viewing the same frame, you see each artist's name and roster color beside their pointer. Each viewer can zoom, pan, rotate or flip the canvas independently. The pointer hides when the artist leaves the stage, switches frames or disconnects. Stick also hides a pointer after six seconds without a fresh position. Pointers exist only during the session.
 
-## Internet invitation (Stick 4.2 or later)
+## دليل سريع بالعربي
 
-1. Both people save their work and update Stick. The host chooses **Online → Draw Together / Animate Together → Create Room → Internet invitation**. Set a name, capacity and a unique password of at least eight characters. Choose **Create and Start**.
+١. احفظ شغلك وحدّث البرنامج على كل الأجهزة. افتح «أونلاين» واختار «إنشاء غرفة». جهازك هو السيرفر، والمشروع الحالي هيتشارك مع الضيوف.
+
+٢. اختار رسم أو أنيميشن واكتب اسم الغرفة. دعوة الإنترنت محتاجة كلمة سر من ٤ حروف أو أرقام على الأقل. يفضّل تختار كلمة أطول. ابعت الدعوة وكلمة السر بشكل منفصل لأشخاص موثوقين.
+
+٣. للدخول اختار «انضمام لغرفة» والصق رابط الدعوة كامل. تقدر تخفي صورة حسابك قبل الدخول. لو على نفس الشبكة اختار البحث المحلي. كود الغرفة المكوّن من ٨ أرقام مختلف عن كلمة السر.
+
+٤. من قائمة المضيف تقدر تغيّر اسم الضيف في الغرفة وتوقف أو تسمح بالرسم. لما تخرج من زر «مغادرة الغرفة» أقدم ضيف لسه متصل بيستلم الاستضافة. الضيوف الجدد هيحتاجوا دعوة جديدة.
+
+٥. دعوات الإنترنت بتستخدم خوادم ربط خارجية، وممكن المشاركين يشوفوا عنوان جهازك. الاتصال المحلي المباشر غير مشفّر. لو الجهاز فصل فجأة مفيش ضمان لنقل الاستضافة، فاحفظ نسخة من شغلك.
+
+## Internet invitation (Stick 4.4)
+
+1. Both people save their work and update Stick. The host chooses **Online → Create room → Internet invitation**. Set a name, capacity and a unique password of at least four characters (a longer password is recommended). Choose **Create and Start**.
 2. Wait for **Copy internet invite** above the canvas. Send that text privately to trusted friends and send the password separately. Choose **Join Room**, paste the entire invite and enter the password. A room code alone cannot locate a remote host.
-3. This option uses encrypted Iroh connections and n0 relays. Network providers and relays may see connection metadata and peers may see each other's IP addresses. Only invite people you trust with the shared project and editing access. Use a new invitation if the host restarts. Internet rooms end when the host leaves.
+3. This option uses encrypted Iroh connections and n0 relays. Network providers and relays may see connection metadata and peers may see each other's IP addresses. Only invite people you trust with the shared project and editing access. Use a new invitation if the host restarts. On a normal exit, the oldest connected guest takes ownership using their own Iroh endpoint. Use the next host’s new invitation for future guests. A crash or network outage can still end the room.
 4. External media and brush files stay local. Use built-in brushes or install the same brushes on each PC. Keep snapshots below 8 MiB of serialized room data. If relays are unavailable, try again later or use the LAN / Tailscale option below.
 
 ## LAN / Tailscale rooms on different networks
 
 1. Each person installs [Tailscale for Windows](https://tailscale.com/download) and signs in. Tailscale is **optional third-party software**, not bundled with Stick.
 2. The host can **share only their computer** with a friend's Tailscale account, or invite that friend to the same tailnet. Do not share passwords or accounts. Review access policies before inviting people to a wider network. [Official sharing instructions](https://tailscale.com/docs/features/sharing).
-3. In Stick, choose **Online → Draw Together / Animate Together → Create Room**. The creator's PC stays the host. Keep Stick and Tailscale running.
+3. In Stick, choose **Online → Create room**. The creator's PC stays the host. Keep Stick and Tailscale running.
 4. The host can copy the **Friends 100.x.y.z:47554** button at the top of the editor and send the address to their invited friend. This is a private Tailscale IP, **not** the router's public IP.
-5. The friend chooses **Online → Join Room**, clicks **Refresh rooms**, and selects the room if it is discovered. If no room appears, paste the host's **100.x.y.z:47554** into the Host IP field and press Join. Use the room password if required.
+5. The friend chooses **Online → Join Room**, clicks **Find LAN / Tailscale rooms**, and selects the room if it is discovered. If no room appears, paste the host's **100.x.y.z:47554** into the Host IP field and press Join. Use the room password if required.
 6. Tailscale establishes a private encrypted path and can use its own DERP relay when direct NAT traversal fails. In this mode Stick still uses TCP and does **not** implement additional application-level encrypted transport. You do **not** need port forwarding for the Tailscale route.
 
 **Important:** An eight-digit Stick room code resolves only among rooms **actually discovered** on the LAN or accessible tailnet peers. It is not a worldwide invite service. Use the host's Tailscale address when discovery fails.
@@ -27,7 +39,7 @@ While viewing the same frame, you see each artist's name and roster color beside
 1. Create a room as host, then open **🔗 Invite link** in the online status bar.
 2. Choose an address the guest can actually reach: LAN IPv4, a private-network IPv4 (Tailscale or ZeroTier), or your publicly reachable IPv4/DNS name with the needed TCP port. Leave the field blank for the default LAN address.
 3. Copy the `stick://join?address=...&code=...&mode=...` text and send it to your friend. **The room password is never included**; share it separately if the room uses one.
-4. The guest opens **Online → Join Room → Join via invitation**, pastes the text, provides the room password if required, and clicks **Join invitation**.
+4. The guest opens **Online → Join Room → Invitation**, pastes the text, provides the room password if required, and clicks **Join invitation**.
 5. LAN discovery and manual direct joining are unchanged. Invitations only make addressing and joining easier; they **do not** create a central public room directory, traverse NAT, or encrypt the connection.
 
 ### Alternative overlay: ZeroTier
@@ -51,7 +63,7 @@ Stick is provider-neutral here. If an external service gives the host a reachabl
 - TCP **47554** carries all edits and the joining snapshot.
 - UDP **47553** advertises rooms using LAN broadcast or unicast to visible Tailscale peers.
 - Two instances on the same PC can test `127.0.0.1:47554`.
-- Everyone in the room needs a protocol v5 build. Update together when moving from v4.
+- Everyone in the room needs a protocol v6 build. Update together when moving from earlier builds.
 
 ## Troubleshooting
 
@@ -59,12 +71,12 @@ Stick is provider-neutral here. If an external service gives the host a reachabl
 
 - **Windows error 10061 / actively refused:** there is no accepting server at the chosen IP and TCP port, or software is blocking it. Confirm the room is open on the host, the IP is correct, and that inbound **TCP 47554** is allowed for Stick from trusted devices.
 - **192.168.x.x or 10.x.x.x works at home but not from your friend's network:** that address is LAN-only. Use the **100.x** Tailscale host IP instead. Public IPv4 port forwarding is an advanced alternative only if the host actually has a reachable public address.
-- **Tailscale not connected:** install it, sign in, connect and make sure the friend is permitted to reach the host device. Press **Refresh rooms** after it is running.
+- **Tailscale not connected:** install it, sign in, connect and make sure the friend is permitted to reach the host device. Press **Find LAN / Tailscale rooms** after it is running.
 - **Room not listed but direct address works:** UDP **47553** discovery may be blocked. If desired, allow UDP discovery traffic **only from trusted LAN/Tailscale devices**; manual IP joining does not need the UDP discovery port.
 - **Connection times out:** Tailscale peer visibility, access policies and host firewall may prevent reaching TCP 47554. Do not switch off Windows Firewall globally.
 - **Graceful LAN / Tailscale host exit:** Stick sends a host-handoff message to the oldest currently admitted guest, who creates a new host on TCP 47554. Other participants automatically reconnect to the new host with their existing room password and eight-digit room code; the latest host document snapshot is handed to the successor. Every new host can repeat this handoff on graceful departure. This requires that peers can reach the successor on LAN or Tailscale and permit incoming TCP 47554. Brief reconnection is expected. This does **not** recover unexpected power loss, crashes, or unreachable successors; save local copies.
-- **Host controls:** only the room host can kick guests or choose their roster/tool cursor colors. Kicked clients receive a reason and cannot keep contributing to the previous connection. Color choices can reset when a new host takes over.
-- **Order caveat:** after takeover, reconnecting guests receive a new admission order. The oldest guest of the *currently hosted connection* is selected at each subsequent handoff, not a permanent global history.
+- **Host controls** let you rename guests in this room and switch off drawing. The host also checks editing permission on the incoming connection. Right-click a member to choose a color or remove them. These are session controls. Grant access only to people you trust.
+- **Order after transfer** follows the original admission order for automatically reconnected guests. The promoted guest becomes host and the other guests keep their aliases, colors and permissions. Room rosters include a 32×32 thumbnail when shared. Select Hide my artist photo before joining to opt out.
 - Rooms are not a cloud-synced permanent service, and there is no worldwide central room directory.
 
 ## Collaboration limitations / الأمان

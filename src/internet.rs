@@ -57,73 +57,145 @@ fn runtime() -> Result<tokio::runtime::Runtime,String> {
     tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e|e.to_string())
 }
 
-pub fn host(running:Arc<AtomicBool>, link:Invite, accept:impl Fn(TcpStream)+Send+Sync+'static,
-            failed:impl FnOnce(String)+Send+'static) -> Result<(),String> {
+// The guest keeps its authenticated endpoint alive. Only a promotion from the
+// current host starts the accept loop. No private key ever changes machines.
+struct Service {
+    running:Arc<AtomicBool>,
+    link:Invite,
+    accept:Arc<dyn Fn(TcpStream,String)+Send+Sync>,
+    failed:Box<dyn FnOnce(String)+Send>,
+}
+#[derive(Default,Clone)]
+pub struct Standby(Arc<Mutex<Option<tokio::sync::oneshot::Sender<Service>>>>);
+
+pub fn valid(target:&str,remote:Option<&str>)->bool {
+    parse(target).is_some_and(|addr|remote.is_none_or(|id|addr.id.to_string()==id))
+}
+
+async fn endpoint() -> Result<(Endpoint,String),String> {
+    let builder=Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]);
+    #[cfg(test)]
+    if LOCAL_TEST.load(Ordering::Relaxed) {
+        let ep=builder.relay_mode(RelayMode::Disabled).bind().await.map_err(|e|e.to_string())?;
+        let port=ep.bound_sockets().into_iter().find(|a|a.is_ipv4()).unwrap().port();
+        local_ports().lock().unwrap().insert(ep.id().to_string(),port);
+        let id=format!("iroh-0-{}",ep.id());
+        return Ok((ep,id));
+    }
+    let ep=builder.relay_mode(RelayMode::Default).bind().await.map_err(|e|e.to_string())?;
+    ep.online().await;
+    let address=ticket(&ep.addr()).ok_or("No supported relay available")?;
+    Ok((ep,address))
+}
+
+#[cfg(test)]
+static LOCAL_TEST: AtomicBool=AtomicBool::new(false);
+#[cfg(test)]
+fn local_ports()->&'static Mutex<std::collections::HashMap<String,u16>>{
+    static PORTS:std::sync::OnceLock<Mutex<std::collections::HashMap<String,u16>>>=std::sync::OnceLock::new();
+    PORTS.get_or_init(Default::default)
+}
+#[cfg(test)]
+pub fn use_loopback(on:bool){LOCAL_TEST.store(on,Ordering::Relaxed);}
+
+async fn serve(ep:Endpoint,address:String,service:Service){
+    let Service{running,link,accept,failed}=service;
+    let slots=Arc::new(tokio::sync::Semaphore::new(16));
+    let mut tick=tokio::time::interval(Duration::from_secs(3));
+    if let Ok(mut target)=link.lock(){*target=Some(address);}
+    let shutdown=stopped(running);
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            _=&mut shutdown=>return,
+            _=tick.tick()=>{
+                if let Some(addr)=ticket(&ep.addr()) {
+                    if let Ok(mut target)=link.lock(){*target=Some(addr);}
+                }
+            }
+            incoming=ep.accept()=>{
+                let Some(incoming)=incoming else {failed("Room endpoint closed".into());return};
+                let Ok(permit)=slots.clone().try_acquire_owned() else {continue};
+                let accept=accept.clone();
+                tokio::spawn(async move {
+                    let _permit=permit;
+                    let Ok(Ok(conn))=timeout(SETUP,async move {incoming.await}).await else {return};
+                    let Ok((local,bridge))=pair() else {return};
+                    (accept)(local,conn.remote_id().to_string());
+                    let _=pipe(bridge,conn,true).await;
+                });
+            }
+        }
+    }
+}
+
+pub fn host(running:Arc<AtomicBool>,link:Invite,standby:Option<Standby>,
+            accept:impl Fn(TcpStream,String)+Send+Sync+'static,
+            failed:impl FnOnce(String)+Send+'static)->Result<(),String>{
+    let service=Service{running:running.clone(),link,accept:Arc::new(accept),failed:Box::new(failed)};
+    if let Some(guest)=standby {
+        let tx=guest.0.lock().map_err(|_|"Internet session busy")?.take().ok_or("Session expired")?;
+        return tx.send(service).map_err(|_|"Guest endpoint unavailable".into());
+    }
     let rt=runtime()?;
-    let accept=Arc::new(accept);
     thread::Builder::new().name("Stick Internet room".into()).spawn(move ||{
         rt.block_on(async move {
-            let serve=async move {
-                let endpoint=Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Default)
-                    .alpns(vec![ALPN.to_vec()]).bind().await.map_err(|e|e.to_string())?;
-                timeout(SETUP,endpoint.online()).await.map_err(|_|"Internet relay unavailable. Try again or use LAN.")?;
-                let slots=Arc::new(tokio::sync::Semaphore::new(16));
-                let mut tick=tokio::time::interval(Duration::from_secs(3));
-                loop {
-                    tokio::select! {
-                        _=tick.tick()=>{
-                            *link.lock().map_err(|_|"Room invite unavailable")?=ticket(&endpoint.addr());
-                        }
-                        incoming=endpoint.accept()=>{
-                            let Some(incoming)=incoming else {return Err::<(),String>("Room endpoint closed".into())};
-                            let Ok(permit)=slots.clone().try_acquire_owned() else {continue};
-                            let accept=accept.clone();
-                            tokio::spawn(async move {
-                                let _permit=permit;
-                                let Ok(Ok(conn))=timeout(SETUP,async move {incoming.await}).await else {return};
-                                let Ok((local,bridge))=pair() else {return};
-                                (accept)(local);
-                                let _=pipe(bridge,conn,true).await;
-                            });
-                        }
-                    }
-                }
-            };
             tokio::select! {
                 _=stopped(running)=>{},
-                result=serve=>if let Err(err)=result {failed(err);}
+                result=timeout(SETUP,endpoint())=>match result {
+                    Ok(Ok((ep,addr)))=>serve(ep,addr,service).await,
+                    Ok(Err(err))=>(service.failed)(err),
+                    Err(_)=>(service.failed)("Internet relay unavailable. Try LAN.".into()),
+                }
             }
         });
     }).map_err(|e|e.to_string())?;
     Ok(())
 }
 
-pub fn dial(target:&str,running:Arc<AtomicBool>) -> Result<TcpStream,String> {
+fn destination(target:&str)->Result<EndpointAddr,String>{
     let addr=parse(target).ok_or("Invalid Stick internet invitation")?;
+    #[cfg(test)]
+    if LOCAL_TEST.load(Ordering::Relaxed) {
+        let port=local_ports().lock().unwrap()[&addr.id.to_string()];
+        return Ok(EndpointAddr::new(addr.id).with_ip_addr((Ipv4Addr::LOCALHOST,port).into()));
+    }
+    Ok(addr)
+}
+
+pub fn dial(target:&str,running:Arc<AtomicBool>,standby:Standby)->Result<(TcpStream,String),String>{
+    let addr=destination(target)?;
     let rt=runtime()?;
     let (local,bridge)=pair().map_err(|e|e.to_string())?;
     let (tx,rx)=std::sync::mpsc::channel();
+    let (promote,promotion)=tokio::sync::oneshot::channel();
+    *standby.0.lock().map_err(|_|"Internet session busy")?=Some(promote);
     thread::Builder::new().name("Stick Internet guest".into()).spawn(move ||{
         rt.block_on(async move {
-            let work=async {
-                let result=timeout(SETUP,async {
-                    let ep=Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Default)
-                        .bind().await.map_err(|e|e.to_string())?;
+            let result=tokio::select! {
+                _=stopped(running)=>return,
+                result=timeout(SETUP,async {
+                    let (ep,home)=endpoint().await?;
                     let conn=ep.connect(addr,ALPN).await.map_err(|e|e.to_string())?;
-                    Ok::<_,String>((ep,conn))
-                }).await;
-                match result {
-                    Ok(Ok((_ep,conn)))=>{
-                        if tx.send(Ok(())).is_ok(){let _=pipe(bridge,conn,false).await;}
-                    }
-                    _=>{let _=tx.send(Err("Internet room unreachable. Ask the host for a fresh invitation.".to_string()));}
-                }
+                    Ok::<_,String>((ep,home,conn))
+                })=>result
             };
-            tokio::select!{ _=stopped(running)=>{}, _=work=>{} }
+            if let Ok(Ok((ep,home,conn)))=result {
+                if tx.send(Ok(home.clone())).is_err(){return;}
+                // Continue pumping the final receipt while egui adopts this endpoint.
+                let bridge_task=tokio::spawn(pipe(bridge,conn,false));
+                if let Ok(service)=promotion.await {
+                    serve(ep,home,service).await;
+                }else{
+                    let _=timeout(Duration::from_millis(500),bridge_task).await;
+                }
+            }else{
+                let _=tx.send(Err("Internet room unreachable. Ask for a fresh invitation or try LAN.".to_string()));
+            }
         });
     }).map_err(|e|e.to_string())?;
-    rx.recv_timeout(SETUP+Duration::from_secs(2)).map_err(|_|"Internet connection cancelled or timed out")??;
-    Ok(local)
+    let home=rx.recv_timeout(SETUP+Duration::from_secs(2)).map_err(|_|"Connection cancelled or timed out")??;
+    Ok((local,home))
 }
 
 #[cfg(test)]

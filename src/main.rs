@@ -29,6 +29,8 @@ mod timeline_styles;
 mod advanced_timeline;
 mod profile;
 mod project;
+mod room_ui;
+mod wiggle;
 mod launcher;
 mod app_mark;
 mod studio_ui;
@@ -1603,9 +1605,9 @@ fn draw_tool_ui_icon(painter: &egui::Painter, rect: egui::Rect, tool: ActiveTool
             painter.circle_stroke(p(5.,-5.),4.5,egui::Stroke::new(1.5,primary));
         }
         ActiveToolUI::Sculpt => {
-            painter.circle_stroke(p(-3.,-2.),8.0,egui::Stroke::new(2.0,primary));
-            painter.line_segment([p(-8.,7.),p(7.,-8.)],egui::Stroke::new(3.4,primary));
-            painter.circle_filled(p(7.,-8.),3.0,pale);
+            painter.add(egui::Shape::line(vec![p(-9.,1.),p(-5.,0.),p(-1.,-7.),p(2.,-8.),p(5.,-6.),p(5.,-3.),p(2.,2.),p(8.,3.),p(9.,6.),p(3.,9.),p(-6.,9.)],line));
+            painter.line_segment([p(-10.,-5.),p(-6.,-9.)],egui::Stroke::new(1.6,pale));
+            painter.line_segment([p(-10.,-2.),p(-4.,-8.)],egui::Stroke::new(1.3,pale));
         }
         ActiveToolUI::PuppetWarp => {
             for q in [p(-7.,-7.),p(7.,-7.),p(-7.,7.),p(7.,7.)] {
@@ -1616,7 +1618,14 @@ fn draw_tool_ui_icon(painter: &egui::Painter, rect: egui::Rect, tool: ActiveTool
             painter.circle_stroke(c,5.5,egui::Stroke::new(1.2,pale));
         }
         ActiveToolUI::VectorPen => studio_ui::icon(painter,c,rect.width()*0.9,studio_ui::Icon::Nib,primary),
-        ActiveToolUI::Brush => studio_ui::icon(painter,c,rect.width()*0.9,studio_ui::Icon::Draw,primary),
+        ActiveToolUI::Brush => {
+            painter.line_segment([p(0.,0.),p(8.,-9.)],egui::Stroke::new(5.4*icon_scale,primary));
+            painter.line_segment([p(2.,-4.),p(7.,-9.)],egui::Stroke::new(1.2*icon_scale,pale));
+            painter.line_segment([p(-2.,-1.),p(1.,2.)],egui::Stroke::new(2.4*icon_scale,pale));
+            painter.add(egui::Shape::convex_polygon(vec![p(-10.,9.),p(-7.,4.),p(-6.,1.),p(-3.,0.),
+                p(0.,3.),p(-1.,6.),p(-4.,8.)],primary,egui::Stroke::NONE));
+            painter.line_segment([p(-7.,7.),p(-4.,4.)],egui::Stroke::new(icon_scale,pale));
+        }
         ActiveToolUI::EraserRed | ActiveToolUI::EraserGreen => {
             let tint=if tool==ActiveToolUI::EraserRed{studio_ui::ROSE}else{studio_ui::MINT};
             studio_ui::icon(painter,c,rect.width()*0.9,studio_ui::Icon::Erase,tint);
@@ -1796,52 +1805,7 @@ fn draw_artist_lightning_fx(ctx: &egui::Context, rect: egui::Rect, time: f64) {
         painter.add(egui::Shape::line(bolt, egui::Stroke::new(1.8 + pulse*1.2, cyan)));
     }
 }
-fn online_action_card(
-    ui:&mut egui::Ui,
-    icon:&str,
-    title:&str,
-    subtitle:&str,
-    accent:egui::Color32,
-)->egui::Response {
-    let width=ui.available_width().min(390.0).max(250.0);
-    let (rect,response)=ui.allocate_exact_size(egui::vec2(width,72.0),egui::Sense::click());
-    let hovered=response.hovered();
-    let fill=if hovered {egui::Color32::from_rgb(34,43,55)}
-        else {egui::Color32::from_rgb(27,32,41)};
-    ui.painter().rect_filled(rect,8.0,fill);
-    ui.painter().rect_stroke(rect,8.0,egui::Stroke::new(if hovered{1.8}else{1.0},accent));
-    let icon_center=rect.left_center()+egui::vec2(34.0,0.0);
-    ui.painter().circle_filled(icon_center,22.0,
-        egui::Color32::from_rgba_unmultiplied(accent.r(),accent.g(),accent.b(),45));
-    ui.painter().text(icon_center,egui::Align2::CENTER_CENTER,icon,
-        egui::FontId::proportional(24.0),accent);
-    ui.painter().text(rect.left_top()+egui::vec2(69.0,17.0),
-        egui::Align2::LEFT_TOP,title,egui::FontId::proportional(16.5),egui::Color32::WHITE);
-    ui.painter().text(rect.left_top()+egui::vec2(69.0,42.0),
-        egui::Align2::LEFT_TOP,subtitle,egui::FontId::proportional(11.5),
-        egui::Color32::from_gray(182));
-    response.on_hover_text(format!("{}\n{}",title,subtitle))
-}
 
-fn online_info_chip(
-    ui:&mut egui::Ui,
-    icon:&str,
-    title:&str,
-    description:&str,
-    accent:egui::Color32,
-)->egui::Response {
-    let (rect,response)=ui.allocate_exact_size(egui::vec2(176.0,60.0),egui::Sense::hover());
-    ui.painter().rect_filled(rect,7.0,egui::Color32::from_rgb(25,30,38));
-    ui.painter().rect_stroke(rect,7.0,egui::Stroke::new(
-        if response.hovered(){1.6}else{0.9},accent));
-    ui.painter().text(rect.left_center()+egui::vec2(24.0,-8.0),
-        egui::Align2::CENTER_CENTER,icon,egui::FontId::proportional(19.0),accent);
-    ui.painter().text(rect.left_top()+egui::vec2(48.0,12.0),
-        egui::Align2::LEFT_TOP,title,egui::FontId::proportional(13.0),egui::Color32::WHITE);
-    ui.painter().text(rect.left_top()+egui::vec2(48.0,34.0),
-        egui::Align2::LEFT_TOP,"ⓘ",egui::FontId::proportional(11.0),accent);
-    response.on_hover_text(format!("{}\n{}",title,description))
-}
 
 fn draw_stick_timeline_cell(painter: &egui::Painter, rect: egui::Rect, is_keyframe: bool, has_content: bool, tween_mode: TweenMode, marker: FrameMarkerKind) {
     let c = rect.center();
@@ -1987,6 +1951,8 @@ struct StickApp {
     workspace_mode: WorkspaceMode,
     online_page: OnlinePage,
     online_internet: bool,
+    room_view: room_ui::RoomView,
+    motion: wiggle::Motion,
     brush_library: brush_library::Library,
     online_enabled: bool,
     online_mode: OnlineMode,
@@ -2223,6 +2189,8 @@ impl StickApp {
             workspace_mode: initial_mode,
             online_page: OnlinePage::ChooseMode,
             online_internet: true,
+            room_view: Default::default(),
+            motion: Default::default(),
             brush_library: Default::default(),
             online_enabled: false,
             online_mode: OnlineMode::Drawing,
@@ -2484,6 +2452,7 @@ impl StickApp {
                     // A guest's previous local document must not enter room undo history.
                     self.replace_document(project);
                     if let Some(session) = &self.online_session { session.set_baseline(&self.project); }
+                    self.publish_avatar();
                     self.has_unsaved_changes = true;
                     self.online_message.clear();
                     self.workspace_mode = match self.online_mode {
@@ -2498,6 +2467,7 @@ impl StickApp {
                         // Undo snapshots from before a remote operation could erase another user's edits.
                         self.undo_stack.clear();
                         self.redo_stack.clear();
+                    if let Some(session)=&self.online_session { session.set_baseline(&self.project); }
                     }
                 }
                 OnlineEvent::Edits(edits) => {
@@ -2538,8 +2508,8 @@ impl StickApp {
                     if let Some(session) = &mut self.online_session {
                         session.cursors.retain_members(|id| roster.iter().any(|p| p.id == id));
                     }
-                    self.online_members = roster.len();
-                    self.online_participants = roster;
+                    self.room_roster(ctx,roster);
+                    if self.view_only() { self.current_stroke=None; self.canvas_primary_capture=false; }
                 }
                 OnlineEvent::Cursor { id, position, received } => {
                     if self.online_participants.iter().any(|p| p.id == id) {
@@ -2548,66 +2518,47 @@ impl StickApp {
                         }
                     }
                 }
-                OnlineEvent::HostHandoff { address, promote, title, room_code, limit, project } => {
-                    let password = self.online_session.as_ref()
-                        .map(|s| s.password.clone()).unwrap_or_default();
-                    self.leave_online_session();
-                    let nickname = self.user_profile.username.trim().to_owned();
-                    let nickname = if nickname.is_empty() { "Artist".into() } else { nickname };
-                    let level = self.user_profile.get_level_progress().0;
-                    self.online_room_name = title.clone();
-                    self.online_code_input = room_code.clone();
-                    self.online_password = password.clone();
-                    let result = if promote {
-                        if let Some(snapshot) = project {
-                            let session = OnlineSession::host_room_with_code(
-                                title, password, limit, self.online_mode,
-                                snapshot.clone(), nickname, level, Some(room_code));
-                            session.map(|new_session| {
-                                // Transfer takes the previous host's canonical snapshot,
-                                // not a guessed copy of the guest's unsent edits.
-                                if self.has_unsaved_changes {
-                                    let _ = persistence::atomic_save::write_recovery_snapshot(
-                                        &self.project, "online_before_host_transfer");
+                OnlineEvent::HostHandoff { address, promote, title, room_code, limit, project, transfer } => {
+                    let (name,level)=self.room_artist();
+                    let Some(old)=self.online_session.take() else {continue};
+                    self.online_room_name=title.clone();
+                    self.online_code_input=room_code.clone();
+                    let next=old.continue_room(address,project.clone(),title,room_code,limit,transfer,name,level);
+                    old.close();
+                    self.online_participants.clear();
+                    self.room_view.avatars.clear();
+                    self.pending_online_rename=None;
+                    self.online_members=1;
+                    self.has_unsaved_changes=true;
+                    match next {
+                        Ok(session)=>{
+                            self.online_session=Some(session);
+                            if promote {
+                                if let Some(snapshot)=project {
+                                    if self.project!=snapshot {
+                                        let _=persistence::atomic_save::write_recovery_snapshot(&self.project,"before_promotion");
+                                    }
+                                    self.project=snapshot;
+                                    self.current_stroke=None;
+                                    self.refresh_online_timeline();
+                                    self.undo_stack.clear();
+                                    self.redo_stack.clear();
+                                    self.publish_avatar();
                                 }
-                                self.project = snapshot;
-                                self.refresh_online_timeline();
-                                self.undo_stack.clear();
-                                self.redo_stack.clear();
-                                self.online_members = 1;
-                                self.online_participants = vec![Participant {
-                                    id: 0, name: self.user_profile.username.clone(),
-                                    level, color: [64, 185, 250],
-                                }];
-                                self.online_session = Some(new_session);
-                                self.has_unsaved_changes = true;
-                                self.online_message = tr(self.config.lang,
-                                    "You are the new room host. Other members are reconnecting.",
-                                    "إنت دلوقتي الهوست الجديد، وباقي الأعضاء بيعيدوا الاتصال.").to_owned();
-                            })
-                        } else {
-                            Err("Host transfer did not include the room project".to_owned())
+                                self.online_message=tr(self.config.lang,"You're hosting now. Share a new invite.","جهازك دلوقتي هو السيرفر. ابعت دعوة جديدة.");
+                            } else {
+                                self.online_message=tr(self.config.lang,"Connecting to the next host…","جاري الاتصال بالمضيف الجديد…");
+                            }
                         }
-                    } else {
-                        OnlineSession::rejoin_after_handoff(address, password,
-                            nickname, level, self.online_mode).map(|mut new_session| {
-                                new_session.title = title;
-                                new_session.room_code = room_code;
-                                self.online_session = Some(new_session);
-                                self.online_message = tr(self.config.lang,
-                                    "Reconnecting to the new host...", "جاري الاتصال بالهوست الجديد...").into();
-                        })
-                    };
-                    if let Err(err) = result {
-                        self.online_message = format!("Host transfer failed: {err}");
-                        self.status_message = self.online_message.clone();
-                        self.has_unsaved_changes = true;
+                        Err(err)=>self.online_message=format!("Host transfer failed: {err}"),
                     }
+                    self.status_message=self.online_message.clone();
                 }
                 OnlineEvent::Notice(message) => self.online_message = message,
                 OnlineEvent::Disconnected(message) => {
                     self.online_message = message;
                     self.online_session = None;
+            self.room_view.avatars.clear(); self.pending_online_rename=None;
                     self.online_participants.clear();
                     self.online_members = 1;
                     // Keep the local project and any unsaved edits intact after disconnect.
@@ -2622,6 +2573,7 @@ impl StickApp {
     }
 
     fn leave_online_session(&mut self) {
+            self.room_view.avatars.clear(); self.pending_online_rename=None;
         self.online_participants.clear();
         self.online_members = 1;
         if let Some(session) = self.online_session.take() {
@@ -2711,457 +2663,21 @@ impl StickApp {
         }
     }
 
-    fn render_online_lobby(&mut self, ctx: &egui::Context) {
-        let lang = self.config.lang;
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().id_salt(("online_lobby",self.online_page as usize)).show(ui,|ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(36.0);
-                ui.heading(egui::RichText::new(tr(lang, "STICK ONLINE", "ستيك أونلاين"))
-                    .size(33.0).color(egui::Color32::from_rgb(79, 195, 247)));
-                ui.add_space(10.0);
-                ui.label(tr(lang, "Your computer hosts the room. No dedicated Stick server.",
-                    "جهاز صاحب الغرفة هو الهوست، بدون سيرفر مخصص للبرنامج."));
-                ui.add_space(10.0);
-                if ui.add(egui::Button::new(egui::RichText::new(
-                    tr(lang,"📄  ONLINE GUIDE • How to join","📄  دليل الأونلاين • إزاي تدخل غرفة؟"))
-                    .size(16.0).strong().color(egui::Color32::WHITE))
-                    .fill(egui::Color32::from_rgb(29,105,165))).clicked() {
-                    self.show_online_guide=true;
-                }
-                ui.add_space(12.0);
-                if ui.checkbox(&mut self.online_enabled,
-                    tr(lang, "Enable online networking for this session",
-                        "تشغيل اتصال الأونلاين للجلسة دي فقط")).changed() {
-                    if !self.online_enabled {
-                        self.leave_online_session();
-                        self.online_discovery=None;
-                        self.online_remote_info=None;
-                        self.online_rooms.clear();
-                    }
-                }
-                if !self.online_enabled {
-                    ui.colored_label(egui::Color32::from_rgb(238,192,110),
-                        tr(lang, "Offline mode. No room discovery or host connection runs until you enable online.",
-                            "وضع أوفلاين: لا بحث عن غرف ولا اتصال بسيرفر قبل ما تشغّل الأونلاين بنفسك."));
-                    if ui.button(tr(lang, "Back to start", "الرجوع للرئيسية")).clicked(){
-                        self.workspace_mode=WorkspaceMode::Launcher;
-                    }
-                    return;
-                }
-                ui.add_space(18.0);
-                match self.online_page {
-                    OnlinePage::ChooseMode => {
-                        ui.heading(tr(lang, "What do you want to do together?", "عايزين تعملوا إيه سوا؟"));
-                        ui.add_space(15.0);
-                        if ui.add_sized([320.0, 64.0], egui::Button::new(tr(lang, "Draw Together", "نرسم سوا"))
-                            .fill(egui::Color32::from_rgb(245, 116, 26))).clicked() {
-                            self.online_mode = OnlineMode::Drawing;
-                            self.online_page = OnlinePage::ChooseAction;
-                        }
-                        ui.add_space(14.0);
-                        if ui.add_sized([320.0, 64.0], egui::Button::new(tr(lang, "Animate Together", "أنيميشن سوا"))
-                            .fill(egui::Color32::from_rgb(0, 125, 205))).clicked() {
-                            self.online_mode = OnlineMode::Animation;
-                            self.online_page = OnlinePage::ChooseAction;
-                        }
-                    }
-                    OnlinePage::ChooseAction => {
-                        ui.heading(tr(lang, "Create or Join a Room", "إنشاء غرفة أو الانضمام لغرفة"));
-                        ui.add_space(18.0);
-                        let create=online_action_card(
-                            ui,"＋",
-                            &tr(lang,"Create Room","إنشاء غرفة"),
-                            &tr(lang,"Your PC becomes the host and shares the current project.",
-                                "جهازك يبقى الهوست ويشارك المشروع الحالي."),
-                            egui::Color32::from_rgb(43,200,146));
-                        if create.clicked() {
-                            self.online_page = OnlinePage::CreateRoom;
-                            self.online_message.clear();
-                            self.online_share_address.clear();
-                            self.online_password.clear();
-                        }
-                        ui.add_space(10.0);
-                        let join=online_action_card(
-                            ui,"⇲",
-                            &tr(lang,"Join Room","انضمام لغرفة"),
-                            &tr(lang,"Paste an internet invitation or find local rooms.",
-                                "الصق دعوة إنترنت أو ابحث عن غرفة محلية."),
-                            egui::Color32::from_rgb(76,180,245));
-                        if join.clicked() {
-                            self.online_page = OnlinePage::JoinRoom;
-                            self.online_message.clear();
-                            self.online_password.clear();
-                        }
-                        ui.add_space(20.0);
-                        ui.label(tr(lang,"Update both devices. Only share your project with people you trust.",
-                            "حدّث البرنامج على الجهازين وشارك مشروعك مع ناس بتثق فيهم بس."));
-                    }
-                    OnlinePage::CreateRoom => {
-                        ui.heading(tr(lang, "Host a room", "إنشاء غرفة جديدة"));
-                        ui.add_space(8.0);
-                        ui.horizontal_wrapped(|ui|{
-                            let previous=self.online_internet;
-                            ui.selectable_value(&mut self.online_internet,true,tr(lang,"Internet invitation","دعوة إنترنت"));
-                            ui.selectable_value(&mut self.online_internet,false,"LAN / Tailscale");
-                            if previous!=self.online_internet {
-                                self.online_password.clear();
-                                self.online_message.clear();
-                            }
-                        });
-                        if self.online_internet {
-                            ui.label(tr(lang,"Stick shares this project using encrypted Iroh connections and n0 relays. Peers may see your IP. The room closes when you leave.",
-                                "هتشارك المشروع باتصال مشفّر عبر Iroh وخوادم n0. المشاركين ممكن يشوفوا عنوان IP بتاعك. الغرفة بتتقفل لما تخرج."));
-                            ui.small(tr(lang,"Use a unique password (8+ characters). Send it separately to trusted guests. Snapshot limit 8 MiB. Media files stay local.",
-                                "استخدم كلمة سر جديدة من ٨ حروف أو أكتر وابعتها منفصلة لناس بتثق فيهم. الحد ٨ ميبيبايت لبيانات المشروع. ملفات الميديا بتفضل على جهازك."));
-                        } else {
-                        ui.horizontal_wrapped(|ui|{
-                            online_info_chip(ui,"⌂",&tr(lang,"LAN","الشبكة المحلية"),
-                                &tr(lang,"Automatic discovery for devices on the same router/network.",
-                                    "اكتشاف تلقائي للأجهزة على نفس الراوتر أو الشبكة."),
-                                egui::Color32::from_rgb(72,201,137));
-                            let ts_ok=self.online_remote_info.as_ref().is_some_and(|x|x.connected);
-                            online_info_chip(ui,"⚡","Tailscale",
-                                &tr(lang,"Recommended for friends on different Internet connections; no router port-forwarding.",
-                                    "موصى به للأصحاب على نت مختلف، من غير فتح بورت في الراوتر."),
-                                if ts_ok {egui::Color32::from_rgb(77,215,140)}
-                                else {egui::Color32::from_rgb(120,130,145)});
-                            online_info_chip(ui,"↗",&tr(lang,"Direct / Tunnel","مباشر / نفق"),
-                                &tr(lang,"Advanced: expose TCP 47554 with a reachable public endpoint, then share host:port.",
-                                    "متقدم: وفّر عنوان عام يوصل لـTCP 47554 وشارك host:port."),
-                                egui::Color32::from_rgb(242,182,68));
-                        });
-                        ui.small(tr(lang,
-                            "Hover any connection icon for 2 seconds to see what it does. The Online Guide explains every method.",
-                            "حط الماوس على أي أيقونة لمدة ثانيتين عشان تعرف وظيفتها. دليل الأونلاين شارح كل الطرق."));
-                        ui.add_space(12.0);
-                        ui.label(tr(lang,
-                            "Your PC becomes the host/server. Keep Stick open; friends can connect over LAN or via Tailscale from other networks.",
-                            "جهازك هيبقى الهوست وسيرفر الغرفة. خليك فاتح Stick، وأصحابك يقدروا يدخلوا من نفس النت أو من أي نت تاني باستخدام Tailscale."));
-                        ui.add_space(8.0);
-                        if ui.small_button(tr(lang, "Refresh Tailscale status", "تحديث حالة Tailscale")).clicked() {
-                            self.refresh_online_rooms();
-                        }
-                        if let Some(info) = &self.online_remote_info {
-                            if let Some(ip) = info.address {
-                                ui.colored_label(egui::Color32::LIGHT_GREEN,
-                                    format!("Friends address: {}:{}", ip, collab::TCP_PORT));
-                            }
-                        }
-                        }
-                        ui.add_space(16.0);
-                        egui::Grid::new("host_room_fields").min_col_width(140.0).spacing([12.0, 12.0]).show(ui, |ui| {
-                            ui.label(tr(lang, "Room name", "اسم الغرفة"));
-                            ui.add(egui::TextEdit::singleline(&mut self.online_room_name).desired_width(250.0));
-                            ui.end_row();
-                            ui.label(if self.online_internet {tr(lang,"Password (8+)","كلمة السر (٨ أو أكتر)")}
-                                else {tr(lang,"Password (optional)","كلمة السر (اختياري)")});
-                            ui.add(egui::TextEdit::singleline(&mut self.online_password).password(true).desired_width(250.0));
-                            ui.end_row();
-                            ui.label(tr(lang, "Max players", "العدد الأقصى"));
-                            ui.add(egui::Slider::new(&mut self.online_capacity, 2..=12).integer());
-                            ui.end_row();
-                        });
-                        ui.add_space(18.0);
-                        if ui.add_sized([220.0, 44.0], egui::Button::new(tr(lang, "Create and Start", "إنشاء وبدء الغرفة"))
-                            .fill(egui::Color32::from_rgb(18, 160, 113))).clicked() {
-                            // Hosting the current project keeps its artwork, layers and timeline.
-                            if self.online_internet && self.online_password.trim().chars().count()<8 {
-                                self.online_message=tr(lang,"Use at least 8 characters","اكتب كلمة سر من ٨ حروف على الأقل");
-                            } else {
-                            // Never replace a user's existing document with a blank room.
-                            let mut project = self.project.clone();
-                            project.total_frames = self.timeline_length.max(1);
-                            let nickname = if self.user_profile.username.trim().is_empty() {
-                                "Artist".to_owned()
-                            } else { self.user_profile.username.trim().to_owned() };
-                            let level = self.user_profile.get_level_progress().0;
-                            let start=if self.online_internet {OnlineSession::host_internet} else {OnlineSession::host_room};
-                            match start(self.online_room_name.trim().to_owned(),
-                                    self.online_password.clone(), self.online_capacity, self.online_mode,
-                                    project, nickname.clone(), level) {
-                                Ok(session) => {
-                                    self.online_participants = vec![Participant {
-                                        id: 0, name: nickname, level, color: [64,185,250],
-                                    }];
-                                    self.online_code_input = session.room_code.clone();
-                                    self.online_session = Some(session);
-                                    self.online_members = 1;
-                                    self.online_message.clear();
-                                    self.workspace_mode = match self.online_mode {
-                                        OnlineMode::Drawing => WorkspaceMode::DrawingOnly,
-                                        OnlineMode::Animation => WorkspaceMode::AnimationStudio,
-                                    };
-                                }
-                                Err(err) => self.online_message = err,
-                            }
-                            }
-                        }
-                    }
-                    OnlinePage::JoinRoom => {
-                        ui.heading(tr(lang,"Join a room","الانضمام لغرفة"));
-                        ui.group(|ui| {
-                            ui.strong(tr(lang,"Join via invitation","الدخول برابط دعوة"));
-                            ui.small(tr(lang,
-                                "Paste your friend's Stick invite. No room password is stored in the link.",
-                                "الصق رابط دعوة صاحبك. الرابط لا يحتوي على كلمة سر الغرفة."));
-                            ui.add(egui::TextEdit::singleline(&mut self.online_invite_input)
-                                .desired_width(390.0)
-                                .hint_text("stick://join?address=...&code=...&mode=drawing"));
-                            ui.add(egui::TextEdit::singleline(&mut self.online_password)
-                                .password(true).desired_width(250.0)
-                                .hint_text(tr(lang,"Room password if required","كلمة سر الغرفة لو موجودة")));
-                            if ui.add_enabled(self.online_session.is_none(),
-                                egui::Button::new(tr(lang,"Join invitation","الدخول بالدعوة"))).clicked() {
-                                match online_invite::parse_invite(&self.online_invite_input) {
-                                    Ok(invite) => {
-                                        self.online_address=invite.address;
-                                        self.online_code_input=invite.code;
-                                        self.online_mode=if invite.animation {
-                                            OnlineMode::Animation
-                                        } else {OnlineMode::Drawing};
-                                        let nickname=self.user_profile.username.trim().to_owned();
-                                        let level=self.user_profile.get_level_progress().0;
-                                        match OnlineSession::join_room(self.online_address.clone(),
-                                            self.online_password.clone(),
-                                            if nickname.is_empty() {"Artist".into()} else {nickname},
-                                            level,self.online_mode) {
-                                            Ok(session) => {
-                                                self.online_session=Some(session);
-                                                self.online_message=tr(lang,
-                                                    "Connecting using invite...","جاري الاتصال برابط الدعوة...").into();
-                                            }
-                                            Err(error)=>self.online_message=error,
-                                        }
-                                    }
-                                    Err(reason)=>self.online_message=reason.into(),
-                                }
-                            }
-                            ui.small(tr(lang,
-                                "Only join trusted hosts. Internet invitations use Iroh and n0 relays. Peers may see your IP. Save your work first.",
-                                "احفظ شغلك وادخل مع ناس بتثق فيهم بس. دعوة الإنترنت بتستخدم Iroh وخوادم n0 والمشاركين ممكن يشوفوا عنوان IP بتاعك."));
-                        });
-                        if !self.online_message.is_empty() {
-                            ui.colored_label(egui::Color32::from_rgb(255,170,80),self.online_message.as_str());
-                        }
-                        if self.online_session.is_some() {
-                            ui.spinner();
-                            if ui.button(tr(lang,"Cancel connection","إلغاء الاتصال")).clicked() {
-                                self.leave_online_session();
-                                self.online_message.clear();
-                            }
-                        }
-                        ui.separator();
-                        ui.strong(tr(lang,"Local network and direct connections","الشبكة المحلية والاتصال المباشر"));
-                        ui.horizontal_wrapped(|ui|{
-                            online_info_chip(ui,"⌂",&tr(lang,"LAN Rooms","غرف LAN"),
-                                &tr(lang,"Rooms discovered automatically on your local network.",
-                                    "غرف بتظهر تلقائي على نفس الشبكة المحلية."),
-                                egui::Color32::from_rgb(72,201,137));
-                            let ts_ok=self.online_remote_info.as_ref().is_some_and(|x|x.connected);
-                            online_info_chip(ui,"⚡","Tailscale",
-                                &tr(lang,"Remote private-network rooms discovered from authorized peers.",
-                                    "غرف بعيدة على شبكة خاصة من الأجهزة المسموح لها."),
-                                if ts_ok {egui::Color32::from_rgb(77,215,140)}
-                                else {egui::Color32::from_rgb(120,130,145)});
-                            online_info_chip(ui,"⇲",&tr(lang,"Invite / Direct","دعوة / مباشر"),
-                                &tr(lang,"Paste a Stick invitation or reachable host:port.",
-                                    "الصق رابط دعوة Stick أو عنوان host:port قابل للوصول."),
-                                egui::Color32::from_rgb(76,180,245));
-                        });
-                        ui.small(tr(lang,
-                            "Hover an icon for 2 seconds for details, or open the Online Guide above.",
-                            "حط الماوس على الأيقونة ثانيتين للتفاصيل، أو افتح دليل الأونلاين فوق."));
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui|{
-                            if ui.button("⟳").on_hover_text(tr(lang,
-                                "Refresh room discovery","تحديث البحث عن الغرف")).clicked(){
-                                self.refresh_online_rooms();
-                            }
-                            if self.online_discovery.is_some(){ui.spinner();}
-                            if let Some(info)=&self.online_remote_info {
-                                if info.connected {
-                                    ui.colored_label(egui::Color32::LIGHT_GREEN,
-                                        format!("Tailscale • {} {}",info.peers.len(),
-                                            tr(lang,"friends","جهاز متاح")));
-                                }
-                            }
-                        });
-                        ui.separator();
-                        if self.online_rooms.is_empty() {
-                            ui.label(tr(lang,
-                                "No rooms found. You can still join directly using your friend's Tailscale IP.",
-                                "مفيش غرف ظاهرة. تقدر تدخل مباشرة بعنوان Tailscale بتاع صاحبك."));
-                        } else {
-                            let rooms=self.online_rooms.clone();
-                            egui::ScrollArea::vertical().max_height(245.0).show(ui,|ui|{
-                                for room in rooms {
-                                    ui.group(|ui|{
-                                        ui.horizontal(|ui|{
-                                            ui.vertical(|ui|{
-                                                ui.strong(&room.title);
-                                                ui.small(format!("{}  •  {}/{}  •  #{}",
-                                                    if room.mode==OnlineMode::Drawing{
-                                                        tr(lang,"Drawing","رسم")
-                                                    } else {tr(lang,"Animation","أنيميشن")},
-                                                    room.members,room.limit,room.room_code));
-                                            });
-                                            if room.locked {
-                                                ui.label("🔒").on_hover_text(tr(lang,
-                                                    "Password protected room","غرفة محمية بكلمة سر"));
-                                            }
-                                            if ui.add_enabled(self.online_session.is_none(),
-                                                egui::Button::new(if room.locked {"🔑"} else {"⇲"}))
-                                                .on_hover_text(if room.locked {
-                                                    tr(lang,"Select room and enter its password below",
-                                                        "اختار الغرفة واكتب كلمة السر تحت")
-                                                } else {
-                                                    tr(lang,"Join this room","ادخل الغرفة")
-                                                }).clicked(){
-                                                self.online_address=room.address.clone();
-                                                self.online_code_input=room.room_code.clone();
-                                                self.online_room_name=room.title.clone();
-                                                self.online_mode=room.mode;
-                                                self.online_password.clear();
-                                                if room.locked {
-                                                    self.online_message=tr(lang,
-                                                        "This room is locked. Enter its password below.",
-                                                        "الغرفة دي بكلمة سر. اكتبها في خانة الدخول المباشر تحت.").to_owned();
-                                                } else {
-                                                    let nickname=self.user_profile.username.trim().to_owned();
-                                                    let level=self.user_profile.get_level_progress().0;
-                                                    match OnlineSession::join_room(
-                                                        room.address.clone(),String::new(),
-                                                        if nickname.is_empty(){"Artist".into()}else{nickname},
-                                                        level,room.mode){
-                                                        Ok(mut session)=>{
-                                                            session.title=room.title.clone();
-                                                            session.room_code=room.room_code.clone();
-                                                            self.online_session=Some(session);
-                                                            self.online_message=tr(lang,
-                                                                "Connecting to room...","جاري الاتصال بالغرفة...").to_owned();
-                                                        }
-                                                        Err(error)=>self.online_message=error,
-                                                    }
-                                                }
-                                            }
-                                        });
-                                    });
-                                }
-                            });
-                        }
-                        ui.add_space(12.0);
-                        ui.separator();
 
-                        ui.add_space(10.0);
-                        ui.strong(tr(lang,"Join directly","الدخول المباشر"));
-                        ui.small(tr(lang,
-                            "Enter the host's 100.x.x.x:47554 (Tailscale) or LAN IP. A room code alone isn't a global invite.",
-                            "حط عنوان الهوست 100.x.x.x:47554 من Tailscale، أو عنوانه على نفس الشبكة."));
-                        ui.add(egui::TextEdit::singleline(&mut self.online_address)
-                            .desired_width(325.0).hint_text("192.168.1.5:47554 / host.example.com:47554"));
-                        ui.add(egui::TextEdit::singleline(&mut self.online_password).password(true)
-                            .desired_width(325.0).hint_text(tr(lang,
-                                "Password (only if required)","كلمة السر (لو موجودة)")));
-                        let connecting=self.online_session.is_some();
-                        if ui.add_enabled(!connecting,
-                            egui::Button::new(tr(lang,"Connect to host","اتصل بالغرفة"))).clicked(){
-                            let nickname=self.user_profile.username.trim().to_owned();
-                            let level=self.user_profile.get_level_progress().0;
-                            match OnlineSession::join_room(self.online_address.trim().to_owned(),
-                                self.online_password.clone(),
-                                if nickname.is_empty(){"Artist".into()}else{nickname},
-                                level,self.online_mode) {
-                                Ok(mut session)=>{
-                                    session.title=self.online_room_name.clone();
-                                    session.room_code=self.online_code_input.clone();
-                                    self.online_session=Some(session);
-                                    self.online_message=tr(lang,"Connecting to host...",
-                                        "جاري الاتصال بجهاز الهوست...").to_owned();
-                                }
-                                Err(err)=>self.online_message=err,
-                            }
-                        }
-                        if connecting{ui.spinner();}
-                        ui.collapsing(tr(lang,"Room code / troubleshooting",
-                            "كود الغرفة / حل مشاكل الاتصال"),|ui|{
-                            ui.label(tr(lang,
-                                "Eight-digit codes search only rooms discovered above. For other networks share the host's Tailscale IP.",
-                                "الكود بيدور فقط في الغرف الظاهرة فوق. لو على نت مختلف استخدم عنوان Tailscale بتاع الهوست."));
-                            ui.horizontal(|ui|{
-                                ui.add(egui::TextEdit::singleline(&mut self.online_code_input)
-                                    .char_limit(8).desired_width(135.0).hint_text("12345678"));
-                                if ui.button(tr(lang,"Find room","بحث")).clicked(){
-                                    if let Some(room)=collab::find_room_by_code(
-                                        &self.online_rooms,&self.online_code_input){
-                                        self.online_address=room.address.clone();
-                                        self.online_room_name=room.title.clone();
-                                        self.online_mode=room.mode;
-                                        self.online_message.clear();
-                                    } else {
-                                        self.online_message=tr(lang,
-                                            "Code not found. Refresh rooms or enter the host's Tailscale IP.",
-                                            "الكود مش ظاهر. حدّث الغرف أو استخدم عنوان Tailscale الخاص بالهوست.").into();
-                                    }
-                                }
-                            });
-                            ui.hyperlink_to("Tailscale", "https://tailscale.com/download");
-                            ui.separator();
-                            ui.strong(tr(lang,
-                                "Alternative private network: ZeroTier",
-                                "شبكة خاصة بديلة: ZeroTier"));
-                            ui.small(tr(lang,
-                                "If both PCs join the same authorized ZeroTier network, enter the host's assigned IPv4 in Direct Join or in an invite. This is optional and LAN/Tailscale still work.",
-                                "لو الجهازين على نفس شبكة ZeroTier المصرح بيها، استخدم IPv4 الخاص بالهوست في الدخول المباشر أو رابط الدعوة. LAN وTailscale مستمرين."));
-                            ui.hyperlink_to("ZeroTier","https://www.zerotier.com/download/");
-                            ui.separator();
-                            ui.strong(tr(lang,
-                                "Advanced public tunnel / endpoint",
-                                "نفق أو عنوان عام للمستخدم المتقدم"));
-                            ui.small(tr(lang,
-                                "Stick only needs a reachable TCP endpoint that forwards to local TCP 47554. Paste the provider's host:port in Direct Join or into a Stick invitation. Provider plans and limits can change.",
-                                "Stick محتاج فقط عنوان TCP قابل للوصول يتحول للبورت المحلي 47554. حط host:port بتاع الخدمة في الدخول المباشر أو رابط الدعوة. خطط وحدود الخدمات ممكن تتغير."));
-                            ui.horizontal_wrapped(|ui|{
-                                ui.hyperlink_to("ngrok TCP","https://ngrok.com/docs/gateway/endpoints/tcp");
-                                ui.hyperlink_to("playit.gg","https://playit.gg/");
-                            });
-                            ui.small(tr(lang,
-                                "The host must keep Stick open; both devices must be permitted to reach each other. TCP 47554 must be allowed in the host firewall. Do not disable the firewall.",
-                                "لازم صاحب الغرفة يسيب Stick شغال، والأجهزة تكون مسموح لها تتواصل. اسمح لـStick ببورت TCP 47554 في جدار حماية الهوست، من غير تعطيل الحماية."));
-                        });
 
-                    }
-                }
-                if !matches!(self.online_page,OnlinePage::JoinRoom) && !self.online_message.is_empty() {
-                    ui.add_space(14.0);
-                    ui.colored_label(egui::Color32::from_rgb(255, 170, 80), self.online_message.as_str());
-                }
-                ui.add_space(20.0);
-                ui.label(egui::RichText::new(tr(lang,
-                    "LAN mode uses unencrypted local connections. Use it only on a trusted network.",
-                    "اتصال LAN غير مشفّر. استخدمه على شبكة موثوقة بس."))
-                    .small().color(egui::Color32::GRAY));
-                ui.add_space(20.0);
-                if ui.button(tr(lang, "Back", "رجوع")).clicked() {
-                    match self.online_page {
-                        OnlinePage::ChooseMode => {
-                            self.workspace_mode = WorkspaceMode::Launcher;
-                            self.online_enabled = false;
-                        },
-                        OnlinePage::ChooseAction => self.online_page = OnlinePage::ChooseMode,
-                        OnlinePage::CreateRoom | OnlinePage::JoinRoom => {
-                            self.leave_online_session();
-                            self.online_page = OnlinePage::ChooseAction;
-                        }
-                    }
-                    self.online_message.clear();
-                }
-            });
-            });
-        });
+    fn view_only(&self)->bool {
+        self.online_session.as_ref().is_some_and(|s|!s.can_draw())
+    }
+    fn activate_wiggle(&mut self){
+        self.active_tool_ui=ActiveToolUI::Brush;
+        self.active_custom_brush=None;
+        self.active_krita_brush=KritaBrushPreset::GPenInk;
+        self.motion.active=true;
+        self.brush_opacity=1.;
     }
 
     fn is_active_layer_locked(&self) -> bool {
+        if self.view_only() { return true; }
         self.project.layers.get(self.active_layer_idx).map(|l| l.locked || l.is_pose_rig || l.is_perspective_guide()).unwrap_or(false)
     }
 
@@ -3543,6 +3059,7 @@ impl StickApp {
     }
 
     fn undo(&mut self) {
+        if self.view_only() { return; }
         if let Some(prev) = self.undo_stack.pop() {
             self.redo_stack.push(self.take_snapshot());
             self.restore_snapshot(prev);
@@ -3552,6 +3069,7 @@ impl StickApp {
     }
 
     fn redo(&mut self) {
+        if self.view_only() { return; }
         if let Some(next) = self.redo_stack.pop() {
             self.undo_stack.push(self.take_snapshot());
             self.restore_snapshot(next);
@@ -3570,6 +3088,22 @@ impl StickApp {
     fn perspective_locked(&self)->bool {
         self.perspective_layer_index().is_some_and(|idx|self.project.layers[idx].locked)
     }
+    fn remove_perspective(&mut self,index:usize) {
+        if self.view_only() || self.perspective_layer_index()!=Some(index) {return;}
+        self.save_undo_state();
+        self.project.layers.remove(index);
+        if self.active_layer_idx>=index {
+            self.active_layer_idx=self.active_layer_idx.saturating_sub(1);
+        }
+        self.clear_cel_selection();
+        self.selected_stroke_indices.clear();
+        self.advanced_selected_cels.clear();
+        self.layer_settings_window=None;
+        self.layer_effect_window=None;
+        self.perspective_drag=None;
+        self.has_unsaved_changes=true;
+    }
+
     fn set_perspective_visible(&mut self,visible:bool) {
         if let Some(idx)=self.perspective_layer_index() {
             if self.project.layers[idx].visible!=visible {
@@ -4456,7 +3990,9 @@ impl StickApp {
             base_width: if vector { self.vector_pen_size } else { self.brush_size },
             opacity: if vector { self.vector_pen_opacity } else { self.brush_opacity },
             brush_preset: if vector { KritaBrushPreset::SmoothInk } else { self.active_krita_brush },
-            brush_texture_id: if vector { None } else {
+            brush_texture_id: if vector { None }
+                else if self.motion.active && self.active_custom_brush.is_none() {Some(self.motion.descriptor())}
+                else {
                 self.active_custom_brush.as_ref().map(|id| format!("custom:{id}"))
             },
             tip_shape: if vector { self.vector_pen_cap } else { self.brush_tip_shape },
@@ -5737,103 +5273,7 @@ impl StickApp {
         self.show_feedback_dialog = open && !close_clicked;
     }
 
-    fn render_guides(&mut self, ctx: &egui::Context, lang: AppLang) {
-        if (self.show_online_guide || self.show_features_guide)
-            && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.show_online_guide=false;
-            self.show_features_guide=false;
-        }
-        if self.show_online_guide {
-            let mut open=true;
-            let mut close=false;
-            egui::Window::new(tr(lang,"Online Room Guide • Stick Studio","📄 دليل الأونلاين • ستيك ستوديو"))
-                .open(&mut open).resizable(true).default_width(630.0)
-                .default_height(460.0).collapsible(false)
-                .show(ctx, |ui| {
-                    ui.heading(tr(lang,"Create and join a room","إنشاء غرفة والانضمام ليها"));
-                    egui::ScrollArea::vertical().max_height(380.0).show(ui,|ui| {
-                        ui.label(tr(lang,
-                            "1. Open Online. Choose Drawing or Animation. Save your current work before joining.",
-                            "١. افتح أونلاين واختار الرسم أو الأنيميشن. احفظ شغلك قبل الدخول."));
-                        ui.add_space(6.0);
-                        ui.label(tr(lang,
-                            "2. Create Room → Internet invitation. Choose a name, a unique password (8+ characters) and a participant limit. Keep Stick open.",
-                            "٢. اختار إنشاء غرفة وبعدها دعوة إنترنت. اكتب الاسم وكلمة سر جديدة من ٨ حروف أو أكتر وحدد العدد. سيب Stick مفتوح."));
-                        ui.add_space(6.0);
-                        ui.label(tr(lang,
-                            "3. On the same LAN, friends can join through the discovered room listing or its address. The 8-digit code identifies a room but is NOT global discovery.",
-                            "٣. على نفس الشبكة، أصحابك يقدروا يدخلوا من قائمة الغرف أو العنوان. كود الـ٨ أرقام مش دليل بحث عالمي عن الغرف."));
-                        ui.add_space(6.0);
-                        ui.label(tr(lang,
-                            "4. Copy the internet invite above the canvas. Share the password separately. Guests paste the link in Join Room and enter the password.",
-                            "٤. انسخ دعوة الإنترنت من فوق اللوحة وابعت كلمة السر لوحدها. الضيف يلصق الدعوة في انضمام لغرفة ويدخل كلمة السر."));
-                        ui.add_space(6.0);
-                        ui.label(tr(lang,
-                            "5. Internet mode uses Iroh and n0 relays. Peers may see your IP. Only invite trusted friends. The room ends when the host leaves.",
-                            "٥. اتصال الإنترنت بيستخدم Iroh وخوادم n0. المشاركين ممكن يشوفوا عنوان IP بتاعك. اعزم ناس موثوقة بس. الغرفة بتتقفل بخروج الهوست."));
-                        ui.add_space(6.0);
-                        ui.label(tr(lang,
-                            "6. Advanced option: any public TCP tunnel/endpoint that forwards to local port 47554 can work with Direct Join. Paste its host:port; Stick does not require a specific tunnel provider.",
-                            "٦. اختيار متقدم: أي نفق أو عنوان TCP عام يحوّل للبورت المحلي 47554 ينفع مع الدخول المباشر. الصق host:port؛ Stick مش مربوط بخدمة نفق معينة."));
-                        ui.add_space(6.0);
-                        ui.label(tr(lang,
-                            "7. Keep the host open and use matching Stick versions. Use the full internet invitation when connecting across networks.",
-                            "٧. خليك فاتح الهوست واستخدموا نسخ Stick متوافقة. استخدم دعوة الإنترنت كاملة لو على شبكات مختلفة."));
-                        ui.add_space(8.0);
-                        ui.colored_label(egui::Color32::from_rgb(255,204,105),tr(lang,
-                            "Security: direct LAN traffic is not end-to-end encrypted by Stick. Do not disable your firewall. Allow TCP 47554 and UDP 47553 only as appropriate.",
-                            "الأمان: اتصال الشبكة المباشر مش مشفّر من طرف لطرف داخل Stick. متوقفش جدار الحماية؛ اسمح بـTCP 47554 وUDP 47553 حسب حاجتك."));
-                        ui.add_space(8.0);
-                        ui.small(tr(lang,
-                            "LAN host handoff may work, but sudden disconnects are not guaranteed. Test the room between two computers before important sessions.",
-                            "نقل الهوست في LAN ممكن يشتغل عند الخروج الطبيعي، لكن مش مضمون عند انقطاع الجهاز فجأة. جرّب على جهازين قبل الشغل المهم."));
-                        ui.hyperlink_to(tr(lang,"Online guide on GitHub","الدليل الكامل على GitHub"),
-                            "https://github.com/KaniEGY/Stick/blob/main/STICK_ONLINE_GUIDE.md");
-                    });
-                    ui.separator();
-                    if ui.button(tr(lang,"Close guide","إغلاق الدليل")).clicked() {close=true;}
-                });
-            self.show_online_guide=open && !close;
-        }
-        if self.show_features_guide {
-            let mut open=true;
-            let mut close=false;
-            egui::Window::new(tr(lang,"! Stick Studio • Features","! دليل مميزات ستيك ستوديو"))
-                .open(&mut open).resizable(true).default_width(610.0)
-                .default_height(430.0).collapsible(false)
-                .show(ctx,|ui| {
-                    ui.heading(tr(lang,"Choose your creative workspace","اختار مساحة شغلك"));
-                    egui::ScrollArea::vertical().max_height(360.0).show(ui,|ui| {
-                        ui.strong(tr(lang,"Drawing Mode • 🎨","وضع الرسم • 🎨"));
-                        ui.label(tr(lang,
-                            "Brushes including textured DryBrush, Chalk, Charcoal and Pastel; layers, selection, erasers, vector pen, color picker, shapes, canvas sizes and image exports.",
-                            "فرش بخامات مختلفة منها الجافة والطباشير والفحم والباستيل، وطبقات وتحديد وممحاة وقلم فيكتور وقطّارة وأشكال ومقاسات كانفا وتصدير صور."));
-                        ui.separator();
-                        ui.strong(tr(lang,"Animation Mode • 🎬","وضع الأنيميشن • 🎬"));
-                        ui.label(tr(lang,
-                            "Frame timeline, keyframes, blank cels, Duplicate/Insert Empty, Onion Skin, undo/redo, and supported animation exports.",
-                            "تايم لاين وفريمات وكي فريم وفريمات فاضية ودبلكيت وإضافة خلية فارغة وأونين سكين وتراجع وإعادة وتصدير أنيميشن."));
-                        ui.separator();
-                        ui.strong(tr(lang,"Online Rooms • 🌐","غرف الأونلاين • 🌐"));
-                        ui.label(tr(lang,
-                            "Share drawing and animation by internet invitation, LAN or Tailscale.",
-                            "شارك الرسم والأنيميشن بدعوة إنترنت أو على شبكة محلية أو عبر Tailscale."));
-                        ui.separator();
-                        ui.strong(tr(lang,"Projects, account and updates","المشاريع والحساب والتحديثات"));
-                        ui.label(tr(lang,
-                            "Save local projects and artwork, export files, check for updates, and optionally connect Google Drive backups while the Google login is in staged testing.",
-                            "احفظ مشاريعك محليًا وصدّر رسوماتك وشوف التحديثات، وممكن تستخدم النسخ الاحتياطي الاختياري على Google Drive لما حسابك مسموح في الاختبار."));
-                        ui.separator();
-                        ui.small(tr(lang,
-                            "Shortcuts: press F1 inside the editor. Use the right tool properties dock for brush and canvas settings.",
-                            "الاختصارات: اضغط F1 داخل مساحة الرسم، واستعمل خصائص الأدوات يمين لتعديل الفرش والكانفا."));
-                    });
-                    ui.separator();
-                    if ui.button(tr(lang,"Close","إغلاق")).clicked(){close=true;}
-                });
-            self.show_features_guide=open && !close;
-        }
-    }
+
 
     fn apply_canvas_size(&mut self, width: u32, height: u32) {
         if let Err(message) = canvas_sizes::validate_canvas_size(width, height) {
@@ -6178,6 +5618,25 @@ impl StickApp {
                         add_brush_requested=ui.button(tr(lang,"＋ Import","＋ استيراد")).clicked();
                     });
                 });
+                if self.motion.active {
+                    egui::Frame::none().fill(egui::Color32::from_rgb(29,43,54)).rounding(8.).inner_margin(8.).show(ui,|ui|{
+                        ui.colored_label(studio_ui::MINT,tr(lang,"Wiggle • raster","متحرّكة • راستر"));
+                        ui.add(egui::Slider::new(&mut self.motion.rate,0.1..=5.).step_by(0.1).fixed_decimals(1)
+                            .suffix(" Hz").text(tr(lang,"Speed","السرعة")));
+                        ui.add(egui::Slider::new(&mut self.motion.percent,1..=10).suffix(" %").text(tr(lang,"Range","مدى الحركة")));
+                        ui.small(tr(lang,"Applies to new strokes only","الإعدادات للخطوط الجديدة بس"));
+                        if self.timeline_length==1 && self.workspace_mode==WorkspaceMode::AnimationStudio && !self.view_only()
+                            && ui.button(tr(lang,"Extend to 2 seconds","مدّ المشهد لثانيتين")).clicked() {
+                            self.save_undo_state();
+                            self.commit_timeline_duration((self.project.fps.clamp(1,240)*2) as usize);
+                            self.loop_end_frame=self.timeline_length;
+                            self.has_unsaved_changes=true;
+                        }
+                    });
+                }
+                if self.motion.active || self.motion.paused {
+                    ui.checkbox(&mut self.motion.paused,tr(lang,"Freeze canvas preview","تثبيت الحركة أثناء الرسم"));
+                }
                 ui.add(egui::TextEdit::singleline(&mut self.brush_library.query)
                     .desired_width(ui.available_width()).hint_text(tr(lang,"Search brushes","بحث عن فرشة")));
                 egui::Frame::none().fill(egui::Color32::from_rgb(25,27,33)).rounding(9.0)
@@ -6199,13 +5658,21 @@ impl StickApp {
                         egui::ScrollArea::vertical().id_salt(("brushes",self.brush_library.category,&self.brush_library.query))
                             .max_height(236.0).auto_shrink([false,false]).show(ui,|ui|{
                         let mut found=false;
+                        if self.brush_library.matches(Some(KritaBrushPreset::GPenInk),"Wiggle animated","متحركة متحرّكة"){
+                            found=true;
+                            if self.motion.swatch(ui,&tr(lang,"Wiggle","متحرّكة")).clicked(){
+                                self.activate_wiggle();
+                                self.play_sfx(SfxType::UiClick);
+                            }
+                        }
                         for (preset,en,ar) in KritaBrushPreset::MENU {
                             if !self.brush_library.matches(Some(preset),en,ar) {continue;}
                             found=true;
                         let short_name = tr(lang, en, ar);
-                        let is_sel = self.active_custom_brush.is_none() && self.active_krita_brush == preset;
+                        let is_sel = !self.motion.active && self.active_custom_brush.is_none() && self.active_krita_brush == preset;
                         let resp=self.brush_library.swatch(ui,&short_name,preset,None,is_sel,false);
                         if resp.on_hover_text(fix_ar(preset.label())).clicked() {
+                            self.motion.active=false;
                             self.active_custom_brush = None;
                             self.active_krita_brush = preset;
                             self.brush_opacity = preset.default_opacity();
@@ -6240,6 +5707,7 @@ impl StickApp {
                             } else if disabled {
                                 self.brush_import_message=meta.disabled_reason.clone();
                             } else {
+                                self.motion.active=false;
                                 self.active_custom_brush=Some(meta.id.clone());
                                 self.active_krita_brush=KritaBrushPreset::GPenInk;
                                 self.brush_size=meta.default_size.clamp(1.0,120.0);
@@ -6302,6 +5770,7 @@ impl StickApp {
                     custom_brush::delete_brush(&id);
                     self.custom_brushes.retain(|b|b.id!=id);
                     if self.active_custom_brush.as_deref()==Some(id.as_str()) {
+                        self.motion.active=false;
                         self.active_custom_brush=None;
                         self.active_krita_brush=KritaBrushPreset::GPenInk;
                         self.brush_opacity=KritaBrushPreset::GPenInk.default_opacity();
@@ -6317,6 +5786,7 @@ impl StickApp {
                     self.custom_brushes.retain(|b|!selected.iter().any(|id|id==&b.id));
                     if self.active_custom_brush.as_ref()
                         .is_some_and(|id|selected.iter().any(|selected_id|selected_id==id)) {
+                        self.motion.active=false;
                         self.active_custom_brush=None;
                         self.active_krita_brush=KritaBrushPreset::GPenInk;
                         self.brush_opacity=KritaBrushPreset::GPenInk.default_opacity();
@@ -7886,8 +7356,6 @@ impl eframe::App for StickApp {
                         if previous_mode!=self.config.perspective_mode {
                             self.set_perspective_visible(self.config.perspective_mode>0);
                             changed=true;
-                        } else if self.config.perspective_mode>0 && self.perspective_layer_index().is_none() {
-                            self.set_perspective_visible(true);
                         }
                         if changed { self.config.save(); }
                         }
@@ -8198,7 +7666,8 @@ impl eframe::App for StickApp {
             egui::TopBottomPanel::top("online_room_status").show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(egui::Color32::from_rgb(60, 210, 160), tr(lang, "ONLINE", "أونلاين"));
-                    ui.label(format!("{}  •  {} online", title, self.online_members));
+                    ui.label(format!("{}  •  {}", fix_ar(&title), self.online_members));
+                    if !session.can_draw(){ui.colored_label(studio_ui::ROSE,tr(lang,"View only","مشاهدة فقط"));}
                     if host {
                         ui.colored_label(egui::Color32::from_rgb(245, 193, 82),
                             tr(lang, "HOST: Your PC is the room server", "هوست: جهازك هو سيرفر الغرفة"));
@@ -8276,12 +7745,19 @@ impl eframe::App for StickApp {
                                 let member_row = ui.horizontal(|ui| {
                                     let color = egui::Color32::from_rgb(
                                         participant.color[0], participant.color[1], participant.color[2]);
-                                    ui.colored_label(color, format!("● {}  Lv.{}",
-                                        participant.name, participant.level));
+                                    room_ui::avatar(ui,&participant,&self.room_view.avatars);
+                                    ui.colored_label(color,format!("{}   Lv.{}",fix_ar(&participant.name),participant.level));
                                     if participant.id == 0 {
                                         ui.small(tr(lang, "HOST", "الهوست"));
                                     } else {
-                                        ui.small(tr(lang, "Right-click for permissions", "كلك يمين للصلاحيات"));
+                                        if ui.small_button(tr(lang,"Rename","تغيير الاسم")).clicked(){
+                                            self.pending_online_rename=Some((participant.id,participant.name.clone()));
+                                            ui.close_menu();
+                                        }
+                                        let mut allowed=participant.can_draw;
+                                        if ui.checkbox(&mut allowed,tr(lang,"Allow drawing","السماح بالرسم")).changed(){
+                                            if let Err(err)=session.allow_drawing(participant.id,allowed){self.online_message=err;}
+                                        }
                                     }
                                 }).response;
                                 if participant.id != 0 {
@@ -8335,12 +7811,8 @@ impl eframe::App for StickApp {
                                 });
                                 ui.separator();
                             }
-                            if session.internet {
-                                ui.small(tr(lang,"Leaving closes the room for everyone.","خروجك بيقفل الغرفة لكل المشاركين."));
-                            } else {
-                            ui.small(tr(lang, "The oldest joined guest becomes host when you leave normally. A sudden PC crash cannot guarantee a handoff.",
-                                "أول ضيف دخل الغرفة يستلم الهوست لما تخرج طبيعي. لو الجهاز فصل فجأة، النقل مش مضمون."));
-                            }
+                            room_ui::paragraph(ui,lang,"On normal exit the earliest remaining guest takes over. A crash can end the room.",
+                                "لما تخرج بشكل عادي، أقدم مشارك موجود بيستلم الاستضافة. لو الجهاز فصل فجأة، الغرفة ممكن تقفل.",studio_ui::SKY);
                         });
                         if ui.small_button(tr(lang, "Sync full project", "مزامنة المشروع بالكامل")).clicked() { resync = true; }
                     }
@@ -8550,9 +8022,11 @@ impl eframe::App for StickApp {
                     }
                 });
         }
-        // شريط أدوات ثنائي اللغة: اسم دائم بجوار كل أيقونة واختصار فعلي من الإعدادات.
+        // Keep keyboard hints in the narrow rail. Dragging back reveals tool names.
         if self.config.show_left_dock {
-        egui::SidePanel::left("tools_panel").resizable(true).default_width(210.0).min_width(180.0).show(ctx, |ui| {
+        egui::SidePanel::left("tools_panel").resizable(true).default_width(210.0).min_width(94.0).show(ctx, |ui| {
+            let compact=ui.available_width()<150.;
+            ui.spacing_mut().item_spacing=egui::vec2(4.,4.);
             ui.vertical_centered(|ui| {
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {
@@ -8562,17 +8036,19 @@ impl eframe::App for StickApp {
                         self.config.show_left_dock=false;
                         self.config.save();
                     }
-                    ui.strong(tr(lang, "Drawing Tools", "أدوات الرسم"));
+                    if !compact {ui.strong(tr(lang, "Drawing Tools", "أدوات الرسم"));}
                 });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui|{
+                    if compact { ui.spacing_mut().button_padding=egui::vec2(3.,3.);ui.spacing_mut().item_spacing.x=2.; }
+                    let aux=if compact {22.}else{36.};
                     if ui.button("⚙")
                         .on_hover_text(tr(lang,"Pose rig settings","إعدادات الهيكل"))
                         .clicked(){
                             self.show_assets_library=true;
                         }
                     let (pose_rect,pose_response)=ui.allocate_exact_size(
-                        egui::vec2(36.0,28.0),egui::Sense::click());
+                        egui::vec2(aux,28.0),egui::Sense::click());
                     if pose_response.clicked() {
                         self.toggle_pose_rig();
                     }
@@ -8587,7 +8063,7 @@ impl eframe::App for StickApp {
                     if pose_response.secondary_clicked() {
                         self.show_assets_library = true;
                     }
-                    let (grid_rect,grid_response)=ui.allocate_exact_size(egui::vec2(36.0,28.0),egui::Sense::click());
+                    let (grid_rect,grid_response)=ui.allocate_exact_size(egui::vec2(aux,28.0),egui::Sense::click());
                     let active=self.perspective_visible();
                     ui.painter().rect_filled(grid_rect,6.0,if active {egui::Color32::from_rgb(30,75,88)}
                         else if grid_response.hovered(){egui::Color32::from_rgb(55,73,84)}
@@ -8614,12 +8090,16 @@ impl eframe::App for StickApp {
                             if ui.button(tr(lang,"Lock / unlock guide","قفل / فتح قفل المنظور")).clicked() {
                                 self.toggle_layer_lock(idx);ui.close_menu();
                             }
+                        if ui.button(tr(lang,"Delete perspective guide","حذف طبقة المنظور")).clicked(){self.pending_delete_layer=Some(idx);ui.close_menu();}
                         }
                     });
                 });
                 ui.separator();
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     for tool in TOOLBAR_ITEMS {
+                        if matches!(tool,ActiveToolUI::VectorPen|ActiveToolUI::Text|ActiveToolUI::HandCanvas) {
+                            ui.add_space(2.);ui.separator();
+                        }
                         let selected = self.active_tool_ui == tool;
                         let name = if tool == ActiveToolUI::SelectLasso {
                             self.selection_mode_label(lang)
@@ -8628,7 +8108,7 @@ impl eframe::App for StickApp {
                             self.selection_mode_color()
                         } else { get_tool_ui_color(tool) };
                         let key = tool_shortcut(tool, &self.config);
-                        let width = ui.available_width().max(170.0);
+                        let width = ui.available_width().max(64.0);
                         let (rect, response) = ui.allocate_exact_size(
                             egui::vec2(width, 34.0), egui::Sense::click()
                         );
@@ -8643,7 +8123,7 @@ impl eframe::App for StickApp {
                         }
                         if self.online_session.is_some() {
                             if let Some(member) = self.online_participants.iter().find(|p|
-                                p.name == self.user_profile.username) {
+                                self.online_session.as_ref().is_some_and(|s|p.id==s.member_id())) {
                                 let rgb = member.color;
                                 ui.painter().rect_filled(
                                     egui::Rect::from_min_max(
@@ -8653,6 +8133,8 @@ impl eframe::App for StickApp {
                             }
                         }
                         let icon_rect=egui::Rect::from_center_size(rect.left_center()+egui::vec2(22.,0.),egui::vec2(25.,25.));
+                        let pad=icon_rect.expand(1.0);
+                        ui.painter().rect_filled(pad,7.,tool_color.gamma_multiply(if selected {0.19}else{0.075}));
                         let hint_width=if !key.is_empty() && key.chars().count()<=3 {31.0}else{0.0};
                         if hint_width>0.0 {
                             let cap=egui::Rect::from_center_size(rect.right_center()-egui::vec2(19.,0.),egui::vec2(25.,19.));
@@ -8671,6 +8153,7 @@ impl eframe::App for StickApp {
                         } else {
                             draw_tool_ui_icon(ui.painter(), icon_rect, tool, selected);
                         }
+                        if !compact {
                         ui.painter().with_clip_rect(ui.clip_rect().intersect(egui::Rect::from_min_max(
                             rect.min,rect.max-egui::vec2(hint_width+6.,0.)))).text(
                             rect.left_center() + egui::vec2(43.0, 0.0),
@@ -8679,6 +8162,7 @@ impl eframe::App for StickApp {
                             egui::FontId::proportional(14.0),
                             egui::Color32::WHITE,
                         );
+                        }
                         let shortcut_hint = format!("{}: {}", tr(lang, "Shortcut", "الاختصار"), key);
                         let response = response.on_hover_text(format!("{} — {}", name, shortcut_hint));
                         response.context_menu(|ui| {
@@ -8740,10 +8224,14 @@ impl eframe::App for StickApp {
                                     }
                                 }
                                 ActiveToolUI::Brush => {
+                                    if ui.selectable_label(self.motion.active,tr(lang,"Wiggle","متحرّكة")).clicked(){
+                                        self.activate_wiggle();ui.close_menu();
+                                    }
                                     for (preset, en, ar) in KritaBrushPreset::MENU {
 
                                         let label = tr(lang, en, ar);
-                                        if ui.selectable_label(self.active_krita_brush == preset, label).clicked() {
+                                        if ui.selectable_label(!self.motion.active && self.active_krita_brush == preset, label).clicked() {
+                                            self.motion.active=false;
                                             self.active_custom_brush = None;
                                             self.active_krita_brush = preset;
                                             self.brush_opacity = preset.default_opacity();
@@ -9243,6 +8731,7 @@ impl eframe::App for StickApp {
                             if ui.button(tr(lang,"Lock / unlock","قفل / فتح القفل")).clicked() {
                                 dock_lock_toggle=Some(idx);ui.close_menu();
                             }
+                        if ui.button(tr(lang,"Delete perspective guide","حذف طبقة المنظور")).clicked(){self.pending_delete_layer=Some(idx);ui.close_menu();}
                         } else if layer.is_pose_rig {
                             let label=tr(lang,"Front / Back","أمام / خلف");
                             if ui.button(label).on_hover_text(if self.project.pose_guide.in_front {
@@ -9295,7 +8784,7 @@ impl eframe::App for StickApp {
                             ui.close_menu();
                         }
                     });
-                    if ui.add_enabled(can_delete_layers && !layer.locked && !layer.is_pose_rig && !layer.is_perspective_guide(),
+                    if ui.add_enabled(layer.is_perspective_guide() || (can_delete_layers && !layer.locked && !layer.is_pose_rig),
                         egui::Button::new("×"))
                         .on_hover_text(tr(lang, "Delete Layer", "احذف اللير")).clicked() {
                         self.pending_delete_layer = Some(idx);
@@ -9316,10 +8805,9 @@ impl eframe::App for StickApp {
                         ui.horizontal(|ui| {
                             let c = participant.color;
                             let color = egui::Color32::from_rgb(c[0],c[1],c[2]);
-                            let (rect, _) = ui.allocate_exact_size(
-                                egui::vec2(13.0,13.0), egui::Sense::hover());
-                            ui.painter().circle_filled(rect.center(),6.0,color);
-                            ui.colored_label(color, &participant.name);
+                            room_ui::avatar(ui,participant,&self.room_view.avatars);
+                            ui.colored_label(color,fix_ar(&participant.name));
+                            if !participant.can_draw{ui.small(tr(lang,"View only","مشاهدة فقط"));}
                             ui.label(format!("LVL {}",participant.level));
                         });
                     }
@@ -9643,7 +9131,11 @@ impl eframe::App for StickApp {
                             self.pending_delete_layer = None;
                         }
                         if ui.button(tr(lang, "Delete Layer", "احذف اللير")).clicked() {
-                            layer_menu_action = Some((index, layer_ops::LayerAction::Delete));
+                            if self.perspective_layer_index()==Some(index) {
+                                self.remove_perspective(index);
+                            } else {
+                                layer_menu_action=Some((index,layer_ops::LayerAction::Delete));
+                            }
                             self.pending_delete_layer = None;
                         }
                     });
@@ -10024,6 +9516,7 @@ impl eframe::App for StickApp {
                                                 self.show_settings_dialog=true;
                                                 ui.close_menu();
                                             }
+                        if ui.button(tr(lang,"Delete perspective guide","حذف طبقة المنظور")).clicked(){self.pending_delete_layer=Some(l_idx);ui.close_menu();}
                                         } else {
                                             if ui.button(tr(lang,"Rename layer","تغيير اسم اللير")).clicked() {
                                                 timeline_layer_rename=Some(l_idx);
@@ -10910,11 +10403,8 @@ impl eframe::App for StickApp {
             let tool_cursor = if !is_inside_workspace || any_modal_open {
                 egui::CursorIcon::Default
             } else if show_dot {
-                // Drawing tools keep a native OS crosshair visible. The
-                // painted brush-radius ring remains as extra feedback, but
-                // never replaces the hardware cursor, eliminating the
-                // one-frame "heavy mouse" feeling.
-                egui::CursorIcon::Crosshair
+                if self.active_tool_ui==ActiveToolUI::Brush {egui::CursorIcon::None}
+                else {egui::CursorIcon::Crosshair}
             } else if show_tool_icon {
                 egui::CursorIcon::None
             } else if space_down || self.active_tool_ui == ActiveToolUI::HandCanvas {
@@ -12244,10 +11734,14 @@ impl eframe::App for StickApp {
                     let l_op = layer.opacity.clamp(0.0, 1.0);
                     if l_op == 0.0 { continue; }
                     let fd = self.project.layer_frame_view(layer, self.current_frame);
+                    let live=!self.is_playing && !self.motion.paused;
+                    let motion_time=if live {now_time} else {wiggle::frame_time(self.current_frame,self.project.fps)};
                     // Export applies layer opacity once after painting its artwork.
                     // Match that group-opacity behavior on the canvas too.
                     let mut group_preview = false;
-                    if !layer.is_guide && l_op < 1.0 && used_layer_previews.len() < preview_slots
+                    if !layer.is_guide && l_op < 1.0 && !fd.strokes.iter().any(wiggle::active)
+                        && !fd.symbol_instances.iter().any(|i|self.project.library_symbols.get(&i.symbol_name)
+                            .is_some_and(|sym|self.project.evaluate_symbol_strokes(sym,self.current_frame).iter().any(wiggle::active))) && used_layer_previews.len() < preview_slots
                         && self.project.width <= 4096 && self.project.height <= 4096
                         && (layer.background.is_some() || !(fd.media_items.is_empty() && fd.strokes.is_empty()
                             && fd.text_items.is_empty() && fd.symbol_instances.is_empty())) {
@@ -12334,13 +11828,18 @@ impl eframe::App for StickApp {
                     }
                     if !group_preview {
                     for s in &fd.strokes {
+                        let animated=wiggle::at(s,motion_time);
+                        if animated.is_some() && live {ctx.request_repaint_after(Duration::from_millis(33));}
+                        let s=animated.as_ref().unwrap_or(s);
                         if layer.effect==LayerEffectPreset::None {
-                            draw_stroke_cached(&painter,s,None,l_op,scale,0.0,0.0,&to_screen);
+                            if animated.is_some() { draw_stroke_pro(&painter,s,None,l_op,scale,0.0,0.0,&to_screen); }
+                            else { draw_stroke_cached(&painter,s,None,l_op,scale,0.0,0.0,&to_screen); }
                         } else {
                             let mut effected=s.clone();
                             effected.color=layer.effect.apply_rgba(effected.color);
                             effected.fill_color=effected.fill_color.map(|c|layer.effect.apply_rgba(c));
-                            draw_stroke_cached(&painter,&effected,None,l_op,scale,0.0,0.0,&to_screen);
+                            if animated.is_some() { draw_stroke_pro(&painter,&effected,None,l_op,scale,0.0,0.0,&to_screen); }
+                            else { draw_stroke_cached(&painter,&effected,None,l_op,scale,0.0,0.0,&to_screen); }
                         }
                     }
                     for txt in &fd.text_items {
@@ -12371,15 +11870,22 @@ impl eframe::App for StickApp {
                                 to_screen(egui::pos2(x,y))
                             };
                             for stroke in self.project.evaluate_symbol_strokes(symbol,self.current_frame) {
+                                let animated=wiggle::at(stroke,motion_time);
+                                if animated.is_some() && live {ctx.request_repaint_after(Duration::from_millis(33));}
+                                let stroke=animated.as_ref().unwrap_or(stroke);
                                 if layer.effect==LayerEffectPreset::None {
-                                    draw_stroke_cached(&painter,stroke,None,l_op,scale*instance_scale,
-                                        0.0,0.0,&symbol_to_screen);
+                                    if animated.is_some() { draw_stroke_pro(&painter,stroke,None,l_op,scale*instance_scale,
+                                        0.0,0.0,&symbol_to_screen); }
+                                    else { draw_stroke_cached(&painter,stroke,None,l_op,scale*instance_scale,
+                                        0.0,0.0,&symbol_to_screen); }
                                 } else {
                                     let mut effected=stroke.clone();
                                     effected.color=layer.effect.apply_rgba(effected.color);
                                     effected.fill_color=effected.fill_color.map(|c|layer.effect.apply_rgba(c));
-                                    draw_stroke_cached(&painter,&effected,None,l_op,scale*instance_scale,
-                                        0.0,0.0,&symbol_to_screen);
+                                    if animated.is_some() { draw_stroke_pro(&painter,&effected,None,l_op,scale*instance_scale,
+                                        0.0,0.0,&symbol_to_screen); }
+                                    else { draw_stroke_cached(&painter,&effected,None,l_op,scale*instance_scale,
+                                        0.0,0.0,&symbol_to_screen); }
                                 }
                             }
                         }
@@ -12617,7 +12123,11 @@ impl eframe::App for StickApp {
                         active_size * scale
                     } else { active_size * self.zoom_level * 0.5 })
                         * self.config.brush_cursor_scale.clamp(0.4,2.5)).clamp(2.0,500.0);
-                    if self.active_tool_ui == ActiveToolUI::Sculpt {
+                    if self.active_tool_ui==ActiveToolUI::Brush {
+                        let r=2.8*self.config.brush_cursor_scale.clamp(0.8,2.5);
+                        painter.circle_filled(p,r+1.45,egui::Color32::BLACK);
+                        painter.circle_filled(p,r,egui::Color32::WHITE);
+                    } else if self.active_tool_ui == ActiveToolUI::Sculpt {
                         painter.circle_stroke(p,radius,egui::Stroke::new(1.8,
                             egui::Color32::from_rgb(247,141,197)));
                         painter.circle_filled(p,2.5,egui::Color32::from_rgb(247,141,197));
@@ -12627,59 +12137,11 @@ impl eframe::App for StickApp {
                         painter.circle_stroke(p,radius,egui::Stroke::new(2.0,color));
                         painter.circle_filled(p,2.5,color);
                     } else {
-                        match self.active_krita_brush {
-                            KritaBrushPreset::ChiselMarker if self.active_tool_ui == ActiveToolUI::Brush => {
-                                painter.rect_stroke(egui::Rect::from_center_size(p,
-                                    egui::vec2(radius * 2.0, radius * 1.2)), 0.0,
-                                    egui::Stroke::new(1.8, egui::Color32::from_rgb(255, 165, 67)));
-                            }
-                            KritaBrushPreset::SoftAirbrush if self.active_tool_ui == ActiveToolUI::Brush => {
-                                painter.circle_filled(p, radius,
-                                    egui::Color32::from_rgba_unmultiplied(182, 134, 255, 40));
-                                painter.circle_stroke(p, radius,
-                                    egui::Stroke::new(1.4, egui::Color32::from_rgb(195, 144, 255)));
-                            }
-                            KritaBrushPreset::Watercolor if self.active_tool_ui == ActiveToolUI::Brush => {
-                                painter.circle_stroke(p, radius,
-                                    egui::Stroke::new(1.5, egui::Color32::from_rgb(70, 230, 198)));
-                                painter.circle_filled(p, 2.5, egui::Color32::from_rgb(70, 230, 198));
-                            }
-                            KritaBrushPreset::SketchPencil if self.active_tool_ui == ActiveToolUI::Brush => {
-                                painter.circle_stroke(p, radius,
-                                    egui::Stroke::new(1.2, egui::Color32::from_rgb(240, 202, 75)));
-                                painter.line_segment([p + egui::vec2(-5.0, -5.0),
-                                    p + egui::vec2(5.0, 5.0)],
-                                    egui::Stroke::new(1.2, egui::Color32::from_rgb(240, 202, 75)));
-                            }
-                            KritaBrushPreset::GraphitePencil if self.active_tool_ui == ActiveToolUI::Brush => {
-                                let graphite=egui::Color32::from_rgb(176,183,191);
-                                painter.circle_stroke(p,radius,egui::Stroke::new(1.2,graphite));
-                                painter.circle_filled(p,2.0,egui::Color32::from_gray(72));
-                                for offset in [-3.0_f32,3.0] {
-                                    painter.line_segment([
-                                        p+egui::vec2(-4.0,offset),
-                                        p+egui::vec2(4.0,offset*0.4)
-                                    ],egui::Stroke::new(0.8,graphite));
-                                }
-                            }
-                            KritaBrushPreset::SketchBrush if self.active_tool_ui == ActiveToolUI::Brush => {
-                                let sketch=egui::Color32::from_rgb(239,170,92);
-                                painter.circle_stroke(p,radius,egui::Stroke::new(1.3,sketch));
-                                for offset in [-3.0_f32,0.0,3.0] {
-                                    painter.line_segment([
-                                        p+egui::vec2(-5.0,offset),
-                                        p+egui::vec2(5.0,offset*0.35)
-                                    ],egui::Stroke::new(0.9,sketch));
-                                }
-                            }
-                            _ => {
                                 painter.circle_stroke(p, radius + 1.0,
                                     egui::Stroke::new(2.0, egui::Color32::WHITE));
                                 painter.circle_stroke(p, radius,
                                     egui::Stroke::new(1.3, egui::Color32::BLACK));
                                 painter.circle_filled(p, 1.7, egui::Color32::BLACK);
-                            }
-                        }
                     }
                 }
             } else if show_tool_icon {
@@ -12690,8 +12152,7 @@ impl eframe::App for StickApp {
                     let rect=tool_cursor_rect_at_hotspot(
                         self.active_tool_ui,p,icon_size);
                     let tool_color = self.online_participants.iter()
-                        .find(|participant| self.online_session.is_some()
-                            && participant.name == self.user_profile.username)
+                        .find(|p|self.online_session.as_ref().is_some_and(|s|p.id==s.member_id()))
                         .map(|p| egui::Color32::from_rgb(p.color[0],p.color[1],p.color[2]))
                         .unwrap_or_else(|| get_tool_ui_color(self.active_tool_ui));
                     if self.config.icon_cursor_ring {
@@ -12775,6 +12236,7 @@ impl eframe::App for StickApp {
                     &draft,&self.pending_brush_name,self.pending_brush_icon_path.as_deref())
                 {
                     Ok(meta) => {
+                        self.motion.active=false;
                         self.active_custom_brush=Some(meta.id.clone());
                         self.active_krita_brush=KritaBrushPreset::GPenInk;
                         self.brush_size=meta.default_size.clamp(1.0,120.0);
@@ -12809,7 +12271,14 @@ impl eframe::App for StickApp {
         // Relay all document mutations after each UI frame, including erasing,
         // layer operations, frame/keyframe changes, fills, text and transform.
         if let Some(session) = &self.online_session {
-            if let Err(err) = session.sync_local_changes(&self.project) {
+            if let Some(document)=session.viewer_restore(&self.project) {
+                self.project=document;
+                self.current_stroke=None;
+                self.undo_stack.clear();
+                self.redo_stack.clear();
+                self.refresh_online_timeline();
+                self.status_message=tr(lang,"Drawing disabled by host","المضيف أوقف الرسم لحسابك");
+            } else if let Err(err) = session.sync_local_changes(&self.project) {
                 self.online_message = format!("Online sync: {err}");
                 self.status_message = self.online_message.clone();
             }
@@ -13227,6 +12696,22 @@ mod tool_discovery_tests {
     }
 
     #[test]
+    fn wiggle_settings_are_captured_at_pen_down() {
+        let mut app=StickApp::new(&egui::Context::default());
+        app.config.sound_effects_enabled=false;
+        app.activate_wiggle();
+        let id=app.motion.descriptor();
+        app.append_freehand_sample(egui::pos2(10.,10.),None,1.,0.);
+        app.motion.rate=4.;
+        app.motion.percent=10;
+        let first=app.current_stroke.take().unwrap();
+        assert_eq!(first.brush_texture_id,Some(id));
+        assert!(!first.is_vector);
+        app.append_freehand_sample(egui::pos2(80.,30.),None,1.,0.);
+        assert_ne!(first.brush_texture_id,app.current_stroke.take().unwrap().brush_texture_id);
+    }
+
+    #[test]
     fn perspective_layer_is_unique_and_lockable_without_selecting_it() {
         let mut app=StickApp::new(&egui::Context::default());
         app.config.sound_effects_enabled=false;
@@ -13242,6 +12727,16 @@ mod tool_discovery_tests {
         app.set_perspective_visible(false);
         assert!(!app.perspective_visible());
         assert!(app.project.layers[idx].locked);
+        let active=app.active_layer_idx;
+        let before=app.project.clone();
+        app.remove_perspective(idx);
+        assert_eq!(app.perspective_layer_index(),None);
+        assert_eq!(app.project.layers.len()+1,before.layers.len());
+        assert_eq!(app.active_layer_idx,active);
+        app.undo();
+        assert!(app.project==before);
+        app.redo();
+        assert!(app.perspective_layer_index().is_none());
     }
 
     #[test]

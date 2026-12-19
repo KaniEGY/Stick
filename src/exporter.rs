@@ -257,6 +257,8 @@ fn render_layer_contents(
     }
 
     for s in &fd.strokes {
+            let animated=crate::wiggle::at(s,crate::wiggle::frame_time(frame_idx,project.fps));
+            let s=animated.as_ref().unwrap_or(s);
         if layer.effect == crate::project::LayerEffectPreset::None {
             draw_skia_stroke(layer_pixmap, s, Transform::identity());
         } else {
@@ -286,6 +288,8 @@ fn render_layer_contents(
                 .post_rotate(inst.rotation_deg)
                 .post_translate(inst.x + inst.anchor_offset_x, inst.y + inst.anchor_offset_y);
             for s in sym_strokes {
+            let animated=crate::wiggle::at(s,crate::wiggle::frame_time(frame_idx,project.fps));
+            let s=animated.as_ref().unwrap_or(s);
                 if layer.effect == crate::project::LayerEffectPreset::None {
                     draw_skia_stroke(layer_pixmap, s, ts);
                 } else {
@@ -632,7 +636,7 @@ pub fn export_lottie_json(project: &AniProject, out_path: &Path) -> Result<(), S
         let fd = project.evaluate_layer_at_frame(layer, 1);
         let mut shapes = Vec::new();
         for s in &fd.strokes {
-            if crate::raster_patch::is_patch(s) {
+            if crate::raster_patch::is_patch(s) || crate::wiggle::active(s) {
                 return Err("This basic Lottie exporter does not support raster artwork. Use PNG or video export.".into());
             }
             if s.points.len() < 2 {
@@ -709,9 +713,9 @@ pub fn export_lottie_json(project: &AniProject, out_path: &Path) -> Result<(), S
 // with motion/shape tweens or nested animated symbols: render each frame.
 fn export_frame_runs(project: &AniProject) -> Vec<(usize, usize)> {
     let total = project.total_frames.max(1);
-    let dynamic = project.library_symbols.values().any(|s| !s.nested_keyframes.is_empty())
+    let dynamic = project.library_symbols.values().any(|s| !s.nested_keyframes.is_empty() || s.strokes.iter().any(crate::wiggle::active))
         || project.layers.iter().filter(|l| l.visible && !l.is_guide).any(|l| {
-            l.keyframes.values().any(|f| f.motion_tween || f.tween_mode != crate::project::TweenMode::None)
+            l.keyframes.values().any(|f| f.motion_tween || f.tween_mode != crate::project::TweenMode::None || f.strokes.iter().any(crate::wiggle::active))
         });
     if dynamic {
         return (1..=total).map(|frame| (frame, 1)).collect();
@@ -973,6 +977,34 @@ mod layer_opacity_tests {
             tip_shape: BrushTipShape::Round,
             });
         project
+    }
+
+    #[test]
+    fn wiggle_speed_is_per_stroke_and_held_raster_frames_move() {
+        let mut project=project_with_solid_dab(1.);
+        project.total_frames=12;
+        let mut settings=crate::wiggle::Motion{rate:1.,percent:10,..Default::default()};
+        let strokes=&mut project.layers[0].keyframes.get_mut(&1).unwrap().strokes;
+        strokes[0].points=vec![StrokePoint{x:3.,y:24.,pressure:1.},StrokePoint{x:45.,y:24.,pressure:1.}];
+        strokes[0].brush_texture_id=Some(settings.descriptor());
+        let old=strokes[0].clone();
+        let first=crate::wiggle::at(&old,0.25).unwrap();
+        settings.rate=3.;
+        settings.percent=1;
+        let mut new=old.clone();
+        new.brush_texture_id=Some(settings.descriptor());
+        assert_ne!(first,crate::wiggle::at(&new,0.25).unwrap());
+        assert_eq!(first,crate::wiggle::at(&strokes[0],0.25).unwrap());
+        assert!(first.points.len()>10);
+        assert!(first.points.iter().all(|p|(p.y-24.).abs()<=4.201));
+        strokes.push(new);
+        let loaded:AniProject=serde_json::from_slice(&serde_json::to_vec(&project).unwrap()).unwrap();
+        assert_eq!(loaded,project);
+        assert_eq!(export_frame_runs(&loaded).len(),12);
+        let pixels=|frame|render_frame_pixmap(&loaded,frame,true,[0;4]).data().to_vec();
+        assert_ne!(pixels(1),pixels(7));
+        assert_eq!(pixels(1),pixels(1));
+        assert_eq!(loaded.layers[0].keyframes[&1].strokes[0],old);
     }
 
     fn center_alpha(project: &AniProject) -> u8 {

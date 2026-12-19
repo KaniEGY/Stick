@@ -1,27 +1,33 @@
-# Stick 4.3.0 — Timeline & workspace
+# Stick 4.4.0 — Wiggle & shared studios
 
 ## العربية (المصري)
 
 ### إيه الجديد؟
-- القائمة الرئيسية بتجمع الرسم والأنيميشن والأونلاين وفتح المشاريع في شاشة واحدة. الأزرار بتترتب حسب عرض النافذة، وأيقونات الأدوات بتعرض الاختصارات المتاحة.
-- شريط التايم لاين فيه تشغيل وتوقّف وتنقّل بين المفاتيح وتراجع وإعادة. الخط الأزرق بيحدد نهاية المشروع والخانات الأغمق بعده للمعاينة.
-- استخدم «تحديث البرنامج» من الرئيسية أو من جوّه المشروع. احفظ شغلك قبل التحديث.
+
+- اسحب طرف شريط الأدوات للشمال لحد ما تفضل الأيقونات وحروف الاختصارات بس. حرّك الماوس فوق الأداة عشان تشوف اسمها.
+- جرّب «متحرّكة» من مكتبة الفرش. كل خط بيحتفظ بسرعته ومدى حركته من ١٪ لحد ١٠٪ من أكبر بُعد له. تقدر تثبّت المعاينة مؤقتًا وتمدّ المشهد لثانيتين من إعدادات الفرشة.
+- جهاز صاحب الغرفة هو السيرفر. عند المغادرة العادية، أقدم ضيف متصل بيستلم الغرفة. المضيف يقدر يغيّر اسم الضيف في الغرفة ويوقف رسمه أو يسمح له تاني.
+- تقدر تخفي صورة حسابك قبل الدخول. دعوة الإنترنت بتحتاج ٤ حروف أو أرقام على الأقل. ابعت كلمة السر بشكل منفصل. اتصال الإنترنت بيستخدم خوادم ربط خارجية.
+- كل المشاركين محتاجين نفس إصدار الأونلاين. احفظ شغلك واختار «تحديث البرنامج» من الرئيسية.
 
 ### المشاكل اللي اتصلحت
-- أرقام الفريمات والمؤشر بقت في نص الخانات، حتى مع تغيير التكبير أو وجود أسماء ليرات طويلة. الصوت والصور والفيديو بيبدأوا من نفس المسطرة.
-- زر الحذف وF4 بيشيلوا الفريمات المحددة من غير ما يرجعوا المفتاح المحذوف. في مشروع بلير واحد من غير صوت المدة بتقصر، وبيفضل فريم واحد فاضي لو حذفت الكل.
-- مع أكتر من لير أو مع صوت، الحذف بيحافظ على توقيت باقي المسارات. عشان تشيل زمن فريم من كل المسارات، افتح الأقفال واضغط كليك يمين واختار «حذف الزمن ده من كل الليرات والصوت».
-- بعد تحديد خانات التايم لاين تقدر تستخدم Delete. Ctrl+Z بيرجّع المجموعة كلها مرة واحدة وCtrl+Y بيعيد الحذف.
+
+- تقدر تحذف طبقة المنظور من علامة الحذف أو من قائمة الشبكة وترجّعها بالتراجع.
+- مؤشر الفرشة بقى نقطة بيضا بحافة سودا. حدّثنا أيقونة البرنامج مع الحفاظ على ألوانها ورتّبنا السطور العربية في الدليل وشاشات الغرف.
+- بعد نقل الاستضافة، المشاركين بيرجعوا بنفس ترتيب الدخول وصلاحيات الرسم. انسخ دعوة جديدة للضيوف الجدد. انقطاع الكهرباء أو الاتصال المفاجئ ممكن ينهي الجلسة.
 
 ## English (US)
 
 ### What's new
-- A responsive home screen brings drawing, animation, online rooms and project shortcuts together. Updated icons, tool keycaps and timeline controls include undo and redo.
-- A blue line marks the end of the document. Dimmed cells beyond it are preview slots.
-- Save your work and use Check for updates from Home or the editor.
+
+- Drag the tools divider left to keep icons and shortcut letters. Hover to see the full tool name.
+- Wiggle is a raster brush with independent speed and travel per stroke. Freeze the canvas preview or extend a single-frame scene to two seconds for export.
+- Your computer hosts the room. On normal departure, hosting passes to the earliest remaining guest. Rename guests in the room or grant and revoke drawing access.
+- Photos appear as small artist thumbnails unless hidden before joining. Internet rooms use external relays. Passwords require at least four characters. Share them separately.
+- Everyone needs the new room protocol. Save your work and use Check for updates from Home.
 
 ### Bugs fixed
-- Frame numbers and the playhead align with cel centers across zoom levels. Long layer and media names no longer shift individual tracks.
-- Delete or F4 removes selected cels without recreating a deleted key from its hold. On a single layer without audio this shortens the document down to one editable frame.
-- With multiple layers or audio, local deletion preserves the other tracks. To cut one time column everywhere, unlock all layers and right-click the frame for Remove this time across all tracks.
-- Delete works on focused timeline cells. Undo and redo restore a whole batch in one step.
+
+- Delete a perspective layer from the dock, grid or timeline and restore it with Undo.
+- The brush pointer is a white dot with a dark outline. Updated artwork retains the original Stick palette. Guide paragraphs wrap before Arabic shaping.
+- Reconnecting guests keep their admission order and drawing rights. Share a fresh invitation after transfer. Abrupt disconnections can still end a room.
