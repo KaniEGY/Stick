@@ -1,27 +1,27 @@
-# Stick 4.2.0 — Brush library & internet rooms
+# Stick 4.3.0 — Timeline & workspace
 
 ## العربية (المصري)
 
 ### إيه الجديد؟
-- مكتبة الفرش فيها ١٦ فرشة للرسم والأنيميشن، مع معاينة للخط وبحث بالعربي والإنجليزي وقسم للفرش المستوردة.
-- افتح «ديناميكية الفرشة» لضبط تنعيم ضغط القلم وترقيق الطرفين عند رفع القلم أو الماوس. التغيير بيطبق على الخطوط الجديدة بس.
-- احفظ شغلك واختار «تحديث البرنامج» على الجهازين. من أونلاين اختار الرسم أو الأنيميشن، وبعدها إنشاء غرفة ودعوة إنترنت. حدد كلمة سر جديدة من ٨ حروف على الأقل.
-- انسخ دعوة الإنترنت من فوق اللوحة وابعت كلمة السر لوحدها. الضيف يفتح «انضمام لغرفة» ويلصق الدعوة. شارك مع ناس بتثق فيهم بس. الاتصال المشفّر بيستخدم Iroh وخوادم n0، والمشاركين ممكن يشوفوا عنوان IP بتاعك.
-- الغرفة بتقفل لما الهوست يخرج. الحد ٨ ميبيبايت لبيانات المشروع في الرسالة الواحدة. ملفات الميديا والفرش الخارجية مش بتتنقل. الاتصال يعتمد على توفر الشبكة وخوادم الربط.
+- القائمة الرئيسية بتجمع الرسم والأنيميشن والأونلاين وفتح المشاريع في شاشة واحدة. الأزرار بتترتب حسب عرض النافذة، وأيقونات الأدوات بتعرض الاختصارات المتاحة.
+- شريط التايم لاين فيه تشغيل وتوقّف وتنقّل بين المفاتيح وتراجع وإعادة. الخط الأزرق بيحدد نهاية المشروع والخانات الأغمق بعده للمعاينة.
+- استخدم «تحديث البرنامج» من الرئيسية أو من جوّه المشروع. احفظ شغلك قبل التحديث.
 
 ### المشاكل اللي اتصلحت
-- قائمة الفرش في الأنيميشن كانت بتعرض ٣ فرش بس. دلوقتي بتعرض نفس اختيارات الرسم.
-- تقدر توصل للدعوة على الشاشات الصغيرة وتلغي الاتصال وهو شغال. استقبال ملفات المشاريع بيفحص الأبعاد وبيمنع إضافة مسارات ميديا محلية جديدة من جهاز تاني.
+- أرقام الفريمات والمؤشر بقت في نص الخانات، حتى مع تغيير التكبير أو وجود أسماء ليرات طويلة. الصوت والصور والفيديو بيبدأوا من نفس المسطرة.
+- زر الحذف وF4 بيشيلوا الفريمات المحددة من غير ما يرجعوا المفتاح المحذوف. في مشروع بلير واحد من غير صوت المدة بتقصر، وبيفضل فريم واحد فاضي لو حذفت الكل.
+- مع أكتر من لير أو مع صوت، الحذف بيحافظ على توقيت باقي المسارات. عشان تشيل زمن فريم من كل المسارات، افتح الأقفال واضغط كليك يمين واختار «حذف الزمن ده من كل الليرات والصوت».
+- بعد تحديد خانات التايم لاين تقدر تستخدم Delete. Ctrl+Z بيرجّع المجموعة كلها مرة واحدة وCtrl+Y بيعيد الحذف.
 
 ## English (US)
 
 ### What's new
-- Browse 16 drawing and animation brushes with stroke previews, Arabic and English search, categories and an imported brush section.
-- Open Brush dynamics to smooth pen pressure or taper both ends on release. Taper works with a mouse too. Existing artwork stays unchanged.
-- Save your work and use Check for updates on both devices. Choose Online, drawing or animation, Create Room and Internet invitation. Set a unique password of at least eight characters.
-- Copy the internet invite above the canvas and send the password separately. Guests paste the invite in Join Room. Use trusted peers only. Encrypted connections use Iroh and n0 relays. Peers may see your IP.
-- Internet rooms close when the host leaves. Snapshots must fit within 8 MiB per message. External media and custom brush files stay local. Availability depends on the network and relays.
+- A responsive home screen brings drawing, animation, online rooms and project shortcuts together. Updated icons, tool keycaps and timeline controls include undo and redo.
+- A blue line marks the end of the document. Dimmed cells beyond it are preview slots.
+- Save your work and use Check for updates from Home or the editor.
 
 ### Bugs fixed
-- Animation now exposes the full preset list in the sidebar and quick menu.
-- The lobby scrolls on smaller screens and supports cancellation. Incoming snapshots have dimension checks and remote edits cannot introduce new local media paths.
+- Frame numbers and the playhead align with cel centers across zoom levels. Long layer and media names no longer shift individual tracks.
+- Delete or F4 removes selected cels without recreating a deleted key from its hold. On a single layer without audio this shortens the document down to one editable frame.
+- With multiple layers or audio, local deletion preserves the other tracks. To cut one time column everywhere, unlock all layers and right-click the frame for Remove this time across all tracks.
+- Delete works on focused timeline cells. Undo and redo restore a whole batch in one step.

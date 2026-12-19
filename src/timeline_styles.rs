@@ -72,14 +72,14 @@ pub fn draw_header(
     timecodes: bool,
 ) {
     let muted = egui::Color32::from_rgb(119, 147, 171);
-    let major = frame == 1 || (frame - 1) % 5 == 0;
+    let major = frame == 1 || frame % 5 == 0;
     let bg = if current { egui::Color32::from_rgb(35, 112, 156) }
         else if in_loop { egui::Color32::from_rgb(37, 76, 68) }
         else { egui::Color32::from_rgb(26, 38, 49) };
     painter.rect_filled(rect, 0.0, bg);
     painter.line_segment(
-        [egui::pos2(rect.left(), rect.bottom() - if major { 9.0 } else { 5.0 }),
-         egui::pos2(rect.left(), rect.bottom())],
+        [egui::pos2(rect.center().x, rect.bottom() - if major { 6.0 } else { 3.0 }),
+         egui::pos2(rect.center().x, rect.bottom())],
         egui::Stroke::new(1.2, if current { egui::Color32::WHITE } else { muted }),
     );
     if major || current {
@@ -136,7 +136,7 @@ pub fn draw_cell(
         egui::Stroke::new(0.7, egui::Color32::from_rgb(52, 64, 76)),
     );
     if is_keyframe {
-        let center=egui::pos2(rect.left() + rect.width().min(17.0) * 0.5,rect.center().y);
+        let center=rect.center();
         let radius = if rect.width() >= 28.0 { 5.6 } else { 4.3 };
         if !draw_action_marker(painter, center, radius, marker, has_content) {
             let color=if has_content { egui::Color32::from_rgb(247, 194, 66) }

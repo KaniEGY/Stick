@@ -64,21 +64,54 @@ fn delete_time(project: &mut AniProject, frame: usize) {
     project.total_frames -= 1;
 }
 
-/// Remove a cel from just this layer, preserving the shared project duration.
-fn delete_layer_frame(project: &mut AniProject, index: usize, frame: usize) {
-    let last = project.total_frames;
-    let layer = &project.layers[index];
-    let continued = (frame < last && layer.keyframes.contains_key(&frame)
-        && !layer.keyframes.contains_key(&(frame + 1)))
-        .then(|| project.evaluate_layer_at_frame(layer, frame + 1));
-    let keys = &mut project.layers[index].keyframes;
-    *keys = std::mem::take(keys).into_iter()
-        .filter(|(key, _)| *key != frame)
-        .map(|(key, data)| (if key > frame { key - 1 } else { key }, data))
-        .collect();
-    if let Some(data) = continued { keys.insert(frame, data); }
-    keys.insert(last, FrameData { timeline_marker: FrameMarkerKind::Blank, ..Default::default() });
-    keys.entry(1).or_default();
+/// Only a single drawing track without audio owns the entire duration.
+/// Multi-track projects retain independent cel deletion (including the
+/// existing explicit deletion exception for locked drawing layers).
+pub fn owns_time(project:&AniProject) -> bool {
+    project.layers.len()==1 && project.audio_tracks.is_empty()
+}
+
+/// Validate all targets before mutation and rebuild each affected map once.
+/// A held cell is implicit. Re-evaluating its pose after removing an authored
+/// key would put that same drawing right back into the deleted slot.
+pub fn delete_cells(project:&mut AniProject, cells:&[crate::advanced_timeline::CelAddress])
+    -> Result<Vec<usize>, &'static str> {
+    let duration=project.total_frames;
+    let single=owns_time(project);
+    let mut groups=std::collections::BTreeMap::<usize,Vec<usize>>::new();
+    for cell in cells {
+        if !(1..=duration).contains(&cell.frame) {return Err("Frame is outside the timeline.");}
+        let layer=project.layers.get(cell.layer).ok_or("Layer is missing.")?;
+        if layer.is_perspective_guide() {return Err("Use the perspective guide controls.");}
+        groups.entry(cell.layer).or_default().push(cell.frame);
+    }
+    if groups.is_empty(){return Err("Select a frame first.");}
+    let mut removed_time=Vec::new();
+    for (index,mut removed) in groups {
+        removed.sort_unstable();
+        removed.dedup();
+        let remaining=duration-removed.len();
+        let shift=|key:usize| match removed.binary_search(&key) {
+            Ok(_)=>None,
+            Err(count)=>Some(key-count),
+        };
+        let keys=&mut project.layers[index].keyframes;
+        *keys=std::mem::take(keys).into_iter().filter_map(|(key,data)|{
+            // A media end sentinel can be one past the visible timeline.
+            if key>duration && (!single || remaining==0) {return Some((key,data));}
+            shift(key).map(|new_key|(new_key,data))
+        }).collect();
+        if single {
+            project.total_frames=remaining.max(1);
+            project.xp_credited_frames=project.xp_credited_frames.iter()
+                .filter_map(|&f|shift(f)).collect();
+            removed_time=removed;
+        } else if remaining>0 {
+            keys.insert(remaining+1, FrameData {timeline_marker:FrameMarkerKind::Blank,..Default::default()});
+        }
+        keys.entry(1).or_default();
+    }
+    Ok(removed_time)
 }
 
 /// Duplicate inserts after the selected cel. InsertEmpty inserts before it.
@@ -141,7 +174,7 @@ pub fn apply_frame_edit(
     let layer = project.layers.get(layer_index).ok_or("Layer is missing.")?;
     if layer.is_perspective_guide() {return Err("Use the perspective guide controls.");}
     if action == FrameAction::DeleteLayerFrame {
-        delete_layer_frame(project, layer_index, frame);
+        delete_cells(project,&[crate::advanced_timeline::CelAddress{layer:layer_index,frame}])?;
         return Ok(());
     }
     if action == FrameAction::DeleteFrame {
@@ -563,5 +596,92 @@ mod tests {
         assert_eq!(p.audio_tracks[0].start_frame, 3);
         assert_eq!(p.audio_tracks[0].end_frame, 6);
         assert_eq!(p.xp_credited_frames, vec![1, 6]);
+    }
+
+    #[test]
+    fn removing_a_key_does_not_recreate_it_from_the_following_hold() {
+        let mut p=AniProject::default();
+        p.total_frames=8;
+        let keys=&mut p.layers[0].keyframes;
+        keys.get_mut(&1).unwrap().label="original".into();
+        keys.insert(3,FrameData{label:"remove".into(),..Default::default()});
+        keys.insert(7,FrameData{label:"future".into(),..Default::default()});
+        apply_frame_edit(&mut p,0,3,FrameAction::DeleteLayerFrame).unwrap();
+        assert_eq!(p.total_frames,7);
+        assert!(!p.layers[0].keyframes.contains_key(&3));
+        assert_eq!(p.evaluate_layer_at_frame(&p.layers[0],3).label,"original");
+        assert_eq!(p.layers[0].keyframes[&6].label,"future");
+    }
+
+    #[test]
+    fn delete_group_is_atomic_and_keeps_sound_and_other_layers_fixed() {
+        use crate::advanced_timeline::CelAddress;
+        let mut p=AniProject::default();
+        p.total_frames=8;
+        p.layers[0].keyframes.insert(7,FrameData{label:"later".into(),..Default::default()});
+        p.layers.push(p.layers[0].clone());
+        p.audio_tracks.push(serde_json::from_value(serde_json::json!({"start_frame":4,"end_frame":7})).unwrap());
+        let before=p.clone();
+        let cell=|frame|CelAddress{layer:0,frame};
+        assert!(delete_cells(&mut p,&[cell(2),cell(9)]).is_err());
+        assert_eq!(p,before);
+        assert!(delete_cells(&mut p,&[cell(2),cell(4),cell(2)]).unwrap().is_empty());
+        assert_eq!(p.layers[0].keyframes[&5].label,"later");
+        assert_eq!(p.layers[1],before.layers[1]);
+        assert_eq!(p.audio_tracks,before.audio_tracks);
+        assert_eq!(p.total_frames,8);
+    }
+
+    #[test]
+    fn delete_held_selection_and_restore_with_one_undo() {
+        use crate::advanced_timeline::CelAddress;
+        let mut app=crate::StickApp::new(&egui::Context::default());
+        app.config.sound_effects_enabled=false;
+        app.timeline_length=6;
+        app.project.total_frames=6;
+        app.current_frame=5;
+        app.loop_start_frame=3;
+        app.loop_end_frame=6;
+        app.project.xp_credited_frames=vec![1,2,4,6];
+        app.advanced_selected_cels=vec![CelAddress{layer:0,frame:2},CelAddress{layer:0,frame:5}];
+        let before=app.project.clone();
+        assert!(app.edit_timeline_frame(0,5,FrameAction::DeleteLayerFrame));
+        assert_eq!((app.timeline_length,app.current_frame,app.loop_start_frame,app.loop_end_frame),(4,2,2,4));
+        assert_eq!(app.project.xp_credited_frames,vec![1,3,4]);
+        assert_eq!(app.undo_stack.len(),1);
+        app.undo();
+        assert_eq!(app.project,before);
+        assert_eq!((app.current_frame,app.loop_start_frame,app.loop_end_frame),(5,3,6));
+        app.redo();
+        assert_eq!(app.timeline_length,4);
+    }
+
+    #[test]
+    fn delete_only_frame_resets_art_and_keeps_one_editable_frame() {
+        let mut p=AniProject::default();
+        p.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(dab());
+        apply_frame_edit(&mut p,0,1,FrameAction::DeleteLayerFrame).unwrap();
+        assert_eq!(p.total_frames,1);
+        assert_eq!(p.layers[0].keyframes[&1],FrameData::default());
+    }
+
+    #[test]
+    fn extend_then_toolbar_delete_returns_to_the_authored_timeline() {
+        let mut app=crate::StickApp::new(&egui::Context::default());
+        app.config.sound_effects_enabled=false;
+        app.timeline_length=5;
+        app.project.total_frames=5;
+        app.current_frame=2;
+        app.project.layers[0].keyframes.insert(3,FrameData{label:"next".into(),..Default::default()});
+        let before=app.project.clone();
+        assert!(app.extend_current_frame());
+        let extended=app.project.clone();
+        app.remove_current_frames();
+        assert_eq!(app.project,before);
+        assert_eq!(app.timeline_length,5);
+        app.undo();
+        assert_eq!(app.project,extended);
+        app.redo();
+        assert_eq!(app.project,before);
     }
 }

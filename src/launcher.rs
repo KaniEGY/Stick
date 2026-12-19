@@ -1,0 +1,133 @@
+use crate::{egui, fix_ar, launcher_app_icon_texture, tr, AppLang, OnlinePage, SfxType, StickApp, WorkspaceMode};
+use crate::studio_ui::{control, mode_card, Icon, LILAC, MINT, ROSE, SKY};
+use egui::{vec2, Color32 as C, RichText};
+use std::path::{Path,PathBuf};
+
+impl StickApp {
+    fn open_from_home(&mut self, path:PathBuf) {
+        // Home can also be reached with a document already in progress.
+        if self.has_unsaved_changes {
+            if let Err(reason)=crate::persistence::atomic_save::write_recovery_snapshot(
+                &self.project,"before_open_project") {
+                self.project_notice_title="Stick".into();
+                self.project_notice_body=reason.to_string();
+                self.show_project_notice=true;
+                return;
+            }
+        }
+        self.open_project_at_path(path);
+    }
+
+    pub(crate) fn home(&mut self,ctx:&egui::Context) {
+        let lang=self.config.lang;
+        let rtl=lang==AppLang::Arabic;
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(C::from_rgb(15,19,29)))
+            .show(ctx,|ui|{
+            egui::ScrollArea::vertical().id_salt("stick_home").auto_shrink([false,false]).show(ui,|ui|{
+                let width=(ui.available_width()-36.).clamp(220.,900.);
+                let compact=width<670.;
+                let top=((ui.available_height()-520.)*0.29).clamp(20.,110.);
+                ui.add_space(top);
+                ui.horizontal_top(|ui|{
+                    ui.spacing_mut().item_spacing.x=0.;
+                    ui.add_space(((ui.available_width()-width)*0.5).max(0.));
+                    ui.vertical(|ui|{
+                        ui.set_width(width);
+                        ui.spacing_mut().item_spacing=vec2(10.,10.);
+                        ui.horizontal_wrapped(|ui|{
+                            let logo=launcher_app_icon_texture(ctx);
+                            ui.image((logo.id(),vec2(46.,46.)));
+                            ui.label(RichText::new("Stick").size(32.).strong().color(C::WHITE));
+                            if width>450. {ui.monospace(&self.installed_version);}
+                            let open=tr(lang,"Open project","فتح مشروع");
+                            let reserve=ui.painter().layout_no_wrap(open.clone(),egui::FontId::proportional(12.5),SKY).size().x+41.;
+                            ui.add_space((ui.available_width()-reserve-ui.spacing().item_spacing.x).max(0.));
+                            if control(ui,Icon::Open,&open,SKY,true,true).clicked() {
+                                if let Some(path)=rfd::FileDialog::new().add_filter("Stick",&["stick","ah2d"]).pick_file(){
+                                    self.open_from_home(path);
+                                }
+                            }
+                        });
+                        ui.separator();
+                        ui.add_space(5.);
+                        ui.label(RichText::new(tr(lang,"What are you here to do?","انت داخل تعمل ايه ؟"))
+                            .size(21.).strong().color(C::from_rgb(228,235,250)));
+                        let mut modes=[
+                            (Icon::Draw,tr(lang,"Drawing","رسم"),tr(lang,"Brushes, color and layers","فرش وألوان وليرات"),SKY),
+                            (Icon::Animate,tr(lang,"Animation","أنيميشن"),tr(lang,"Frames, timing and sound","فريمات وتوقيت وصوت"),LILAC),
+                            (Icon::Online,tr(lang,"Online","أونلاين"),tr(lang,"Create or join a room","أنشئ غرفة أو ادخل بدعوة"),MINT),
+                        ];
+                        if rtl && !compact {modes.reverse();}
+                        let draw_cards=|ui:&mut egui::Ui|{
+                            let w=if compact {width}else{(width-20.)/3.};
+                            for (kind,title,detail,accent) in modes {
+                                if mode_card(ui,w,compact,kind,&title,&detail,accent,rtl).clicked(){
+                                    self.play_sfx(SfxType::UiClick);
+                                    self.workspace_mode=match kind {
+                                        Icon::Draw=>WorkspaceMode::DrawingOnly,
+                                        Icon::Animate=>WorkspaceMode::AnimationStudio,
+                                        _=>{
+                                            self.online_enabled=true;
+                                            self.online_page=OnlinePage::ChooseMode;
+                                            self.online_message.clear();
+                                            WorkspaceMode::OnlineLobby
+                                        }
+                                    };
+                                }
+                            }
+                        };
+                        if compact {ui.vertical(draw_cards);}else{ui.horizontal(draw_cards);}
+                        ui.add_space(3.);
+                        ui.horizontal_wrapped(|ui|{
+                            if control(ui,Icon::Update,&tr(lang,"Check for Updates","تحديث البرنامج"),SKY,true,false).clicked(){
+                                self.check_for_updates(ctx.clone());
+                            }
+                            if control(ui,Icon::Help,&tr(lang,"Feature guide","دليل المميزات"),LILAC,true,false).clicked(){
+                                self.show_features_guide=true;
+                            }
+                            if control(ui,Icon::Chat,&tr(lang,"Report a bug or suggest a feature","بلّغ عن مشكلة أو اقترح ميزة"),MINT,true,false).clicked(){
+                                self.show_feedback_dialog=true;
+                            }
+                            if control(ui,Icon::Heart,&tr(lang,"Supporters","المتبرعين"),ROSE,true,false).clicked(){
+                                self.show_support_dialog=true;
+                            }
+                        });
+                        if !self.config.recent_projects.is_empty() {
+                            ui.add_space(10.);
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui|{
+                                ui.heading(tr(lang,"Recent projects","مشاريعك الأخيرة"));
+                                if ui.small_button(tr(lang,"Clear list","مسح القائمة")).clicked(){
+                                    self.config.recent_projects.clear();
+                                    self.config.save();
+                                }
+                            });
+                            for recent in self.config.recent_projects.clone().iter().take(8) {
+                                let path=Path::new(recent);
+                                let filename=path.file_name().and_then(|f|f.to_str()).unwrap_or(recent);
+                                let row=egui::Button::new(RichText::new(fix_ar(filename)).size(14.))
+                                    .min_size(vec2(width,37.)).truncate().rounding(8.);
+                                if ui.add(row).on_hover_text(recent.as_str()).clicked() {
+                                    self.open_from_home(path.to_owned());
+                                }
+                            }
+                        }
+                        ui.add_space(24.);
+                    });
+                });
+            });
+        });
+    }
+
+    pub(crate) fn project_notice(&mut self,ctx:&egui::Context) {
+        if self.show_project_notice {
+            egui::Window::new(fix_ar(&self.project_notice_title))
+                .collapsible(false).resizable(false).default_width(470.)
+                .anchor(egui::Align2::CENTER_CENTER, [0.,0.]).show(ctx,|ui|{
+                    ui.label(fix_ar(&self.project_notice_body));
+                    ui.add_space(10.);
+                    if ui.button(tr(self.config.lang,"OK","حسناً")).clicked() {self.show_project_notice=false;}
+                });
+        }
+    }
+}

@@ -177,22 +177,22 @@ pub fn render_ruler_cell(
     painter: &egui::Painter, rect: egui::Rect, frame: usize, fps: u32,
     current: bool, show_timecodes: bool,
 ) {
-    let major = frame == 1 || (frame-1) % 5 == 0;
+    let major = frame == 1 || frame % 5 == 0;
     painter.rect_filled(rect, 0.0,
         if current { egui::Color32::from_rgb(81, 57, 29) }
         else { egui::Color32::from_rgb(36, 40, 49) });
     painter.line_segment(
-        [egui::pos2(rect.left(),rect.bottom()-if major {12.} else {6.}),
-         egui::pos2(rect.left(),rect.bottom())],
+        [egui::pos2(rect.center().x,rect.bottom()-if major {6.} else {3.}),
+         egui::pos2(rect.center().x,rect.bottom())],
         egui::Stroke::new(1.,egui::Color32::from_gray(if major {205} else {96})));
     if major || current {
         let index=frame.saturating_sub(1);
-        let caption=if show_timecodes {
+        let caption=if show_timecodes && rect.width()>=54.0 {
             let fps=fps.max(1) as usize;
             format!("{:02}:{:02}:{:02}",index/(fps*60),index/fps%60,index%fps)
         } else {format!("{frame}")};
-        painter.text(rect.center_top()+egui::vec2(0.0,8.0),
-            egui::Align2::CENTER_TOP,caption,egui::FontId::monospace(9.),
+        painter.text(rect.center()+egui::vec2(0.0,-3.0),
+            egui::Align2::CENTER_CENTER,caption,egui::FontId::monospace(10.5),
             if current {egui::Color32::from_rgb(255,220,117)}
             else {egui::Color32::from_gray(201)});
     }

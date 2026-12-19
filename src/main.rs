@@ -29,6 +29,9 @@ mod timeline_styles;
 mod advanced_timeline;
 mod profile;
 mod project;
+mod launcher;
+mod app_mark;
+mod studio_ui;
 mod brush_dynamics;
 mod brush_library;
 mod internet;
@@ -1191,23 +1194,7 @@ fn is_hold_shortcut_active(i: &egui::InputState, key_name: &str) -> bool {
 
 fn generate_stick_window_icon() -> egui::IconData {
     let size = 64u32;
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    for y in 0..size {
-        for x in 0..size {
-            let idx = ((y * size + x) * 4) as usize;
-            let fx = x as f32 - 32.0;
-            let fy = y as f32 - 32.0;
-            let u = (fx + fy) * std::f32::consts::FRAC_1_SQRT_2;
-            let v = (-fx + fy) * std::f32::consts::FRAC_1_SQRT_2;
-            if u.abs() <= 26.0 && v.abs() <= 5.0 {
-                if u.abs() >= 24.4 || v.abs() >= 3.4 {
-                    rgba[idx..idx + 4].copy_from_slice(&[15, 15, 18, 255]);
-                } else {
-                    rgba[idx..idx + 4].copy_from_slice(&[255, 215, 25, 255]);
-                }
-            }
-        }
-    }
+    let rgba=app_mark::pixels(size);
     egui::IconData { rgba, width: size, height: size }
 }
 fn launcher_app_icon_texture(ctx: &egui::Context) -> egui::TextureHandle {
@@ -1341,7 +1328,7 @@ fn apply_user_theme(ctx: &egui::Context, config: &AppConfig) {
     };
     style.spacing.item_spacing=item;
     style.spacing.button_padding=pad;
-    style.interaction.tooltip_delay = 2.0;
+    studio_ui::chrome(&mut style);
     if config.ui_style_preset == 7 {
         let cyan=egui::Color32::from_rgb(0,216,255);
         let deep=egui::Color32::from_rgb(3,13,26);
@@ -1372,6 +1359,7 @@ fn apply_stick_theme(ctx: &egui::Context) {
     style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(64, 66, 75);
     style.spacing.item_spacing = egui::vec2(5.0, 5.0);
     style.spacing.button_padding = egui::vec2(7.0, 4.0);
+    studio_ui::chrome(&mut style);
     ctx.set_style(style);
 }
 
@@ -1408,21 +1396,6 @@ fn draw_red_heart_icon(painter: &egui::Painter, rect: egui::Rect, hovered: bool)
     painter.add(egui::Shape::convex_polygon(pts, red, egui::Stroke::NONE));
 }
 
-fn draw_undo_redo_arrow(painter: &egui::Painter, rect: egui::Rect, is_undo: bool, enabled: bool) {
-    let c = rect.center();
-    let base_col = if is_undo { egui::Color32::from_rgb(239, 68, 68) } else { egui::Color32::from_rgb(234, 179, 8) };
-    let col = if enabled { base_col } else { egui::Color32::from_gray(95) };
-    let stroke = egui::Stroke::new(2.3, col);
-    if is_undo {
-        painter.line_segment([c + egui::vec2(-6.0, 0.0), c + egui::vec2(6.0, 0.0)], stroke);
-        painter.line_segment([c + egui::vec2(-6.0, 0.0), c + egui::vec2(-1.0, -5.0)], stroke);
-        painter.line_segment([c + egui::vec2(-6.0, 0.0), c + egui::vec2(-1.0, 5.0)], stroke);
-    } else {
-        painter.line_segment([c + egui::vec2(-6.0, 0.0), c + egui::vec2(6.0, 0.0)], stroke);
-        painter.line_segment([c + egui::vec2(6.0, 0.0), c + egui::vec2(1.0, -5.0)], stroke);
-        painter.line_segment([c + egui::vec2(6.0, 0.0), c + egui::vec2(1.0, 5.0)], stroke);
-    }
-}
 
 fn draw_home_icon(painter: &egui::Painter, rect: egui::Rect, hovered: bool) {
     let c = rect.center();
@@ -1642,31 +1615,11 @@ fn draw_tool_ui_icon(painter: &egui::Painter, rect: egui::Rect, tool: ActiveTool
             painter.line_segment([p(7.,-7.),p(-7.,7.)],egui::Stroke::new(1.5,primary));
             painter.circle_stroke(c,5.5,egui::Stroke::new(1.2,pale));
         }
-        ActiveToolUI::VectorPen => {
-            painter.add(egui::Shape::convex_polygon(
-                vec![p(0.,-11.),p(8.,0.),p(3.5,9.),p(-3.5,9.),p(-8.,0.)],
-                primary,egui::Stroke::new(1.0,deep)));
-            painter.line_segment([p(0.,-9.),p(0.,-1.)],egui::Stroke::new(1.5,pale));
-            painter.circle_filled(p(0.,0.5),2.4,pale);
-            painter.rect_filled(egui::Rect::from_min_max(p(-5.,10.),p(5.,12.)),0.,deep);
-        }
-        ActiveToolUI::Brush => {
-            painter.line_segment([p(-3.,4.),p(8.,-9.)],egui::Stroke::new(5.,primary));
-            painter.line_segment([p(1.,-1.),p(7.,-8.)],egui::Stroke::new(1.4,pale));
-            painter.add(egui::Shape::convex_polygon(
-                vec![p(-4.,3.),p(-10.,7.),p(-10.,10.),p(-3.,9.),p(-1.,6.)],
-                egui::Color32::from_rgb(217,72,56),egui::Stroke::NONE));
-            painter.circle_filled(p(-8.,8.),1.4,primary);
-        }
+        ActiveToolUI::VectorPen => studio_ui::icon(painter,c,rect.width()*0.9,studio_ui::Icon::Nib,primary),
+        ActiveToolUI::Brush => studio_ui::icon(painter,c,rect.width()*0.9,studio_ui::Icon::Draw,primary),
         ActiveToolUI::EraserRed | ActiveToolUI::EraserGreen => {
-            let top=egui::Color32::from_rgb(250,204,52);
-            painter.add(egui::Shape::convex_polygon(
-                vec![p(-9.,3.),p(1.,-10.),p(9.,-3.),p(-1.,10.)],
-                top,egui::Stroke::new(0.7,pale)));
-            painter.add(egui::Shape::convex_polygon(
-                vec![p(-9.,3.),p(-1.,10.),p(4.,3.),p(-4.,-4.)],
-                egui::Color32::from_rgb(190,197,211),egui::Stroke::NONE));
-            painter.line_segment([p(-8.,11.),p(9.,11.)],egui::Stroke::new(1.6,primary));
+            let tint=if tool==ActiveToolUI::EraserRed{studio_ui::ROSE}else{studio_ui::MINT};
+            studio_ui::icon(painter,c,rect.width()*0.9,studio_ui::Icon::Erase,tint);
         }
         ActiveToolUI::Bucket => {
             painter.add(egui::Shape::convex_polygon(
@@ -2107,6 +2060,7 @@ struct StickApp {
     shape_vector_outline: bool,
     shape_fill_enabled: bool,
     pending_delete_layer: Option<usize>,
+    timeline_delete_focus: bool,
     advanced_selected_cels: Vec<advanced_timeline::CelAddress>,
     timeline_cel_drag: Option<(advanced_timeline::CelAddress,egui::Pos2)>,
     perspective_drag: Option<u8>,
@@ -2342,6 +2296,7 @@ impl StickApp {
             shape_vector_outline: true,
             shape_fill_enabled: false,
             pending_delete_layer: None,
+            timeline_delete_focus: false,
             advanced_selected_cels: Vec::new(),
             timeline_cel_drag: None,
             perspective_drag: None,
@@ -3396,6 +3351,11 @@ impl StickApp {
     }
 
     fn restore_snapshot(&mut self, snap: HistorySnapshot) {
+        self.timeline_delete_focus=false;
+        if self.is_playing {self.is_playing=false;self.stop_audio_playback();}
+        self.stop_audio_scrub_preview();
+        self.timeline_cel_drag=None;
+        self.timeline_scrub_active=false;
         self.project = snap.project;
         self.canvas_width_edit = self.project.width;
         self.canvas_height_edit = self.project.height;
@@ -4852,26 +4812,39 @@ impl StickApp {
     }
 
     fn edit_timeline_frame(&mut self, layer: usize, frame: usize, action: timeline_ops::FrameAction) -> bool {
-        // Delete selected cells from right to left on each layer.
-        let address = advanced_timeline::CelAddress { layer, frame };
-        if action == timeline_ops::FrameAction::DeleteLayerFrame
-            && self.advanced_selected_cels.len() > 1
-            && self.advanced_selected_cels.contains(&address) {
-            let mut selected = self.advanced_selected_cels.clone();
-            selected.sort_unstable_by_key(|c| (c.layer, std::cmp::Reverse(c.frame)));
-            selected.dedup();
-            let mut next = self.project.clone();
-            for cell in selected {
-                if let Err(reason) = timeline_ops::apply_frame_edit(&mut next, cell.layer, cell.frame, action) {
-                    self.status_message = reason.to_owned();
-                    return false;
-                }
+        if action==timeline_ops::FrameAction::DeleteLayerFrame {
+            let address=advanced_timeline::CelAddress{layer,frame};
+            let targets=if self.advanced_selected_cels.contains(&address) {
+                self.advanced_selected_cels.as_slice()
+            } else {std::slice::from_ref(&address)};
+            let first=targets.iter().filter(|c|c.layer==layer).map(|c|c.frame).min().unwrap_or(frame);
+            let count=targets.len();
+            let snapshot=self.take_snapshot();
+            let removed=match timeline_ops::delete_cells(&mut self.project,targets) {
+                Ok(removed)=>removed,
+                Err(reason)=>{self.status_message=reason.into();return false;}
+            };
+            if snapshot.project==self.project {
+                self.status_message=tr(self.config.lang,"No more frames to remove here.","مفيش فريمات تانية تتحذف هنا.");
+                return false;
             }
-            self.save_undo_state();
-            self.project = next;
-            self.advanced_selected_cels.clear();
-            self.clear_cel_selection();
-            self.has_unsaved_changes = true;
+            self.push_undo_snapshot(snapshot);
+            self.timeline_length=self.project.total_frames;
+            self.current_frame=first.min(self.timeline_length);
+            self.active_layer_idx=layer;
+            if !removed.is_empty() {
+                let start=self.loop_start_frame;
+                let end=self.loop_end_frame;
+                self.loop_start_frame=start.saturating_sub(removed.partition_point(|&n|n<start)).clamp(1,self.timeline_length);
+                self.loop_end_frame=end.saturating_sub(removed.partition_point(|&n|n<=end)).clamp(self.loop_start_frame,self.timeline_length);
+            }
+            self.finish_frame_removal();
+            self.status_message=if removed.is_empty(){
+                tr(self.config.lang,"Deleted on selected layers only • Ctrl+Z to undo","تم الحذف من الليرات المحددة فقط • Ctrl+Z للتراجع")
+            } else {
+                tr(self.config.lang,&format!("Removed {count} • {} frames left • Ctrl+Z",self.timeline_length),
+                    &format!("اتحذف {count} • باقي {} فريم • Ctrl+Z للتراجع",self.timeline_length))
+            };
             return true;
         }
         let snapshot = self.take_snapshot();
@@ -4893,10 +4866,37 @@ impl StickApp {
             self.loop_start_frame = self.loop_start_frame.clamp(1, self.timeline_length);
             self.loop_end_frame = self.loop_end_frame.clamp(self.loop_start_frame, self.timeline_length);
         }
+        if matches!(action,timeline_ops::FrameAction::DeleteFrame|timeline_ops::FrameAction::DeleteKeyframe) {
+            self.finish_frame_removal();
+            return true;
+        }
         self.clear_cel_selection();
         self.advanced_selected_cels.clear();
         self.has_unsaved_changes = true;
         true
+    }
+
+    fn finish_frame_removal(&mut self) {
+        self.timeline_delete_focus=false;
+        if self.is_playing {self.is_playing=false;self.stop_audio_playback();}
+        self.stop_audio_scrub_preview();
+        self.timeline_cel_drag=None;
+        self.timeline_scrub_active=false;
+        self.advanced_selected_cels.clear();
+        self.clear_cel_selection();
+        self.selected_audio_idx=None;
+        self.layer_preview_cache.clear();
+        self.has_unsaved_changes=true;
+    }
+
+    fn remove_current_frames(&mut self) {
+        if self.current_frame>self.timeline_length {
+            self.status_message=tr(self.config.lang,"Preview slot • no frame to remove","خانة معاينة فاضية، مفيش فريم يتحذف");
+            return;
+        }
+        if self.edit_timeline_frame(self.active_layer_idx,self.current_frame,timeline_ops::FrameAction::DeleteLayerFrame) {
+            self.play_sfx(SfxType::EraserRub);
+        }
     }
 
     fn media_layer_is_import_only(layer: &Layer) -> bool {
@@ -5268,6 +5268,11 @@ impl StickApp {
                 Ok(outcome) => {
                     self.remember_recent_project(&p);
                     self.replace_document(outcome.project);
+                    if self.workspace_mode==WorkspaceMode::Launcher {
+                        self.workspace_mode=if self.timeline_length>1 || !self.project.audio_tracks.is_empty() {
+                            WorkspaceMode::AnimationStudio
+                        } else {WorkspaceMode::DrawingOnly};
+                    }
                     self.has_unsaved_changes = false;
                     self.play_sfx(SfxType::NewFrame);
 
@@ -6765,112 +6770,8 @@ impl eframe::App for StickApp {
         }
 
         if self.workspace_mode == WorkspaceMode::Launcher {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(90.0);
-                    let launcher_icon = launcher_app_icon_texture(ctx);
-                    ui.horizontal(|ui| {
-                        let content_width = 122.0;
-                        ui.add_space(((ui.available_width() - content_width) * 0.5).max(0.0));
-                        ui.heading(egui::RichText::new("Stick").size(36.0)
-                            .color(egui::Color32::from_rgb(255, 215, 25)));
-                        ui.add_space(6.0);
-                        ui.image((launcher_icon.id(), egui::vec2(38.0, 38.0)));
-                    });
-                    ui.add_space(12.0);
-                    if ui.add(egui::Button::new(egui::RichText::new(
-                        tr(lang,"!  Explore features & modes","!  اعرف مميزات البرنامج"))
-                        .size(17.0).strong().color(egui::Color32::BLACK))
-                        .fill(egui::Color32::from_rgb(255,202,74))
-                        .min_size(egui::vec2(285.0,40.0))).clicked() {
-                        self.show_features_guide=true;
-                    }
-                    ui.add_space(12.0);
-                    ui.label(egui::RichText::new(tr(lang, "What are you here to do?", "انت داخل تعمل ايه ؟")).size(24.0).color(egui::Color32::WHITE));
-                    ui.add_space(30.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space((ui.available_width() - 440.0).max(10.0) * 0.5);
-                        if ui.add(egui::Button::new(egui::RichText::new(tr(lang, "🎨 Drawing", "🎨 رسم")).size(22.0).color(egui::Color32::WHITE)).min_size(egui::vec2(205.0, 95.0)).fill(egui::Color32::from_rgb(249, 115, 22))).clicked() {
-                            self.play_sfx(SfxType::NewFrame);
-                            self.workspace_mode = WorkspaceMode::DrawingOnly;
-                        }
-                        ui.add_space(25.0);
-                        if ui.add(egui::Button::new(egui::RichText::new(tr(lang, "🎬 Animation", "🎬 أنيميشن")).size(22.0).color(egui::Color32::WHITE)).min_size(egui::vec2(205.0, 95.0)).fill(egui::Color32::from_rgb(0, 122, 204))).clicked() {
-                            self.play_sfx(SfxType::NewFrame);
-                            self.workspace_mode = WorkspaceMode::AnimationStudio;
-                        }
-                    });
-                    ui.add_space(16.0);
-                    if ui.add(egui::Button::new(egui::RichText::new(tr(lang, "ONLINE", "أونلاين")).size(22.0))
-                        .min_size(egui::vec2(440.0, 70.0)).fill(egui::Color32::from_rgb(24, 154, 127))).clicked() {
-                        self.online_enabled = true;
-                        self.online_page = OnlinePage::ChooseMode;
-                        self.online_message.clear();
-                        self.workspace_mode = WorkspaceMode::OnlineLobby;
-                        // Merely viewing the lobby must not probe the network.
-                        // Networking starts only after explicit opt-in.
-                    }
-                    ui.add_space(16.0);
-                    if ui.add(
-                        egui::Button::new(
-                            egui::RichText::new(format!("♥  {}", tr(lang, "Supporters", "المتبرعين")))
-                                .size(22.0)
-                                .strong()
-                                .color(egui::Color32::WHITE)
-                        )
-                        .min_size(egui::vec2(440.0, 70.0))
-                        .fill(egui::Color32::from_rgb(120, 74, 210))
-                    ).clicked() {
-                        self.play_sfx(SfxType::UiClick);
-                        self.show_support_dialog = true;
-                    }
-                });
-                ui.add_space(16.0);
-                let launcher_utility_size = egui::vec2(205.0, 30.0);
-                if ui.add(
-                    egui::Button::new(
-                        egui::RichText::new(format!("⟳  {}", tr(lang, "Check for Updates", "تحديث البرنامج")))
-                            .size(13.0)
-                    )
-                    .min_size(launcher_utility_size)
-                    .fill(egui::Color32::from_rgb(58, 60, 66))
-                ).clicked() {
-                    self.check_for_updates(ctx.clone());
-                }
-                ui.add_space(5.0);
-                if ui.add(
-                    egui::Button::new(
-                        egui::RichText::new(format!("💬  {}", tr(
-                            lang,
-                            "Report a bug or suggest a feature",
-                            "بلّغ عن مشكلة أو اقترح ميزة"
-                        )))
-                        .size(11.5)
-                    )
-                    .min_size(launcher_utility_size)
-                    .fill(egui::Color32::from_rgb(58, 60, 66))
-                ).clicked() {
-                    self.show_feedback_dialog = true;
-                }
-                if !self.config.recent_projects.is_empty() {
-                    ui.add_space(22.0);
-                    ui.separator();
-                    ui.heading(tr(lang, "Recent Projects", "مشاريعك الأخيرة"));
-                    for recent in self.config.recent_projects.clone().iter().take(8) {
-                        let filename = std::path::Path::new(recent)
-                            .file_name().and_then(|f| f.to_str())
-                            .unwrap_or(recent.as_str()).to_string();
-                        if ui.button(format!("📁 {}", filename))
-                            .on_hover_text(recent.clone()).clicked() {
-                            self.open_project_at_path(PathBuf::from(recent));
-                        }
-                    }
-                    if ui.small_button(tr(lang, "Clear Recent List", "امسح قائمة المشاريع الأخيرة")).clicked() {
-                        self.config.recent_projects.clear();
-                        self.config.save();
-                    }
-                }
-            });
+            self.home(ctx);
+            self.project_notice(ctx);
             // Show version notes on the first run after an update, even
             // before the user chooses Drawing or Animation workspace.
             let mut launcher_ack = false;
@@ -7092,6 +6993,7 @@ impl eframe::App for StickApp {
             || transient_system_overlay;
         if any_modal_open { typing_in_textbox = true; }
 
+        if pointer_pressed {self.timeline_delete_focus=false;}
         let old_selected_tool = self.active_tool_ui;
         if !typing_in_textbox {
             if ctrl_z { self.undo(); }
@@ -7106,12 +7008,7 @@ impl eframe::App for StickApp {
             if pan_left_nav { self.pan_offset.x -= 18.0; ctx.request_repaint(); }
 
             if self.workspace_mode == WorkspaceMode::AnimationStudio {
-                let f4_delete=ctx.input(|i|i.key_pressed(egui::Key::F4));
-                if f4_delete || sc_del_frame {
-                    if self.edit_timeline_frame(self.active_layer_idx, self.current_frame, timeline_ops::FrameAction::DeleteLayerFrame) {
-                        self.play_sfx(SfxType::EraserRub);
-                    }
-                }
+                if sc_del_frame {self.remove_current_frames();}
                 if sc_extend_frame && self.extend_current_frame() {
                     self.play_sfx(SfxType::NewFrame);
                 }
@@ -7155,7 +7052,7 @@ impl eframe::App for StickApp {
             if sc_smaller { self.adjust_active_sizable_tool_size(-2.0); }
             if sc_larger { self.adjust_active_sizable_tool_size(2.0); }
             if del_pressed && !(self.workspace_mode==WorkspaceMode::AnimationStudio && sc_del_frame) {
-                if self.workspace_mode==WorkspaceMode::AnimationStudio && self.advanced_selected_cels.len()>1 {
+                if self.workspace_mode==WorkspaceMode::AnimationStudio && self.timeline_delete_focus && self.advanced_selected_cels.len()>1 {
                     let cell=*self.advanced_selected_cels.last().unwrap();
                     let _=self.edit_timeline_frame(cell.layer,cell.frame,timeline_ops::FrameAction::DeleteLayerFrame);
                 } else if let Some(index)=self.selected_audio_idx {
@@ -7179,6 +7076,12 @@ impl eframe::App for StickApp {
                             self.has_unsaved_changes = true;
                         }
                     }
+                } else if self.workspace_mode==WorkspaceMode::AnimationStudio
+                    && self.timeline_delete_focus && self.advanced_selected_cels.as_slice()==[advanced_timeline::CelAddress{
+                        layer:self.active_layer_idx,frame:self.current_frame}]
+                    && self.selected_stroke_indices.is_empty() && self.selected_text_item_index.is_none()
+                    && self.pixel_selection.is_none() {
+                    self.remove_current_frames();
                 }
             }
         }
@@ -7195,20 +7098,7 @@ impl eframe::App for StickApp {
         }
 
         // نافذة تنبيهات وتقارير توافق المشاريع والأخطاء
-        if self.show_project_notice {
-            egui::Window::new(fix_ar(&self.project_notice_title))
-                .collapsible(false)
-                .resizable(false)
-                .default_width(470.0)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label(fix_ar(&self.project_notice_body));
-                    ui.add_space(10.0);
-                    if ui.button(tr(lang, "OK", "حسناً")).clicked() {
-                        self.show_project_notice = false;
-                    }
-                });
-        }
+        self.project_notice(ctx);
 
         // نافذة استرجاع النسخ الاحتياطية (File -> Recover Project)
         if self.show_recovery_dialog {
@@ -8529,6 +8419,7 @@ impl eframe::App for StickApp {
                             self.online_remote_info=None;
                             self.online_rooms.clear();
                         }
+                        if self.is_playing {self.is_playing=false;self.stop_audio_playback();}
                         self.workspace_mode=WorkspaceMode::Launcher;
                     }
 
@@ -8540,17 +8431,12 @@ impl eframe::App for StickApp {
                         }
                     }
 
-                    let can_u=!self.undo_stack.is_empty();
-                    let (ur,uresp)=ui.allocate_exact_size(egui::vec2(28.0,24.0),egui::Sense::click());
-                    draw_undo_redo_arrow(ui.painter(),ur,true,can_u);
-                    if uresp.on_hover_text(tr(lang,"Undo","تراجع")).clicked() && can_u {self.undo();}
+                    if studio_ui::control(ui,studio_ui::Icon::Undo,"",studio_ui::SKY,!self.undo_stack.is_empty(),false)
+                        .on_hover_text(tr(lang,"Undo (Ctrl+Z)","تراجع (Ctrl+Z)")).clicked(){self.undo();}
+                    if studio_ui::control(ui,studio_ui::Icon::Redo,"",studio_ui::SKY,!self.redo_stack.is_empty(),false)
+                        .on_hover_text(tr(lang,"Redo (Ctrl+Y)","إعادة (Ctrl+Y)")).clicked(){self.redo();}
 
-                    let can_r=!self.redo_stack.is_empty();
-                    let (rr,rresp)=ui.allocate_exact_size(egui::vec2(28.0,24.0),egui::Sense::click());
-                    draw_undo_redo_arrow(ui.painter(),rr,false,can_r);
-                    if rresp.on_hover_text(tr(lang,"Redo","إعادة")).clicked() && can_r {self.redo();}
-
-                    ui.menu_button(egui::RichText::new("☰").size(19.0),|ui|{
+                    ui.menu_button(egui::RichText::new(tr(lang,"Menu","القائمة")).strong(),|ui|{
                         ui.set_min_width(285.0);
                         ui.strong(tr(lang,"Stick commands","أوامر Stick"));
                         ui.separator();
@@ -8746,17 +8632,14 @@ impl eframe::App for StickApp {
                         let (rect, response) = ui.allocate_exact_size(
                             egui::vec2(width, 34.0), egui::Sense::click()
                         );
-                        let bg = if selected {
-                            egui::Color32::from_rgb(34, 56, 70)
-                        } else if response.hovered() {
-                            egui::Color32::from_rgb(62, 62, 68)
-                        } else {
-                            egui::Color32::from_rgb(44, 44, 48)
-                        };
-                        ui.painter().rect_filled(rect, 6.0, bg);
+                        let bg = if selected {tool_color.gamma_multiply(0.17)}
+                            else if response.hovered(){egui::Color32::from_rgb(48,59,76)}
+                            else {egui::Color32::from_white_alpha(4)};
+                        ui.painter().rect_filled(rect,8.0,bg);
                         if selected {
-                            ui.painter().rect_stroke(rect.shrink(0.7),6.0,
-                                egui::Stroke::new(1.6,tool_color));
+                            ui.painter().rect_stroke(rect.shrink(0.7),8.0,egui::Stroke::new(1.1,tool_color.gamma_multiply(0.62)));
+                            ui.painter().rect_filled(egui::Rect::from_center_size(rect.left_center()+egui::vec2(2.0,0.0),
+                                egui::vec2(3.0,17.0)),1.5,tool_color);
                         }
                         if self.online_session.is_some() {
                             if let Some(member) = self.online_participants.iter().find(|p|
@@ -8769,9 +8652,14 @@ impl eframe::App for StickApp {
                                     2.0,egui::Color32::from_rgb(rgb[0],rgb[1],rgb[2]));
                             }
                         }
-                        let icon_rect = egui::Rect::from_min_size(
-                            rect.left_top() + egui::vec2(5.0, 2.0), egui::vec2(30.0, 30.0)
-                        );
+                        let icon_rect=egui::Rect::from_center_size(rect.left_center()+egui::vec2(22.,0.),egui::vec2(25.,25.));
+                        let hint_width=if !key.is_empty() && key.chars().count()<=3 {31.0}else{0.0};
+                        if hint_width>0.0 {
+                            let cap=egui::Rect::from_center_size(rect.right_center()-egui::vec2(19.,0.),egui::vec2(25.,19.));
+                            ui.painter().rect_filled(cap,4.,egui::Color32::from_black_alpha(56));
+                            ui.painter().text(cap.center(),egui::Align2::CENTER_CENTER,key,egui::FontId::monospace(10.5),
+                                egui::Color32::from_rgb(176,194,218));
+                        }
                         if tool == ActiveToolUI::SelectLasso {
                             let c=icon_rect.center();
                             let pts=[c+egui::vec2(-10.,-7.),c+egui::vec2(7.,-10.),
@@ -8783,7 +8671,8 @@ impl eframe::App for StickApp {
                         } else {
                             draw_tool_ui_icon(ui.painter(), icon_rect, tool, selected);
                         }
-                        ui.painter().text(
+                        ui.painter().with_clip_rect(ui.clip_rect().intersect(egui::Rect::from_min_max(
+                            rect.min,rect.max-egui::vec2(hint_width+6.,0.)))).text(
                             rect.left_center() + egui::vec2(43.0, 0.0),
                             egui::Align2::LEFT_CENTER,
                             name.clone(),
@@ -9814,6 +9703,13 @@ impl eframe::App for StickApp {
             egui::TopBottomPanel::bottom("timeline_panel").resizable(false)
                 .exact_height(self.config.timeline_dock_height.clamp(140.0, available))
                 .show(ctx, |ui| {
+                let bg = self.config.timeline_bg_color;
+                ui.painter().rect_filled(ui.max_rect(), 0.0,
+                    egui::Color32::from_rgb(bg[0],bg[1],bg[2]));
+                if self.config.ui_style_preset==7 {
+                    draw_system_hud_chrome(ui.painter(),ui.max_rect().shrink(2.0));
+                }
+
                 let (handle_rect, handle) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), 13.0), egui::Sense::drag());
                 ui.painter().rect_filled(handle_rect, 0.0,
@@ -9841,44 +9737,45 @@ impl eframe::App for StickApp {
                 if handle.drag_stopped() {
                     self.config.save();
                 }
-                let bg = self.config.timeline_bg_color;
-                ui.painter().rect_filled(ui.max_rect(), 0.0,
-                    egui::Color32::from_rgb(bg[0],bg[1],bg[2]));
-                if self.config.ui_style_preset==7 {
-                    draw_system_hud_chrome(ui.painter(),ui.max_rect().shrink(2.0));
-                }
+
                 let mut jump = None;
+                let controls_h=(ui.available_height()-86.).max(36.);
+                egui::ScrollArea::vertical().id_salt("timeline_controls").auto_shrink([false,true])
+                    .max_height(controls_h).show(ui,|ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new(tr(lang, "● ANIMATION TIMELINE", "● الخط الزمني للأنيميشن"))
-                        .size(16.0).strong().color(egui::Color32::from_rgb(107, 210, 252)));
-                    if ui.button("⚙").on_hover_text(
-                        tr(lang, "Timeline Settings", "إعدادات التايم لاين")
-                    ).clicked() {
-                        self.show_timeline_settings = true;
+                    use studio_ui::{Icon,control,SKY,MINT,LILAC,ROSE};
+                    ui.spacing_mut().item_spacing.x=4.;
+                    ui.label(egui::RichText::new(tr(lang,"Timeline","الخط الزمني")).size(15.).strong().color(SKY));
+                    if control(ui,Icon::Settings,"",SKY,true,false).on_hover_text(tr(lang,"Timeline settings","إعدادات التايم لاين")).clicked(){
+                        self.show_timeline_settings=true;
                     }
                     ui.separator();
-                    if ui.button("⏮").on_hover_text(tr(lang, "First frame", "أول فريم")).clicked() { jump = Some(1); }
-                    if ui.button("⏭").on_hover_text(tr(lang, "Last frame", "آخر فريم")).clicked() {
-                        jump = Some(self.timeline_length.max(1));
-                    }
-                    if ui.button("◀").on_hover_text(tr(lang, "Previous frame", "الفريم السابق")).clicked() && self.current_frame > 1 { jump = Some(self.current_frame - 1); }
-                    let play_button = egui::Button::new(if self.is_playing { "Ⅱ  PAUSE" } else { "▶  PLAY" })
-                        .fill(if self.is_playing { egui::Color32::from_rgb(163, 59, 62) }
-                            else { egui::Color32::from_rgb(21, 133, 111) });
-                    if ui.add(play_button).clicked() {
-                        self.is_playing = !self.is_playing;
-                        if self.is_playing { self.start_audio_playback(); } else { self.stop_audio_playback(); }
-                    }
-                    if ui.button("▶").on_hover_text(tr(lang, "Next frame", "الفريم الجاي")).clicked() && self.current_frame < self.timeline_length.max(30) { jump = Some(self.current_frame + 1); }
+                    if control(ui,Icon::Undo,"",SKY,!self.undo_stack.is_empty(),false)
+                        .on_hover_text(tr(lang,"Undo (Ctrl+Z)","تراجع (Ctrl+Z)")).clicked(){self.undo();}
+                    if control(ui,Icon::Redo,"",SKY,!self.redo_stack.is_empty(),false)
+                        .on_hover_text(tr(lang,"Redo (Ctrl+Y)","إعادة (Ctrl+Y)")).clicked(){self.redo();}
                     ui.separator();
-                    ui.toggle_value(&mut self.loop_enabled, tr(lang, "🔁 Loop Range", "🔁 تكرار جزء"));
+                    if control(ui,Icon::First,"",SKY,self.current_frame>1,false).on_hover_text(tr(lang,"First frame","أول فريم")).clicked(){jump=Some(1);}
+                    if control(ui,Icon::Back,"",SKY,self.current_frame>1,false).on_hover_text(tr(lang,"Previous frame","الفريم السابق")).clicked(){jump=Some(self.current_frame-1);}
+                    let (transport,label)=if self.is_playing {(Icon::Pause,tr(lang,"Pause","إيقاف"))}else{(Icon::Play,tr(lang,"Play","تشغيل"))};
+                    if control(ui,transport,&label,MINT,true,true).clicked(){
+                        self.is_playing=!self.is_playing;
+                        if self.is_playing {self.start_audio_playback();}else{self.stop_audio_playback();}
+                    }
+                    if control(ui,Icon::Next,"",SKY,self.current_frame<self.timeline_length.max(30),false)
+                        .on_hover_text(tr(lang,"Next frame","الفريم الجاي")).clicked(){jump=Some(self.current_frame+1);}
+                    if control(ui,Icon::Last,"",SKY,self.current_frame!=self.timeline_length,false)
+                        .on_hover_text(tr(lang,"Last frame","آخر فريم")).clicked(){jump=Some(self.timeline_length);}
+                    if control(ui,Icon::Loop,"",MINT,true,self.loop_enabled)
+                        .on_hover_text(tr(lang,"Loop range","تكرار جزء")).clicked(){self.loop_enabled=!self.loop_enabled;}
+                    ui.separator();
                     let (prev, next) = self.project.layers.get(self.active_layer_idx)
                         .filter(|l| !l.is_perspective_guide())
                         .map(|l| timeline_navigation::neighbors(
                             l.keyframes.keys().copied(), self.current_frame, self.timeline_length))
                         .unwrap_or_default();
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(prev.is_some(), egui::Button::new("◀◆"))
+                        if control(ui,Icon::PreviousKey,"",LILAC,prev.is_some(),false)
                             .on_hover_text(tr(lang, "Previous keyframe on this layer", "الكي فريم السابق في اللير"))
                             .clicked() { jump = prev; }
                         let mut target = self.current_frame;
@@ -9889,26 +9786,26 @@ impl eframe::App for StickApp {
                                 "اضغط واكتب رقم الفريم، أو اسحب للتنقل."));
                         if input.changed() { jump = Some(target); }
                         ui.label(format!("/ {}", self.timeline_length));
-                        if ui.add_enabled(next.is_some(), egui::Button::new("◆▶"))
+                        if control(ui,Icon::NextKey,"",LILAC,next.is_some(),false)
                             .on_hover_text(tr(lang, "Next keyframe on this layer", "الكي فريم التالي في اللير"))
                             .clicked() { jump = next; }
                         ui.monospace(timeline_styles::label_for_frame(self.current_frame, self.project.fps, true))
                             .on_hover_text(tr(lang, "Minutes : seconds : frames", "دقائق : ثواني : فريمات"));
                     });
-                    if ui.add_enabled(self.current_frame <= self.timeline_length,
-                        egui::Button::new(tr(lang, "− Frame (F4)", "− حذف فريم (F4)"))).clicked() {
-                        let _=self.edit_timeline_frame(self.active_layer_idx,self.current_frame,
-                            timeline_ops::FrameAction::DeleteLayerFrame);
-                    }
+                    ui.separator();
+                    let can_delete=self.current_frame<=self.timeline_length &&
+                        self.project.layers.get(self.active_layer_idx).is_some_and(|l|!l.is_perspective_guide());
+                    let description=if !can_delete {tr(lang,"Empty preview slot","خانة معاينة فاضية")}
+                        else if timeline_ops::owns_time(&self.project){tr(lang,"Remove selected frames and close the gap","حذف الفريمات المحددة وتقليل المدة")}
+                        else {tr(lang,"Remove on selected layers only. Right-click a frame for all tracks.",
+                            "حذف من الليرات المحددة بس. كليك يمين على الفريم للحذف من الكل.")};
+                    if control(ui,Icon::Delete,&format!("{}  {}",tr(lang,"Delete","حذف"),self.config.delete_frame_key),ROSE,can_delete,false)
+                        .on_hover_text(description).clicked(){self.remove_current_frames();}
                     let can_extend_frame = self.project.total_frames < timeline_ops::MAX_TIMELINE_FRAMES
                         && self.current_frame < timeline_ops::MAX_TIMELINE_FRAMES
                         && self.project.layers.get(self.active_layer_idx).is_some_and(|layer| !layer.locked);
-                    let extend_frame_label = format!(
-                        "↔ {} ({})",
-                        tr(lang, "Extend frame", "مد الفريم"),
-                        self.config.extend_frame_key
-                    );
-                    if ui.add_enabled(can_extend_frame, egui::Button::new(extend_frame_label))
+                    let extend_frame_label=format!("{}  {}",tr(lang,"Extend","مد"),self.config.extend_frame_key);
+                    if control(ui,Icon::Extend,&extend_frame_label,SKY,can_extend_frame,false)
                         .on_hover_text(tr(
                             lang,
                             "Hold the same drawing for one more frame without creating a keyframe.",
@@ -9920,8 +9817,12 @@ impl eframe::App for StickApp {
                             self.play_sfx(SfxType::NewFrame);
                         }
                     }
-                    if ui.button(tr(lang, "◆ Keyframe (F6)", "◆ كي فريم (F6)")).clicked() { self.insert_next_keyframe(false, now_time); }
-                    if ui.button(tr(lang, "◇ Blank (F7)", "◇ فاضي (F7)")).clicked() { self.insert_next_keyframe(true, now_time); }
+                    let can_insert=self.current_frame<timeline_ops::MAX_TIMELINE_FRAMES &&
+                        self.project.layers.get(self.active_layer_idx).is_some_and(|l|!l.locked && !l.is_perspective_guide());
+                    if control(ui,Icon::Key,&format!("{}  {}",tr(lang,"Key","مفتاح"),self.config.insert_keyframe),LILAC,can_insert,false)
+                        .clicked(){self.insert_next_keyframe(false,now_time);}
+                    if control(ui,Icon::Blank,&format!("{}  {}",tr(lang,"Blank","فاضي"),self.config.insert_blank_kf),LILAC,can_insert,false)
+                        .clicked(){self.insert_next_keyframe(true,now_time);}
                     if ui.checkbox(&mut self.project.onion_skin.enabled, tr(lang, "Onion Skin", "عرض الفريمات المجاورة"))
                         .on_hover_text(tr(lang, "Show faded previous and next frames to help animate.", "إظهار الفريمات السابقة والتالية بشفافية لتسهيل التحريك."))
                         .changed()
@@ -9943,8 +9844,9 @@ impl eframe::App for StickApp {
                                     self.is_playing=false;
                                 }
                             }
-                            let lock_icon=if self.config.timeline_fps_locked {"🔒"} else {"🔓"};
-                            if ui.small_button(lock_icon)
+                            let (r,lock)=ui.allocate_exact_size(egui::vec2(24.,24.),egui::Sense::click());
+                            draw_layer_status_icon(ui.painter(),r,self.config.timeline_fps_locked,false);
+                            if lock
                                 .on_hover_text(if self.config.timeline_fps_locked {
                                     tr(lang,"Unlock FPS editing","افتح تعديل الفريمات في الثانية")
                                 } else {
@@ -9957,7 +9859,7 @@ impl eframe::App for StickApp {
                     });
                 });
                 if self.loop_enabled {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(tr(lang, "Repeat from", "كرر من فريم"));
                         ui.add(egui::DragValue::new(&mut self.loop_start_frame).range(1..=self.timeline_length.max(1)));
                         ui.label(tr(lang, "to", "لحد"));
@@ -9974,7 +9876,7 @@ impl eframe::App for StickApp {
                     }
                 }
                 ui.separator();
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(tr(lang, "Timeline size", "حجم التايم لاين"));
                     let mut zoom_changed=false;
                     if ui.small_button("−").on_hover_text(
@@ -10005,6 +9907,7 @@ impl eframe::App for StickApp {
                         self.has_unsaved_changes = true;
                     }
                 });
+                });
                 let modern = self.config.timeline_style != 0;
                 let advanced = self.config.timeline_style == 2;
                 let clip_style = self.config.timeline_style == 3;
@@ -10015,30 +9918,21 @@ impl eframe::App for StickApp {
                 } else if modern {
                     self.config.timeline_new_cell_width.clamp(28.0, 110.0)
                 } else { self.timeline_cell_width };
-                let cell_w=base_cell_w*timeline_scale;
-                let label_w=(if modern { 218.0 } else { 198.0 })*timeline_scale;
-                let header_h=(if modern { 39.0 } else { 30.0 })*timeline_scale;
+                let cell_w=(base_cell_w*timeline_scale).round().max(12.0);
+                let label_w=((if modern {218.0}else{198.0})*timeline_scale).round().max(144.0);
+                let header_h=((if modern {39.0}else{30.0})*timeline_scale).round().max(26.0);
                 let base_row_h = if clip_style {
                     self.config.timeline_new_row_height.clamp(58.0, 112.0)
                 } else if modern {
                     self.config.timeline_new_row_height.clamp(36.0, 76.0)
                 } else { 34.0 };
-                let row_h=base_row_h*timeline_scale;
+                let row_h=(base_row_h*timeline_scale).round().max(28.0);
                 let cols = self.timeline_length.max(30);
-                if advanced {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(tr(lang,"NEW MINE • KEYFRAMES","New mine • كي فريمات"));
-                        ui.label(format!("{} selected",self.advanced_selected_cels.len()));
-                        ui.small(tr(lang,
-                            "Click a keyframe to select it, then hold left mouse and drag it to a new frame.",
-                            "حدد الكي فريم بكلك شمال، وبعدها اضغط مطول واسحبه للمكان الجديد."));
-                    });
-                    ui.small(tr(lang,
-                        "Ctrl/Shift keeps multi-selection here. Alt+drag duplicates the selected keys. Audio tracks stay aligned.",
-                        "Ctrl أو Shift للتحديد المتعدد هنا. Alt مع السحب يعمل نسخة. الصوت مش بيتحرك."));
+                if !self.advanced_selected_cels.is_empty() && ui.available_height()>94. {
+                    let count=self.advanced_selected_cels.len();
+                    ui.small(tr(lang,&format!("{count} selected  •  Ctrl+click to add  •  Drag to move  •  Alt+drag to copy"),
+                        &format!("المحدد {count}  •  Ctrl لإضافة فريم  •  اسحب للنقل  •  Alt مع السحب للنسخ")));
                 }
-                ui.small(tr(lang,"Ctrl+click: select frames; drag to move them. Select tool: drag selected artwork together.",
-                    "Ctrl مع الضغط لتحديد الفريمات؛ اسحبها لنقلها. أداة التحديد: اسحب محتوى الفريمات المحددة معاً."));
                 let mut scroller = egui::ScrollArea::both().id_salt("timeline_frame_scroller")
                     .drag_to_scroll(false);
                 if let Some(frame) = jump {
@@ -10049,7 +9943,7 @@ impl eframe::App for StickApp {
                 }
                 scroller.show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.allocate_ui(egui::vec2(label_w, header_h), |ui| {
+                        studio_ui::track_label(ui,egui::vec2(label_w, header_h), |ui| {
                             ui.strong(egui::RichText::new(
                                 if modern { tr(lang, "TRACKS / EXPOSURES", "الطبقات / الفريمات") }
                                 else { tr(lang, "LAYERS  /  FRAMES", "الطبقات  /  الفريمات") })
@@ -10099,7 +9993,7 @@ impl eframe::App for StickApp {
                     });
                     for (l_idx, layer) in self.project.layers.iter().enumerate() {
                         ui.horizontal(|ui| {
-                            ui.allocate_ui(egui::vec2(label_w, row_h), |ui| {
+                            studio_ui::track_label(ui,egui::vec2(label_w, row_h), |ui| {
                                 ui.horizontal(|ui| {
                                     let (eye, eye_click) = ui.allocate_exact_size(
                                         egui::vec2(25.0,26.0),egui::Sense::click());
@@ -10234,12 +10128,18 @@ impl eframe::App for StickApp {
                                 ui.painter().rect_filled(cr.shrink2(egui::vec2(1.0, 2.0)), 4.0, bg);
                                 if self.current_frame == f {
                                     ui.painter().line_segment(
-                                        [cr.left_top() + egui::vec2(0.0, 1.0),
-                                         cr.left_bottom() - egui::vec2(0.0, 1.0)],
+                                        [cr.center_top() + egui::vec2(0.0, 1.0),
+                                         cr.center_bottom() - egui::vec2(0.0, 1.0)],
                                         egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 202, 65))
                                     );
                                 }
                                 if !is_b { draw_stick_timeline_cell(ui.painter(), cr, is_kf, has_d, tw, marker); }
+                                }
+                                if is_b && self.current_frame!=f {
+                                    ui.painter().rect_filled(cr.shrink(1.),4.,egui::Color32::from_black_alpha(85));
+                                }
+                                if f==self.timeline_length {
+                                    ui.painter().line_segment([cr.right_top(),cr.right_bottom()],egui::Stroke::new(1.6,studio_ui::SKY));
                                 }
                                 if selected_key {
                                     ui.painter().rect_stroke(
@@ -10365,12 +10265,21 @@ impl eframe::App for StickApp {
                                         ui.separator();
                                         let delete_label=if selected_key && self.advanced_selected_cels.len()>1 {
                                              tr(lang,"Delete selected frames","حذف الفريمات المحددة")
-                                         } else { tr(lang,"Delete frame — this layer only","حذف الفريم من اللير الحالي فقط") };
+                                         } else if timeline_ops::owns_time(&self.project) {tr(lang,"Delete frame","حذف الفريم")} else { tr(lang,"Delete frame — this layer only","حذف الفريم من اللير الحالي فقط") };
                                          if ui.button(egui::RichText::new(delete_label)
                                              .color(egui::Color32::LIGHT_RED)).clicked() {
                                              frame_menu_action = Some((l_idx, f, timeline_ops::FrameAction::DeleteLayerFrame));
                                              ui.close_menu();
                                          }
+                                        if self.timeline_length>1 && !timeline_ops::owns_time(&self.project) {
+                                            let can_cut=!self.project.layers.iter().any(|l|l.locked);
+                                            if ui.add_enabled(can_cut,egui::Button::new(tr(lang,
+                                                "Remove this time across all tracks","حذف الزمن ده من كل الليرات والصوت")))
+                                                .on_disabled_hover_text(tr(lang,"Unlock all layers first","افتح قفل كل الليرات الأول")).clicked() {
+                                                frame_menu_action=Some((l_idx,f,timeline_ops::FrameAction::DeleteFrame));
+                                                ui.close_menu();
+                                            }
+                                        }
                                         if ui.button(tr(lang, "Close menu", "إغلاق القائمة")).clicked() {
                                             ui.close_menu();
                                         }
@@ -10391,7 +10300,7 @@ impl eframe::App for StickApp {
                             data.media_items.iter().any(|m|m.media_type==MediaType::Image));
                         if !has_image {continue;}
                         ui.horizontal(|ui| {
-                            ui.allocate_ui(egui::vec2(label_w,row_h),|ui| {
+                            studio_ui::track_label(ui,egui::vec2(label_w,row_h),|ui| {
                                 let active=self.active_layer_idx==image_layer
                                     && self.selected_media_idx.is_some();
                                 let response=ui.selectable_label(active,
@@ -10497,7 +10406,7 @@ impl eframe::App for StickApp {
                     for (video_layer, layer) in self.project.layers.iter().enumerate() {
                         let Some((video_start,video_end))=Self::video_layer_range(layer) else {continue};
                         ui.horizontal(|ui| {
-                            ui.allocate_ui(egui::vec2(label_w,row_h),|ui| {
+                            studio_ui::track_label(ui,egui::vec2(label_w,row_h),|ui| {
                                 let active=self.active_layer_idx==video_layer
                                     && self.selected_media_idx.is_some();
                                 let response=ui.selectable_label(active,
@@ -10587,7 +10496,7 @@ impl eframe::App for StickApp {
                     // with visual layers; each clip can be dragged without moving art.
                     for (audio_index, track) in self.project.audio_tracks.iter().enumerate() {
                         ui.horizontal(|ui| {
-                            ui.allocate_ui(egui::vec2(label_w, row_h), |ui| {
+                            studio_ui::track_label(ui,egui::vec2(label_w, row_h), |ui| {
                                 let is_active=self.selected_audio_idx==Some(audio_index);
                                 let label=format!("♫ {}",track.name);
                                 let label_response=ui.selectable_label(is_active,egui::RichText::new(&label)
@@ -10764,6 +10673,11 @@ impl eframe::App for StickApp {
                     self.has_unsaved_changes=true;
                 }
             }
+        }
+        if timeline_cell_clicked {
+            self.timeline_delete_focus=true;
+            self.selected_audio_idx=None;
+            self.selected_media_idx=None;
         }
         if let Some((layer, frame)) = timeline_seek {
              if !timeline_cell_clicked { self.advanced_selected_cels.clear(); }

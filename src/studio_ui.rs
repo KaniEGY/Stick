@@ -1,0 +1,281 @@
+//! Resolution-independent controls shared by the launcher and editor.
+use egui::{vec2, Align2, Color32 as C, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Ui};
+
+pub const SKY:C=C::from_rgb(106,202,255);
+pub const MINT:C=C::from_rgb(91,223,183);
+pub const LILAC:C=C::from_rgb(177,156,255);
+pub const ROSE:C=C::from_rgb(255,139,151);
+const LIGHT:C=C::from_rgb(238,243,252);
+const MUTED:C=C::from_rgb(169,184,207);
+
+pub fn chrome(style:&mut egui::Style) {
+    let v=&mut style.visuals;
+    v.window_rounding=12.0.into();
+    v.menu_rounding=9.0.into();
+    v.window_stroke=Stroke::new(1.0,C::from_rgb(65,76,97));
+    v.extreme_bg_color=C::from_rgb(15,19,27);
+    v.faint_bg_color=C::from_white_alpha(8);
+    v.widgets.noninteractive.fg_stroke.color=C::from_rgb(199,210,229);
+    v.widgets.noninteractive.bg_stroke=Stroke::new(1.0,C::from_white_alpha(29));
+    let accent=v.selection.bg_fill;
+    for (state,fill,edge) in [
+        (&mut v.widgets.inactive,C::from_rgb(45,52,68),C::from_white_alpha(16)),
+        (&mut v.widgets.hovered,C::from_rgb(56,71,93),SKY.gamma_multiply(0.65)),
+        (&mut v.widgets.active,C::from_rgb(41,75,106),SKY),
+        (&mut v.widgets.open,C::from_rgb(41,62,86),accent)
+    ] {
+        state.rounding=6.0.into();
+        state.bg_fill=fill;
+        state.weak_bg_fill=fill;
+        state.bg_stroke=Stroke::new(1.0,edge);
+        state.fg_stroke.color=LIGHT;
+        state.expansion=0.0;
+    }
+    v.selection.stroke=Stroke::new(1.4,LIGHT);
+    style.interaction.tooltip_delay=0.45;
+}
+
+#[derive(Clone,Copy,PartialEq)]
+pub enum Icon {
+    Draw, Animate, Online, Open, Update, Help, Heart, Chat, Arrow, Settings,
+    First, Back, Play, Pause, Next, Last, PreviousKey, NextKey, Delete, Extend,
+    Key, Blank, Loop, Undo, Redo, Erase, Nib,
+}
+
+pub fn icon(painter:&Painter,center:Pos2,size:f32,kind:Icon,ink:C) {
+    use Icon::*;
+    let s=size/24.0;
+    let p=|x:f32,y:f32| center+vec2(x*s,y*s);
+    let line=Stroke::new((1.85*s).max(1.2),ink);
+    let path=|v:&[(f32,f32)]|{
+        painter.add(Shape::line(v.iter().map(|&(x,y)|p(x,y)).collect(),line));
+    };
+    let triangle=|x:f32,d:f32|{
+        painter.add(Shape::convex_polygon(vec![p(x-4.*d,-6.5),p(x+5.5*d,0.),p(x-4.*d,6.5)],ink,Stroke::NONE));
+    };
+    let diamond=|x:f32,r:f32,filled:bool|{
+        painter.add(Shape::convex_polygon(vec![p(x,-r),p(x+r,0.),p(x,r),p(x-r,0.)],
+            if filled {ink} else {C::TRANSPARENT},line));
+    };
+    match kind {
+        Draw=>{
+            path(&[(-8.,3.),(4.,-9.),(6.,-9.),(9.,-6.),(9.,-4.),(-3.,8.),(-10.,10.),(-8.,3.),(-3.,8.)]);
+            path(&[(2.,-7.),(7.,-2.)]);
+            path(&[(1.,9.),(10.,9.)]);
+        }
+        Nib=>{
+            path(&[(-9.,9.),(-6.,-3.),(2.,-7.),(7.,-2.),(3.,6.),(-9.,9.),(-2.,2.)]);
+            painter.circle_stroke(p(-1.,1.),2.*s,line);
+            path(&[(2.,-10.),(10.,-2.)]);
+        }
+        Erase=>{
+            path(&[(-10.,3.),(2.,-9.),(10.,-1.),(0.,9.),(-4.,9.),(-10.,3.)]);
+            path(&[(-5.,-2.),(3.,6.)]);
+            path(&[(-3.,9.),(10.,9.)]);
+        }
+        Animate=>{
+            painter.rect_stroke(Rect::from_min_max(p(-10.,-8.),p(10.,8.)),3.*s,line);
+            painter.add(Shape::convex_polygon(vec![p(-2.5,-4.),p(4.,0.),p(-2.5,4.)],ink,Stroke::NONE));
+        }
+        Online=>{
+            painter.circle_stroke(center,9.5*s,line);
+            path(&[(-9.,0.),(9.,0.)]);
+            for d in [-1.,1.] {path(&[(0.,-9.),(3.*d,-5.),(4.*d,0.),(3.*d,5.),(0.,9.)]);}
+        }
+        Open=>path(&[(-10.,7.),(-10.,-8.),(-3.,-8.),(0.,-5.),(9.,-5.),(9.,-2.),(-7.,-2.),(-10.,7.),(8.,7.),(11.,-2.),(8.,-2.)]),
+        Update=>{
+            path(&[(0.,-10.),(0.,4.)]); path(&[(-5.,-1.),(0.,4.),(5.,-1.)]);
+            path(&[(-9.,3.),(-9.,9.),(9.,9.),(9.,3.)]);
+        }
+        Help=>{
+            painter.circle_stroke(center,9.5*s,line);
+            path(&[(-3.,-3.),(-2.,-5.),(2.,-5.),(3.,-2.),(0.,1.),(0.,2.)]);
+            painter.circle_filled(p(0.,5.5),1.2*s,ink);
+        }
+        Heart=>path(&[(0.,9.),(-9.,0.),(-10.,-4.),(-7.,-8.),(-3.,-8.),(0.,-5.),(3.,-8.),(7.,-8.),(10.,-4.),(9.,0.),(0.,9.)]),
+        Chat=>{
+            path(&[(-9.,-8.),(9.,-8.),(9.,5.),(-2.,5.),(-8.,10.),(-8.,5.),(-9.,5.),(-9.,-8.)]);
+            for x in [-4.,0.,4.] {painter.circle_filled(p(x,-1.),1.2*s,ink);}
+        }
+        Arrow=>{path(&[(-6.,6.),(6.,-6.)]);path(&[(-4.,-6.),(6.,-6.),(6.,4.)]);}
+        Settings=>{
+            for (y,x) in [(-6.,-3.),(0.,4.),(6.,-2.)] {
+                path(&[(-10.,y),(x-2.,y)]);path(&[(x+2.,y),(10.,y)]);
+                painter.circle_stroke(p(x,y),2.*s,line);
+            }
+        }
+        Play=>triangle(0.,1.),
+        Pause=>for x in [-4.,4.] {painter.rect_filled(Rect::from_min_max(p(x-1.8,-7.),p(x+1.8,7.)),1.,ink);},
+        First|Last|Back|Next=>{
+            let d=if matches!(kind,First|Back){-1.}else{1.};
+            if matches!(kind,First|Last) {path(&[(7.*d,-7.),(7.*d,7.)]);triangle(-2.*d,d);}
+            else {path(&[(-3.*d,-6.),(3.*d,0.),(-3.*d,6.)]);}
+        }
+        PreviousKey|NextKey=>{
+            let d=if kind==PreviousKey {-1.}else{1.};
+            diamond(-3.*d,5.5,true);
+            path(&[(5.*d,-5.),(10.*d,0.),(5.*d,5.)]);
+        }
+        Delete=>{
+            path(&[(-9.,-6.),(9.,-6.)]);path(&[(-3.,-6.),(-3.,-9.),(3.,-9.),(3.,-6.)]);
+            path(&[(-7.,-5.),(-6.,9.),(6.,9.),(7.,-5.)]);
+            for x in [-2.,2.] {path(&[(x,-2.),(x,5.)]);}
+        }
+        Extend=>{
+            path(&[(-9.,0.),(9.,0.)]);
+            for d in [-1.,1.] {path(&[(4.*d,-5.),(9.*d,0.),(4.*d,5.)]);}
+        }
+        Key|Blank=>diamond(0.,7.5,kind==Key),
+        Loop=>for d in [-1.,1.] {
+            path(&[(-9.*d,2.*d),(-9.*d,-4.*d),(-7.*d,-6.*d),(6.*d,-6.*d)]);
+            path(&[(3.*d,-10.*d),(7.*d,-6.*d),(3.*d,-2.*d)]);
+        }
+        Undo|Redo=>{
+            let d=if kind==Undo {1.}else{-1.};
+            path(&[(-9.*d,-3.),(3.*d,-3.),(7.*d,-1.),(9.*d,3.),(8.*d,7.)]);
+            path(&[(-3.*d,-9.),(-9.*d,-3.),(-3.*d,3.)]);
+        }
+    }
+}
+
+pub fn control(ui:&mut Ui,kind:Icon,label:&str,tint:C,enabled:bool,active:bool)->Response {
+    let text=ui.painter().layout_no_wrap(label.to_owned(),FontId::proportional(12.5),LIGHT);
+    let w=if label.is_empty(){29.0}else{text.size().x+39.0};
+    let (r,res)=ui.allocate_exact_size(vec2(w,28.0),if enabled{Sense::click()}else{Sense::hover()});
+    let painter=ui.painter();
+    let hot=enabled && res.hovered();
+    let fill=if active {tint.gamma_multiply(0.26)} else if hot {C::from_rgb(56,68,87)} else {C::from_rgb(38,45,59)};
+    painter.rect_filled(r,6.,fill);
+    if hot || active {painter.rect_stroke(r.shrink(0.5),6.,Stroke::new(1.,tint.gamma_multiply(0.8)));}
+    let x=if label.is_empty(){r.center()}else{r.left_center()+vec2(15.,0.)};
+    icon(painter,x,18.,kind,if enabled{tint}else{C::from_gray(105)});
+    if !label.is_empty(){
+        painter.galley(r.left_center()+vec2(29.,-text.size().y/2.),text,LIGHT);
+    }
+    res.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,enabled,label));
+    if enabled {res.on_hover_cursor(egui::CursorIcon::PointingHand)} else {res}
+}
+
+/// Reserve an exact-width label slot. Widgets may exceed a suggested size in
+/// allocate_ui, which used to push the cel row out from under the ruler.
+pub fn track_label(ui:&mut Ui,size:egui::Vec2,contents:impl FnOnce(&mut Ui)){
+    let (rect,_)=ui.allocate_exact_size(size,Sense::hover());
+    let mut child=ui.new_child(egui::UiBuilder::new().max_rect(rect)
+        .layout(egui::Layout::left_to_right(egui::Align::Center)));
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    child.style_mut().wrap_mode=Some(egui::TextWrapMode::Truncate);
+    child.spacing_mut().item_spacing.x=4.0;
+    child.spacing_mut().button_padding.x=4.0;
+    contents(&mut child);
+}
+
+/// Horizontal on desktop, stacked with the same actions on smaller windows.
+pub fn mode_card(ui:&mut Ui,width:f32,compact:bool,kind:Icon,
+                 title:&str,subtitle:&str,accent:C,rtl:bool)->Response {
+    let (r,res)=ui.allocate_exact_size(vec2(width,if compact{78.}else{171.}),Sense::click());
+    let p=ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+    let hover=res.hovered();
+    p.rect_filled(r,15.,C::from_rgb(27,34,49));
+    p.rect_filled(r,15.,accent.gamma_multiply(if hover{0.13}else{0.044}));
+    p.rect_stroke(r.shrink(0.7),15.,Stroke::new(1.1,if hover{accent}else{accent.gamma_multiply(0.32)}));
+    let dir=if rtl{-1.0}else{1.0};
+    let side=if rtl{r.right()}else{r.left()};
+    let center=egui::pos2(side+dir*39.,r.top()+39.);
+    p.rect_filled(Rect::from_center_size(center,vec2(42.,42.)),12.,accent.gamma_multiply(0.14));
+    icon(&p,center,25.,kind,accent);
+    let arrow=egui::pos2(side+dir*(width-23.),r.top()+if compact{38.}else{25.});
+    icon(&p,arrow,18.,Icon::Arrow,if hover{accent}else{MUTED});
+    if !compact {
+        // Sparse, related motifs — ink sweep, onion-skin frames, connected peers.
+        let origin=egui::pos2(side+dir*(width-81.),r.top()+59.);
+        let faint=accent.gamma_multiply(0.32);
+        match kind {
+            Icon::Draw=>for i in 0..48 {
+                let sample=|n:i32|{let t=n as f32/48.;origin+vec2(dir*(t-0.5)*106.,(t*std::f32::consts::TAU).sin()*11.-t*9.)};
+                p.line_segment([sample(i),sample(i+1)],Stroke::new(1.+4.*(i as f32*std::f32::consts::PI/48.).sin(),faint));
+            },
+            Icon::Animate=>for i in 0..3 {
+                let c=origin+vec2(dir*(i as f32-1.)*18.,-5.*i as f32);
+                p.rect_stroke(Rect::from_center_size(c,vec2(45.,32.)),6.,Stroke::new(1.7,faint));
+            },
+            _=>{
+                let pts=[origin+vec2(-39.,8.),origin+vec2(-12.,-14.),origin+vec2(13.,6.),origin+vec2(36.,-11.)];
+                p.add(Shape::line(pts.to_vec(),Stroke::new(1.5,faint)));
+                for pt in pts {p.circle_filled(pt,4.,accent.gamma_multiply(0.6));}
+            }
+        }
+    }
+    let anchor=if rtl{Align2::RIGHT_CENTER}else{Align2::LEFT_CENTER};
+    let x=side+dir*if compact {75.} else {20.};
+    let y=r.top()+if compact {26.}else{105.};
+    p.text(egui::pos2(x,y),anchor,title,FontId::proportional(22.),LIGHT);
+    p.text(egui::pos2(x,y+28.),anchor,subtitle,FontId::proportional(13.),MUTED);
+    res.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,true,title));
+    res.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ruler_cels_and_media_share_an_origin_with_long_labels_at_fractional_zoom() {
+        let ctx=egui::Context::default();
+        for zoom in [0.60f32,0.61,1.,1.23,1.80] {
+            let _=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(1366.,650.))),..Default::default()},|ctx|{
+                egui::CentralPanel::default().show(ctx,|ui|{
+                    let gutter=(218.*zoom).round().max(144.);
+                    let w=(64.*zoom).round();
+                    let mut centers=Vec::new();
+                    for row in 0..5 {
+                        ui.horizontal(|ui|{
+                            let h=if row==0 {26.}else{50.};
+                            track_label(ui,vec2(gutter,h),|ui|{
+                                if row==1 {
+                                    ui.horizontal(|ui|{
+                                        ui.allocate_space(vec2(25.,26.));
+                                        ui.allocate_space(vec2(25.,26.));
+                                        let _=ui.selectable_label(true,"Layer 1 — very long name that cannot fit in this label slot");
+                                    });
+                                }else if row==0 {ui.strong("الطبقات / الفريمات");}
+                                else {ui.label("Extremely long video, audio or image filename.mov");}
+                            });
+                            ui.spacing_mut().item_spacing.x=0.;
+                            if row<2 {
+                                ui.allocate_space(vec2(w*17.,h));
+                                let (rect,_)=ui.allocate_exact_size(vec2(w,h),Sense::click_and_drag());
+                                centers.push(rect.center().x);
+                            } else {
+                                let (rect,_)=ui.allocate_exact_size(vec2(30.*w,h),Sense::click_and_drag());
+                                centers.push(rect.left()+17.5*w);
+                            }
+                        });
+                    }
+                    assert!(centers.iter().all(|&x|(x-centers[0]).abs()<0.01),"{zoom} {centers:?}");
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn home_cards_stay_inside_desktop_and_compact_windows() {
+        let ctx=egui::Context::default();
+        for w in [360.,1366.] {
+            let result=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(w,720.))),..Default::default()},|ctx|{
+                egui::CentralPanel::default().show(ctx,|ui|{
+                    let width=ui.available_width().min(900.);
+                    let compact=w<670.;
+                    let card_width=if compact {width}else{(width-20.)/3.};
+                    ui.spacing_mut().item_spacing.x=10.;
+                    let cards=|ui:&mut Ui|{
+                        for kind in [Icon::Draw,Icon::Animate,Icon::Online] {
+                            let row=mode_card(ui,card_width,compact,kind,"Animation","Frames and audio",SKY,compact);
+                            assert!(row.rect.right()<=w && row.rect.left()>=0.);
+                        }
+                    };
+                    if compact {ui.vertical(cards);} else {ui.horizontal(cards);}
+                });
+            });
+            assert!(result.shapes.len()>20);
+        }
+    }
+}
