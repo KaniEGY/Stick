@@ -197,7 +197,7 @@ fn convert_legacy_v1(leg: LegacyProjectV1, label: &str) -> Result<(AniProject, M
             kf_map.insert(1, FrameData::default());
         }
         max_len = max_len.max(kf_map.len());
-        converted_layers.push(Layer {
+        converted_layers.push(Layer { room_key:0, annotations:Default::default(),
             name: l.name,
             visible: l.visible,
             locked: l.locked,
@@ -258,7 +258,7 @@ fn migrate_step_by_step(mut proj: AniProject, from_schema: u32) -> Result<AniPro
                 if proj.layers.is_empty() {
                     let mut kf = std::collections::BTreeMap::new();
                     kf.insert(1, FrameData::default());
-                    proj.layers.push(Layer {
+                    proj.layers.push(Layer { room_key:0, annotations:Default::default(),
                         name: "Layer 1".to_string(),
                         visible: true,
                         locked: false,

@@ -519,6 +519,11 @@ pub struct Layer {
     /// Optional flat color behind this layer's artwork; None is transparent.
     #[serde(default)]
     pub background: Option<[u8; 4]>,
+    /// Stable only in a live room. Cleared before sharing a new document.
+    #[serde(default)]
+    pub room_key:u64,
+    #[serde(default)]
+    pub annotations:std::collections::BTreeMap<usize,crate::frame_tags::Mark>,
 }
 
 impl Layer {
@@ -667,7 +672,7 @@ impl Default for AniProject {
             pose_guide: crate::pose_guide::PoseGuide::default(),
             fps: 24,
             total_frames: 1,
-            layers: vec![Layer {
+            layers: vec![Layer { room_key:0, annotations:Default::default(),
                 name: "Layer 1".to_string(),
                 visible: true,
                 locked: false,
@@ -1015,7 +1020,7 @@ pub fn import_adobe_animate_project(path: &Path) -> Result<AniProject, String> {
             if kf_map.is_empty() {
                 kf_map.insert(1, FrameData::default());
             }
-            imported_layers.push(Layer {
+            imported_layers.push(Layer { room_key:0, annotations:Default::default(),
                 name: l_name,
                 visible: true,
                 locked: false,

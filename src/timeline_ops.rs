@@ -32,6 +32,8 @@ fn delete_time(project: &mut AniProject, frame: usize) {
             && !layer.keyframes.contains_key(&(frame + 1)))
         .then(|| project.evaluate_layer_at_frame(layer, frame + 1));
 
+        let tags=&mut project.layers[index].annotations;
+        *tags=std::mem::take(tags).into_iter().filter(|(k,_)|*k!=frame).map(|(k,v)|(if k>frame{k-1}else{k},v)).collect();
         let keys = &mut project.layers[index].keyframes;
         *keys = std::mem::take(keys)
             .into_iter()
@@ -99,6 +101,8 @@ pub fn delete_cells(project:&mut AniProject, cells:&[crate::advanced_timeline::C
             Ok(_)=>None,
             Err(count)=>Some(key-count),
         };
+        let tags=&mut project.layers[index].annotations;
+        *tags=std::mem::take(tags).into_iter().filter_map(|(k,v)|shift(k).map(|n|(n,v))).collect();
         let keys=&mut project.layers[index].keyframes;
         *keys=std::mem::take(keys).into_iter().filter_map(|(key,data)|{
             // A media end sentinel can be one past the visible timeline.
@@ -151,6 +155,8 @@ fn insert_cel(project: &mut AniProject, index: usize, frame: usize, action: Fram
     let previous_pose = (tween_at_prior && layer.keyframes.keys().any(|&key| key > prior))
         .then(|| project.evaluate_layer_at_frame(layer, prior));
 
+    let tags=&mut project.layers[index].annotations;
+    *tags=std::mem::take(tags).into_iter().map(|(k,v)|(if k>=at{k+1}else{k},v)).collect();
     let keys = &mut project.layers[index].keyframes;
     *keys = std::mem::take(keys)
         .into_iter()
@@ -204,6 +210,8 @@ pub fn apply_frame_edit(
             {
                 return Err("The timeline has reached its frame limit.");
             }
+            let tags=&mut project.layers[layer_index].annotations;
+            *tags=std::mem::take(tags).into_iter().map(|(k,v)|(if k>frame{k+1}else{k},v)).collect();
             let keys = &mut project.layers[layer_index].keyframes;
             *keys = std::mem::take(keys)
                 .into_iter()
@@ -233,6 +241,8 @@ pub fn apply_frame_edit(
             project.layers[layer_index].keyframes.insert(frame, data);
         }
         FrameAction::DeleteKeyframe => {
+            let tags=&mut project.layers[layer_index].annotations;
+            *tags=std::mem::take(tags).into_iter().map(|(k,v)|(if k>frame{k+1}else{k},v)).collect();
             let keys = &mut project.layers[layer_index].keyframes;
             if keys.remove(&frame).is_none() {
                 return Err("There is no keyframe to delete here.");

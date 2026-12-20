@@ -8,14 +8,16 @@ pub struct RoomView {
     tab:u8,
     pub avatars:std::collections::HashMap<u64,egui::TextureHandle>,
     hide_avatar:bool,
-    listed:bool,
+    invite_only:bool,
     cover:String,
     covers:std::collections::HashMap<String,egui::TextureHandle>,
     query:String,
     selected:String,
     last_scan:Option<std::time::Instant>,
     public:Vec<collab::RoomListing>,
-    search:Option<std::sync::mpsc::Receiver<Result<Vec<collab::RoomListing>,String>>>,
+    search:Option<std::sync::mpsc::Receiver<Result<crate::room_directory::Search,String>>>,
+    last_success:Option<std::time::Instant>,
+    partial:bool,
     directory_failed:bool,
 }
 
@@ -91,6 +93,26 @@ impl RoomView {
             studio_ui::icon(ui.painter(),r.center(),23.,Icon::Online,SKY);
         }
     }
+    fn accept_search(&mut self,search:Option<crate::room_directory::Search>){
+        self.directory_failed=search.is_none();
+        if let Some(result)=search{
+            self.last_success=Some(std::time::Instant::now());
+            self.partial=result.responding<result.total;
+            self.public=result.rooms;
+        }
+        self.search=None;
+    }
+    fn expire_cache(&mut self){
+        if self.directory_failed && self.last_success.is_none_or(|t|t.elapsed().as_secs()>=30){
+            self.public.clear();
+        }
+    }
+    fn take_invite(&mut self)->Option<String>{
+        online_invite::parse_invite(&self.query).ok()?;
+        self.tab=0;
+        self.selected.clear();
+        Some(std::mem::take(&mut self.query))
+    }
     fn scan(&mut self) {
         if self.search.is_some(){return;}
         let (tx,rx)=std::sync::mpsc::channel();
@@ -101,6 +123,43 @@ impl RoomView {
     }
 }
 
+fn public_notice(ui:&mut Ui,lang:AppLang){
+    paragraph(ui,lang,"Public relays may retain the title, picture, invitation and occupancy. Anyone can join without a password.",
+        "الاسم والصورة والدعوة وعدد المشاركين هيظهروا للكل، وخوادم الدليل ممكن تحتفظ بيهم. لو سيبت كلمة السر فاضية أي حد يقدر يدخل.",ROSE);
+}
+
+pub fn listing_controls(ui:&mut Ui,lang:AppLang,session:&OnlineSession){
+    use crate::room_directory::Status::*;
+    let label=|en:&str,ar:&str|tr(lang,en,ar);
+    let status=session.listing_status();
+    if ui.button(format!("#{}",session.room_code)).on_hover_text(label("Copy room ID","نسخ رقم الغرفة")).clicked(){
+        ui.output_mut(|out|out.copied_text=session.room_code.clone());
+    }
+    if status==Private{
+        ui.menu_button(label("Invite only · List room","بالدعوة فقط • إظهار الغرفة"),|ui|{
+            ui.set_width(325.);
+            public_notice(ui,lang);
+            if ui.button(label("List in available rooms","إظهار في الغرف الموجودة")).clicked(){
+                session.set_listed(true);
+                ui.close_menu();
+            }
+        });
+        return;
+    }
+    match status{
+        Publishing=>{ui.spinner();ui.label(label("Publishing room…","جاري نشر الغرفة…"));},
+        Listed=>{ui.colored_label(MINT,label("Listed in available rooms","ظاهرة في الغرف الموجودة"));},
+        Unconfirmed=>{
+            ui.colored_label(ROSE,label("Listing unconfirmed · Share the invite","النشر ما اتأكدش • ابعت الدعوة"));
+            if ui.button(label("Retry","إعادة المحاولة")).clicked(){session.set_listed(true);}
+        },
+        Private=>{}
+    }
+    if ui.button(label("Stop listing","إيقاف الظهور")).on_hover_text(label(
+        "Stops advertising. Cached listings may last up to 105 seconds and existing links still work.",
+        "الإعلان ممكن يفضل لحد ١٠٥ ثواني. الدعوات اللي اتبعتت هتفضل شغالة.")).clicked(){session.set_listed(false);}
+}
+
 impl StickApp {
     fn browse_rooms(&mut self,ui:&mut Ui,lang:AppLang){
         use std::time::Duration;
@@ -108,45 +167,62 @@ impl StickApp {
         if let Some(rx)=&self.room_view.search{
             match rx.try_recv(){
                 Err(std::sync::mpsc::TryRecvError::Empty)=>{ui.ctx().request_repaint_after(Duration::from_millis(200));}
-                result=>{
-                    self.room_view.directory_failed = !matches!(result,Ok(Ok(_)));
-                    self.room_view.public=result.ok().and_then(Result::ok).unwrap_or_default();
-                    self.room_view.search=None;
-                }
+                result=>self.room_view.accept_search(result.ok().and_then(Result::ok)),
             }
         }
-        let due=self.room_view.last_scan.is_none_or(|t|t.elapsed()>=Duration::from_secs(30));
+        self.room_view.expire_cache();
+        let interval=if self.room_view.directory_failed || self.room_view.public.is_empty(){12}else{24};
+        let due=self.room_view.last_scan.is_none_or(|t|t.elapsed()>=Duration::from_secs(interval));
         ui.horizontal_wrapped(|ui|{
-            ui.add(egui::TextEdit::singleline(&mut self.room_view.query).hint_text(label("Room name or ID","اسم الغرفة أو رقمها")).char_limit(48));
+            ui.add(egui::TextEdit::singleline(&mut self.room_view.query)
+                .hint_text(label("Room name, ID or full invitation","اسم الغرفة أو رقمها أو رابط الدعوة"))
+                .desired_width((ui.available_width()-125.).max(120.)).char_limit(512));
             let busy=self.online_discovery.is_some() || self.room_view.search.is_some();
-            if ui.add_enabled(!busy,egui::Button::new(label("Refresh","تحديث"))).clicked() || due {
+            if ui.add_enabled(!busy,egui::Button::new(label("Refresh","تحديث"))).clicked() || (due && !busy) {
                 self.refresh_online_rooms();
                 self.room_view.scan();
             }
-            if busy{ui.spinner();}
+            if self.online_discovery.is_some() || self.room_view.search.is_some(){ui.spinner();}
         });
+        if let Some(invite)=self.room_view.take_invite(){
+            self.online_invite_input=invite;
+            self.online_password.clear();
+            self.online_message.clear();
+            ui.ctx().request_repaint();
+            return;
+        }
         ui.ctx().request_repaint_after(Duration::from_secs(2));
         if self.room_view.directory_failed{
-            ui.colored_label(ROSE,label("Public search unavailable. Try LAN or an invitation.","البحث العام غير متاح. جرّب الشبكة المحلية أو الدعوة."));
+            paragraph(ui,lang,"Internet search failed. Retrying automatically. Showing local rooms and recent results.",
+                "تعذّر البحث على الإنترنت. هنعيد المحاولة تلقائي. المعروض غرف الشبكة وآخر نتائج وصلتنا.",ROSE);
+        }else if self.room_view.partial{
+            paragraph(ui,lang,"Some directories did not respond. Results may be incomplete.",
+                "بعض خوادم الغرف ما ردّتش. ممكن تكون فيه غرف مش ظاهرة.",SKY);
         }
+        let mut seen=std::collections::HashSet::new();
         let rooms:Vec<_>=self.online_rooms.iter().chain(&self.room_view.public)
-            .filter(|r|r.matches(&self.room_view.query)).cloned().collect();
-        if !rooms.iter().any(|r|r.address==self.room_view.selected && r.room_code==self.online_code_input){
+            .filter(|r|r.matches(&self.room_view.query) && seen.insert(r.address.as_str())).cloned().collect();
+        if !rooms.iter().any(|r|r.protocol==collab::PROTOCOL && r.address==self.room_view.selected && r.room_code==self.online_code_input){
             self.room_view.selected.clear();
             self.online_password.clear();
         }
-        egui::ScrollArea::vertical().id_salt("rooms").max_height(198.).show(ui,|ui|{
-            if rooms.is_empty() && self.online_discovery.is_none() && self.room_view.search.is_none(){
-                ui.label(label("No matching rooms","مفيش غرف مطابقة دلوقتي"));
+        if rooms.is_empty() && self.online_discovery.is_none() && self.room_view.search.is_none(){
+            if !self.room_view.directory_failed{
+                ui.label(if self.room_view.query.trim().is_empty(){label("No rooms found yet","ملقيناش غرف لحد دلوقتي")}
+                    else{label("No match. Check the name or ID.","مفيش تطابق. راجع الاسم أو الرقم.")});
             }
+            paragraph(ui,lang,"Ask the host to list the room above the canvas or paste their full invite here. LAN rooms require the same network or Tailscale.",
+                "خلّي صاحبك يختار إظهار الغرفة من فوق اللوحة، أو الصق رابط الدعوة كامل هنا. الغرف المحلية بتحتاج نفس الشبكة أو تايل سكيل.",MINT);
+        }
+        egui::ScrollArea::vertical().id_salt("rooms").max_height(198.).show(ui,|ui|{
             for room in rooms {
                 ui.horizontal(|ui|{
                     self.room_view.thumbnail(ui,&room.cover);
                     let kind=if room.address.starts_with("iroh-"){"Internet"}else{"LAN"};
-                    let access=if room.members>=room.limit {label("Full","كاملة")}else if room.locked{label("Locked","مقفولة")}else{label("Open","مفتوحة")};
+                    let access=if room.protocol!=collab::PROTOCOL{label("Host needs update","المضيف محتاج يحدّث")}else if room.members>=room.limit {label("Full","كاملة")}else if room.locked{label("Locked","مقفولة")}else{label("Open","مفتوحة")};
                     let caption=format!("{}   #{}    {}/{}   {}   {}",fix_ar(&room.title),room.room_code,room.members,room.limit,access,kind);
                     let selected=self.room_view.selected==room.address;
-                    if ui.add_enabled(room.members<room.limit || self.config.vip(),egui::SelectableLabel::new(selected,caption)).clicked(){
+                    if ui.add_enabled(room.protocol==collab::PROTOCOL && (room.members<room.limit || self.config.vip()),egui::SelectableLabel::new(selected,caption)).clicked(){
                         self.room_view.selected=room.address;
                         self.online_code_input=room.room_code;
                         self.online_password.clear();
@@ -202,10 +278,11 @@ impl StickApp {
             }
             let mut project=self.project.clone();
             project.total_frames=self.timeline_length.max(1);
+            crate::owned_layers::start(&mut project);
             let start=if self.online_internet {OnlineSession::host_internet}else{OnlineSession::host_room};
-            let session=start(title,pass,self.online_capacity,self.online_mode,project,name,level)?;
-            session.configure_listing(self.room_view.cover.clone(),self.room_view.listed);
-            self.room_view.listed=false;
+            let session=start(title,pass,self.online_capacity,self.online_mode,project.clone(),name,level)?;
+            self.project=project;self.undo_stack.clear();self.redo_stack.clear();
+            session.configure_listing(self.room_view.cover.clone(),!self.room_view.invite_only);
             self.room_view.cover.clear();
             self.online_code_input=session.room_code.clone();
             self.online_members=1;
@@ -223,7 +300,7 @@ impl StickApp {
                 }
                 1=>{
                     let room=self.online_rooms.iter().chain(&self.room_view.public)
-                        .find(|r|r.address==self.room_view.selected && r.room_code==self.online_code_input)
+                        .find(|r|r.protocol==collab::PROTOCOL && r.address==self.room_view.selected && r.room_code==self.online_code_input)
                         .ok_or_else(||tr(lang,"Select a room first.","اختار غرفة الأول."))?;
                     if !visit && room.locked && pass.trim().chars().count()<4 {return Err(tr(lang,"Enter the room password","اكتب كلمة سر الغرفة"));}
                     self.online_mode=room.mode;
@@ -285,8 +362,7 @@ impl StickApp {
                 self.online_page=JoinRoom;
                 self.room_view.tab=1;
                 self.room_view.last_scan=None;
-                self.room_view.public.clear();
-                self.online_rooms.clear();
+                self.room_view.query.clear();
                 self.room_view.selected.clear();
                 self.online_password.clear();
             }
@@ -320,11 +396,14 @@ impl StickApp {
                 if !self.room_view.cover.is_empty() && ui.button(label("Remove","إزالة")).clicked(){self.room_view.cover.clear();}
             });
             if self.online_internet{
-                ui.checkbox(&mut self.room_view.listed,label("List in available rooms","إظهار في الغرف الموجودة"));
-                if self.room_view.listed {
-                    paragraph(ui,lang,"Public Nostr relays can retain the room name, picture, invite and occupancy. Anyone can find it. Set a password to limit entry.",
-                        "الاسم والصورة والدعوة وعدد المشاركين هيظهروا للكل، وخوادم نوستر العامة ممكن تحتفظ بيهم. حط كلمة سر لو عايز تقيّد الدخول.",ROSE);
-                }
+                ui.horizontal_wrapped(|ui|{
+                    ui.selectable_value(&mut self.room_view.invite_only,false,label("Show in available rooms","ظاهرة في الغرف الموجودة"));
+                    ui.selectable_value(&mut self.room_view.invite_only,true,label("Invite only","بالدعوة فقط"));
+                });
+                if self.room_view.invite_only{
+                    paragraph(ui,lang,"Share the full invite. This room will not appear in search.",
+                        "الغرفة مش هتظهر في البحث. ابعت رابط الدعوة كامل لأصحابك.",MINT);
+                }else{public_notice(ui,lang);}
             }
         }else if self.room_view.tab==1{
             self.browse_rooms(ui,lang);
@@ -357,6 +436,10 @@ impl StickApp {
             ui.add(egui::Slider::new(&mut self.online_capacity,2..=12).integer().text(label("People including you","العدد معاك")));
         }
         let selected=self.online_rooms.iter().chain(&self.room_view.public).find(|r|r.address==self.room_view.selected);
+        if !creating && self.room_view.tab==1 && selected.is_none(){
+            if !self.online_message.is_empty(){ui.colored_label(ROSE,&self.online_message);}
+            return;
+        }
         let online=if creating {self.online_internet}else if self.room_view.tab==1{selected.is_some_and(|r|r.address.starts_with("iroh-"))}else{self.room_view.tab==0 &&
             online_invite::parse_invite(&self.online_invite_input).map_or(true,|v|v.address.starts_with("iroh-"))};
         if creating || self.room_view.tab!=1 || selected.is_some_and(|r|r.locked) {
@@ -373,12 +456,19 @@ impl StickApp {
         if self.user_profile.avatar_path.is_some(){
             ui.checkbox(&mut self.room_view.hide_avatar,label("Hide my artist photo in this room","إخفاء صورة الفنان داخل الغرفة"));
         }
-        let allow_request=!creating && self.config.vip() && self.room_view.tab==1 && selected.is_some_and(|r|r.locked || r.members>=r.limit);
+        let allow_request=!creating && self.config.vip() && match self.room_view.tab {
+            0=>online_invite::parse_invite(&self.online_invite_input).is_ok(),
+            1=>selected.is_some_and(|r|r.locked || r.members>=r.limit),
+            _=>false,
+        };
         if allow_request && ui.button(egui::RichText::new(label("VIP • Ask host for a visitor seat","VIP • طلب دخول كضيف من صاحب الغرفة")).color(C::from_rgb(255,204,95))).clicked(){
             if let Err(e)=self.room_action(false,true){self.online_message=e;}
             return;
         }
-        let action=if creating {label("Create and start","إنشاء وبدء الغرفة")}else{label("Join room","دخول الغرفة")};
+        let action=if !creating {label("Join room","دخول الغرفة")}
+            else if !self.online_internet {label("Create a LAN room","إنشاء غرفة محلية")}
+            else if self.room_view.invite_only {label("Create invite-only room","إنشاء غرفة بالدعوة فقط")}
+            else {label("Create and list publicly","إنشاء وإظهار الغرفة للجميع")};
         if ui.add_sized([ui.available_width(),42.],egui::Button::new(RichText::new(action).size(17.).strong().color(C::WHITE))
             .fill(C::from_rgb(26,119,107)).rounding(9.)).clicked(){
             if let Err(e)=self.room_action(creating,false){self.online_message=e;}
@@ -447,18 +537,20 @@ impl StickApp {
     }
 }
 type Step=(Icon,&'static str,&'static str,&'static str,&'static str);
-const ROOM_STEPS:[Step;6]=[
+const ROOM_STEPS:[Step;7]=[
+    (Icon::Online,"Find a room","العثور على غرفة","Choose Internet and Show in available rooms. Check the listing status above the canvas. To join, search by name or eight-digit ID, or paste a full invite. After a transfer the new host can list the room again.",
+    "اختار إنترنت وظهور الغرفة للجميع. راقب حالة النشر فوق اللوحة. ابحث بالاسم أو رقم الغرفة أو الصق الدعوة كاملة. لو الاستضافة اتنقلت، المضيف الجديد يقدر يظهر الغرفة من فوق اللوحة."),
     (Icon::Online,"01   Host","١   إنشاء غرفة","Update both devices. Choose drawing or animation and enter a name. An optional password needs at least four characters.",
     "حدّث البرنامج على الجهازين. اختار إنشاء غرفة وحدّد رسم أو أنيميشن. اكتب اسم الغرفة. كلمة السر اختيارية، ٤ حروف أو أرقام على الأقل."),
-    (Icon::Open,"02   Invite","٢   إرسال الدعوة","Copy the invitation above the canvas. Send the password separately to trusted people. External files stay local. Project messages are limited to 8 MiB.",
-    "انسخ الدعوة من فوق اللوحة وابعت كلمة السر لوحدها لناس بتثق فيهم. ملفات الميديا والفرش الخارجية مش بتتنقل. الحد للرسالة الواحدة ٨ ميبيبايت."),
+    (Icon::Open,"02   Invite","٢   إرسال الدعوة","Copy the invitation above the canvas. Send the password separately to trusted people. External files stay local. Compressed messages are limited to 8 MiB.",
+    "انسخ الدعوة من فوق اللوحة وابعت كلمة السر لوحدها لناس بتثق فيهم. ملفات الميديا والفرش الخارجية مش بتتنقل. الحد للرسالة بعد الضغط ٨ ميبيبايت."),
     (Icon::Arrow,"03   Join","٣   دخول الغرفة","Save your work. Choose Join room, paste the entire link and enter a password if required. Internet connections use Iroh and n0 relays. Peers may see your IP.",
     "احفظ شغلك. اختار انضمام لغرفة والصق الرابط كامل واكتب كلمة السر لو الغرفة مقفولة. اتصال الإنترنت بيستخدم خوادم ربط خارجية، والمشاركين ممكن يشوفوا عنوان جهازك."),
     (Icon::Settings,"04   Permissions","٤   صلاحيات الأعضاء","In Host controls change room names, switch guests to view only, change colors or remove a guest. Photos are small profile thumbnails.",
     "افتح إدارة الغرفة لتغيير اسم العضو في الجلسة أو منعه من الرسم. كليك يمين لتغيير اللون أو الطرد. تقدر تخفي صورة الفنان قبل الدخول."),
     (Icon::Loop,"05   Leave","٥   نقل الاستضافة","Your device hosts the project. Use Leave room to pass hosting to the earliest remaining guest. Copy a new invite after a transfer. Sudden power or network loss can interrupt the room.",
     "جهازك بيستضيف المشروع. استخدم مغادرة الغرفة عشان أول ضيف متصل يستلم الاستضافة. انسخ دعوة جديدة بعد النقل. انقطاع الكهرباء أو الشبكة فجأة ممكن يوقف الغرفة."),
-    (Icon::Help,"Local network","الشبكة المحلية","Use local search, the 8-digit code or a direct address on a trusted network. LAN uses TCP 47554 and UDP 47553. Keep the firewall enabled. Tailscale is optional.",
+    (Icon::Help,"Local network","الشبكة المحلية","Use room search, the 8-digit code or a direct address on a trusted network. LAN uses TCP 47554 and UDP 47553. Keep the firewall enabled. Tailscale is optional.",
     "ابحث عن الغرفة على شبكة موثوقة أو استخدم عنوان الجهاز. كود الـ٨ أرقام للغرف المكتشفة بس. الاتصال المحلي غير مشفّر. سيب جدار الحماية شغّال."),
 ];
 const TOOL_STEPS:[Step;6]=[
@@ -487,6 +579,33 @@ mod tests{
         assert_eq!(lines.join(" "),text);
     }
     #[test]
+    fn pasted_invitation_is_local_and_requires_a_separate_join_action(){
+        let mut view=RoomView{tab:1,selected:"prior".into(),query:"stick://join?bad".into(),..Default::default()};
+        assert!(view.take_invite().is_none());
+        let url=online_invite::make_invite("127.0.0.1:47554","12345678",true).unwrap();
+        view.query=url.clone();
+        assert_eq!(view.take_invite(),Some(url));
+        assert!(view.selected.is_empty() && view.query.is_empty() && view.tab==0);
+    }
+    #[test]
+    fn stale_results_are_temporary_and_successful_empty_scans_clear_them(){
+        let mut view=RoomView::default();
+        let scan=||crate::room_directory::Search{responding:1,total:2,rooms:vec![
+            collab::RoomListing{title:"Room".into(),room_code:"12345678".into(),address:"test".into(),
+                port:0,protocol:collab::PROTOCOL,mode:OnlineMode::Drawing,members:2,limit:2,locked:true,cover:String::new()}]};
+        view.accept_search(Some(scan()));
+        assert!(view.partial);
+        view.accept_search(None);
+        view.expire_cache();
+        assert!(view.directory_failed && view.public.len()==1);
+        view.last_success=std::time::Instant::now().checked_sub(std::time::Duration::from_secs(31));
+        view.expire_cache();
+        assert!(view.public.is_empty());
+        view.accept_search(Some(scan()));
+        view.accept_search(Some(crate::room_directory::Search{rooms:vec![],responding:2,total:2}));
+        assert!(view.public.is_empty() && !view.partial && !view.directory_failed);
+    }
+    #[test]
     fn forms_render_in_both_languages(){
         let ctx=egui::Context::default();
         let mut app=StickApp::new(&ctx);
@@ -496,6 +615,7 @@ mod tests{
                 app.online_page=page;
                 for tab in 0..3{
                     app.room_view.tab=tab;
+                    app.room_view.last_scan=Some(std::time::Instant::now());
                     let out=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,vec2(410.,735.))),..Default::default()},|ctx|app.render_online_lobby(ctx));
                     assert!(!out.shapes.is_empty());
                     assert!(app.online_session.is_none());

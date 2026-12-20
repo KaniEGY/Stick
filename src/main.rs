@@ -3,6 +3,10 @@
 #![windows_subsystem = "windows"]
 
 mod creator;
+mod owned_layers;
+mod frame_tags;
+mod editing;
+mod menu_motion;
 
 mod brushes;
 mod brush_engine;
@@ -2178,6 +2182,7 @@ struct StickApp {
 
 impl StickApp {
     fn new(ctx: &egui::Context) -> Self {
+        menu_motion::install(ctx);
         setup_custom_fonts(ctx);
         apply_stick_theme(ctx);
         let mut proj = AniProject::default();
@@ -2442,11 +2447,16 @@ impl StickApp {
     }
 
     fn poll_online_events(&mut self, ctx: &egui::Context) {
-        let discovered = self.online_discovery.as_ref().and_then(|rx| rx.try_recv().ok());
-        if let Some(result) = discovered {
-            self.online_rooms = result.rooms;
-            self.online_remote_info = Some(result.tailnet);
-            self.online_discovery = None;
+        if let Some(rx)=&self.online_discovery {
+            match rx.try_recv(){
+                Ok(result)=>{
+                    self.online_rooms=result.rooms;
+                    self.online_remote_info=Some(result.tailnet);
+                    self.online_discovery=None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected)=>self.online_discovery=None,
+                Err(std::sync::mpsc::TryRecvError::Empty)=>{}
+            }
         }
         let events = self.online_session.as_ref().map(|session| {
             session.wake_on_cursor(|| {
@@ -2475,7 +2485,11 @@ impl StickApp {
                         }
                     }
                     // A guest's previous local document must not enter room undo history.
+                    let mut project=project;
+                    project.onion_skin=self.project.onion_skin.clone();
+                    project.xp_credited_frames.clear();
                     self.replace_document(project);
+                    self.extras.joined=false;
                     if let Some(session) = &self.online_session { session.set_baseline(&self.project); }
                     self.publish_avatar();
                     self.has_unsaved_changes = true;
@@ -2499,6 +2513,24 @@ impl StickApp {
                         if let Some(session)=&self.online_session { session.set_baseline(&self.project); }
                     }
                 }
+                OnlineEvent::Layers{user,delta}=>{
+                    let active=self.project.layers.get(self.active_layer_idx).map(|l|l.room_key);
+                    let Some(session)=self.online_session.as_ref() else{continue;};
+                    if session.ingest_layers(&mut self.project,user,&delta).is_err(){
+                        session.request_refresh();
+                    }else{
+                        self.remap_layers(active,delta.layout.is_some());
+                        self.has_unsaved_changes=true;
+                    }
+                }
+                OnlineEvent::Order(keys)=>{
+                    let active=self.project.layers.get(self.active_layer_idx).map(|l|l.room_key);
+                    if let Some(session)=&self.online_session{
+                        let previous=owned_layers::order(&self.project);
+                        session.align(&mut self.project,&keys);
+                        if previous!=owned_layers::order(&self.project){self.remap_layers(active,true);}
+                    }
+                }
                 OnlineEvent::Edits(edits) => {
                     let result = self.online_session.as_ref()
                         .map(|session| session.ingest_remote_edits(&mut self.project, &edits));
@@ -2520,7 +2552,13 @@ impl StickApp {
                         None => {}
                     }
                 }
-                OnlineEvent::Snapshot(project) => {
+                OnlineEvent::Snapshot(mut project) => {
+                    let active=self.project.layers.get(self.active_layer_idx).map(|l|l.room_key);
+                    project.onion_skin=self.project.onion_skin.clone();
+                    project.xp_credited_frames.clone_from(&self.project.xp_credited_frames);
+                    for l in &mut project.layers{
+                        if let Some(old)=self.project.layers.iter().find(|prev|prev.room_key==l.room_key){l.visible=old.visible;}
+                    }
                     if self.has_unsaved_changes {
                         if let Err(err) = persistence::atomic_save::write_recovery_snapshot(&self.project, "online_before_resync") {
                             self.online_message = format!("Cannot back up local work: {}", err);
@@ -2530,6 +2568,8 @@ impl StickApp {
                     self.reset_edit_targets();
                     self.stop_playback();
                     self.project = project;
+                    self.remap_layers(active,true);
+                    self.extras.joined=false;
                     self.layer_settings_window = None;
                     self.layer_effect_window = None;
                     if let Some(session) = &self.online_session { session.set_baseline(&self.project); }
@@ -2600,7 +2640,7 @@ impl StickApp {
                     }
                     self.status_message=self.online_message.clone();
                 }
-                OnlineEvent::Notice(message) => self.online_message = message,
+                OnlineEvent::Notice(message) => {self.status_message=message.clone();self.online_message=message;},
                 OnlineEvent::Disconnected(message) => {
                     self.extras.chat=Default::default();
                     if self.online_session.as_ref().is_some_and(|s|s.is_host && s.internet &&
@@ -2620,12 +2660,14 @@ impl StickApp {
                 }
             }
         }
+        self.personal_layer_on_join();
         if self.online_session.is_some() || self.online_discovery.is_some() {
             ctx.request_repaint_after(Duration::from_millis(160));
         }
     }
 
     fn leave_online_session(&mut self) {
+        self.extras.joined=false;
         self.extras.chat=Default::default();
             self.room_view.avatars.clear(); self.pending_online_rename=None;
         self.online_participants.clear();
@@ -2733,7 +2775,7 @@ impl StickApp {
     }
 
     fn is_active_layer_locked(&self) -> bool {
-        if self.view_only() { return true; }
+        if !self.owns(self.active_layer_idx) { return true; }
         self.project.layers.get(self.active_layer_idx).map(|l| l.locked || l.is_pose_rig || l.is_perspective_guide()).unwrap_or(false)
     }
 
@@ -2934,7 +2976,15 @@ impl StickApp {
         }
     }
 
-    fn restore_snapshot(&mut self, snap: HistorySnapshot) {
+    fn restore_snapshot(&mut self, mut snap: HistorySnapshot) {
+        if let Some(s)=&self.online_session{
+            if owned_layers::protected(&self.project){
+                let key=snap.project.layers.get(snap.active_layer_idx).map(|l|l.room_key);
+                owned_layers::personal(&self.project,&mut snap.project,s.member_id(),s.can_reorder());
+                snap.active_layer_idx=snap.project.layers.iter().position(|l|Some(l.room_key)==key).unwrap_or(0);
+                snap.timeline_length=snap.project.total_frames;
+            }
+        }
         self.erasing_cel=None;
         self.timeline_delete_focus=false;
         if self.is_playing {self.is_playing=false;self.stop_audio_playback();}
@@ -3123,7 +3173,7 @@ impl StickApp {
     }
 
     fn push_undo_snapshot(&mut self, snapshot: HistorySnapshot) {
-        if self.undo_stack.len() >= 60 { self.undo_stack.remove(0); }
+        if self.undo_stack.len() >= 100 { self.undo_stack.remove(0); }
         self.undo_stack.push(snapshot);
         self.redo_stack.clear();
     }
@@ -3191,7 +3241,7 @@ impl StickApp {
             self.save_undo_state();
             let mut keyframes=std::collections::BTreeMap::new();
             keyframes.insert(1,FrameData::default());
-            self.project.layers.push(Layer {
+            self.project.layers.push(Layer { room_key:0, annotations:Default::default(),
                 name:"Perspective Guide".into(),visible:true,locked:false,is_guide:true,
                 is_pose_rig:false,is_reference:false,xp_first_paint_rewarded:false,
                 opacity:1.0,effect:LayerEffectPreset::None,keyframes,background:None,
@@ -3932,7 +3982,7 @@ impl StickApp {
             } else {
                 let mut keyframes = std::collections::BTreeMap::new();
                 keyframes.insert(1, FrameData::default());
-                let rig = Layer {
+                let rig = Layer { room_key:0, annotations:Default::default(),
                     name: "Pose Rig".to_string(),
                     visible: true,
                     locked: self.project.pose_guide.locked,
@@ -4093,19 +4143,24 @@ impl StickApp {
     }
 
     fn finish_freehand_stroke(&mut self, endpoint: Option<egui::Pos2>, now_time: f64) {
+        let straight=std::mem::take(&mut self.extras.straight);
+        if let Some(end)=endpoint.filter(|_|straight){
+            let force=self.current_stroke.as_ref().and_then(|s|s.points.last()).map_or(1.,|p|p.pressure);
+            self.constrain_line(end,force);
+        }
         self.stabilized_cursor = None;
         let Some(mut stroke) = self.current_stroke.take() else { return };
-        if let (Some(raw), Some(last)) = (endpoint.filter(|_| !stroke.is_vector), stroke.points.last()) {
+        if let (Some(raw), Some(last)) = (endpoint.filter(|_| !stroke.is_vector && !straight), stroke.points.last()) {
             let end = self.snap_drawing_point(egui::pos2(last.x, last.y), raw);
             if (last.x - end.x).hypot(last.y - end.y) > 0.75 {
                 stroke.points.push(StrokePoint { x: end.x, y: end.y, pressure: last.pressure });
             }
         }
-        if !stroke.is_vector {
+        if !stroke.is_vector && !straight {
             self.brush_library.engine.finish(&mut stroke.points,stroke.base_width);
         }
         let lang = self.config.lang;
-        let smart_shape=if self.config.smart_shape_enabled {
+        let smart_shape=if !straight && self.config.smart_shape_enabled {
             drawing_power::recognize_smart_shape(&stroke.points)
         } else {None};
         if let Some(recognized)=smart_shape {
@@ -4413,6 +4468,7 @@ impl StickApp {
     fn copy_frame(&mut self, layer_idx: usize, frame_idx: usize) {
         if !(1..=self.project.total_frames).contains(&frame_idx) { return; }
         if let Some(layer) = self.project.layers.get(layer_idx) {
+            self.extras.clip=None;
             self.clipboard_frame = Some(self.project.evaluate_layer_at_frame(layer, frame_idx));
             self.play_sfx(SfxType::UiClick);
         }
@@ -4425,12 +4481,13 @@ impl StickApp {
             return false;
         }
         let Some(layer)=self.project.layers.get(layer_idx) else{return false};
+        self.extras.clip=None;
         self.clipboard_frame=Some(self.project.evaluate_layer_at_frame(layer,frame_idx));
         self.edit_timeline_frame(layer_idx,frame_idx,timeline_ops::FrameAction::BlankKeyframe)
     }
 
     fn paste_frame(&mut self, layer_idx: usize, frame_idx: usize) {
-        if self.view_only(){return;}
+        if !self.owns(layer_idx){return;}
         if !(1..=timeline_ops::MAX_TIMELINE_FRAMES).contains(&frame_idx)
             || !self.project.layers.get(layer_idx).is_some_and(|layer| !layer.locked && !layer.is_perspective_guide())
         {
@@ -4450,12 +4507,14 @@ impl StickApp {
     }
 
     fn edit_timeline_frame(&mut self, layer: usize, frame: usize, action: timeline_ops::FrameAction) -> bool {
-        if self.view_only(){return false;}
+        if !self.owns(layer){return false;}
+        if action==timeline_ops::FrameAction::DeleteFrame && self.online_session.is_some(){return false;}
         if action==timeline_ops::FrameAction::DeleteLayerFrame {
             let address=advanced_timeline::CelAddress{layer,frame};
             let targets=if self.advanced_selected_cels.contains(&address) {
                 self.advanced_selected_cels.as_slice()
             } else {std::slice::from_ref(&address)};
+            if targets.iter().any(|c|!self.owns(c.layer)){return false;}
             let first=targets.iter().filter(|c|c.layer==layer).map(|c|c.frame).min().unwrap_or(frame);
             let count=targets.len();
             let snapshot=self.take_snapshot();
@@ -4686,6 +4745,7 @@ impl StickApp {
         self.save_undo_state();
         if Self::media_layer_is_import_only(&self.project.layers[layer_index]) {
             let mut copy=self.project.layers[layer_index].clone();
+            copy.room_key=0;
             copy.name=format!("{} Copy",copy.name);
             copy.locked=false;
             copy.xp_first_paint_rewarded=false;
@@ -4876,6 +4936,7 @@ impl StickApp {
 
     fn replace_document(&mut self, project: AniProject) {
         self.extras.smudge.cancel();
+        self.extras.clip=None;self.clipboard_frame=None;self.extras.straight=false;
         self.extras.picker_open=false;
         self.discard_pending=false;
         self.reset_edit_targets();
@@ -4991,7 +5052,7 @@ impl StickApp {
             kf.insert(self.current_frame, fd);
             self.commit_timeline_duration(self.current_frame);
             self.advanced_selected_cels.clear();
-            self.project.layers.insert(0, Layer { name: format!("Img_{}", img_name), visible: true, locked: false, is_guide: false, is_pose_rig: false, background: None, is_reference: false, xp_first_paint_rewarded: false, opacity: 1.0, effect: LayerEffectPreset::None, keyframes: kf });
+            self.project.layers.insert(0, Layer { room_key:0, annotations:Default::default(), name: format!("Img_{}", img_name), visible: true, locked: false, is_guide: false, is_pose_rig: false, background: None, is_reference: false, xp_first_paint_rewarded: false, opacity: 1.0, effect: LayerEffectPreset::None, keyframes: kf });
             self.active_layer_idx = 0;
             self.clear_cel_selection();
             self.selected_media_idx = Some(0);
@@ -5063,7 +5124,7 @@ impl StickApp {
                     kf.insert(self.current_frame + i, fd);
                 }
                 self.advanced_selected_cels.clear();
-                self.project.layers.insert(0, Layer { name: "Video_Layer".to_string(), visible: true, locked: false, is_guide: false, is_pose_rig: false, background: None, is_reference: false, xp_first_paint_rewarded: false, opacity: 1.0, effect: LayerEffectPreset::None, keyframes: kf });
+                self.project.layers.insert(0, Layer { room_key:0, annotations:Default::default(), name: "Video_Layer".to_string(), visible: true, locked: false, is_guide: false, is_pose_rig: false, background: None, is_reference: false, xp_first_paint_rewarded: false, opacity: 1.0, effect: LayerEffectPreset::None, keyframes: kf });
                 self.active_layer_idx = 0;
                 self.clear_cel_selection();
                 self.selected_media_idx = Some(0);
@@ -6386,8 +6447,8 @@ impl eframe::App for StickApp {
                 (i.modifiers.ctrl && i.key_pressed(egui::Key::Y)) || (i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Z)),
                 i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::S),
                 i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::S),
-                i.modifiers.ctrl && i.key_pressed(egui::Key::C),
-                i.modifiers.ctrl && i.key_pressed(egui::Key::V),
+                (i.modifiers.ctrl && i.key_pressed(egui::Key::C)) || i.events.iter().any(|e|matches!(e,egui::Event::Copy)),
+                (i.modifiers.ctrl && i.key_pressed(egui::Key::V)) || i.events.iter().any(|e|matches!(e,egui::Event::Paste(_))),
                 i.modifiers.ctrl && i.key_pressed(egui::Key::K),
                 i.key_pressed(egui::Key::Delete),
                 i.key_pressed(egui::Key::F10),
@@ -6535,8 +6596,9 @@ impl eframe::App for StickApp {
             if ctrl_y { self.redo(); }
             if ctrl_shift_s { self.trigger_save_as(); }
             else if ctrl_s { self.trigger_save(); }
-            if ctrl_c { self.copy_frame(self.active_layer_idx, self.current_frame); }
-            if ctrl_v { self.paste_frame(self.active_layer_idx, self.current_frame); }
+            let cut=ctx.input(|i|(i.modifiers.ctrl && i.key_pressed(egui::Key::X)) || i.events.iter().any(|e|matches!(e,egui::Event::Cut)));
+            if ctrl_c || cut { self.copy_art(cut); }
+            if ctrl_v { self.paste_art(); }
             if zoom_in_nav { self.zoom_level = (self.zoom_level * 1.045).clamp(0.1, 6.0); ctx.request_repaint(); }
             if zoom_out_nav { self.zoom_level = (self.zoom_level / 1.045).clamp(0.1, 6.0); ctx.request_repaint(); }
             if pan_right_nav { self.pan_offset.x += 18.0; ctx.request_repaint(); }
@@ -6557,7 +6619,7 @@ impl eframe::App for StickApp {
                 if sc_next && self.current_frame < self.timeline_length.max(30) { self.jump_to_frame(self.current_frame + 1); }
             }
 
-            if sc_reset_canvas { self.pan_offset = egui::Vec2::ZERO; self.zoom_level = 0.75; self.canvas_rotation_deg = 0.0; self.canvas_flip_h = false; self.canvas_flip_v = false; }
+            if sc_reset_canvas {self.reset_view();}
             if sc_flip_canvas_h { self.canvas_flip_h = !self.canvas_flip_h; ctx.request_repaint(); }
             if sc_flip_canvas_v { self.canvas_flip_v = !self.canvas_flip_v; ctx.request_repaint(); }
             // The retired Selection shortcut remains a compatibility alias for Transform.
@@ -7598,6 +7660,7 @@ impl eframe::App for StickApp {
                         ui.colored_label(egui::Color32::from_rgb(245, 193, 82),
                             tr(lang, "HOST: Your PC is the room server", "هوست: جهازك هو سيرفر الغرفة"));
                         if session.internet {
+                            room_ui::listing_controls(ui,lang,session);
                             let target=session.internet_invite.lock().ok().and_then(|value|value.clone());
                             if let Some(target)=target {
                                 if let Ok(invite)=online_invite::make_invite(&target,&code,self.online_mode==OnlineMode::Animation) {
@@ -7681,6 +7744,10 @@ impl eframe::App for StickApp {
                                             self.pending_online_rename=Some((participant.id,participant.name.clone()));
                                             ui.close_menu();
                                         }
+                                        let mut order=participant.can_reorder;
+                                        if ui.checkbox(&mut order,tr(lang,"Reorder own layers","تحريك ليراته فوق وتحت")).changed(){
+                                            if let Err(err)=session.allow_reorder(participant.id,order){self.online_message=err;}
+                                        }
                                         let mut allowed=participant.can_draw;
                                         if ui.checkbox(&mut allowed,tr(lang,"Allow drawing","السماح بالرسم")).changed(){
                                             if let Err(err)=session.allow_drawing(participant.id,allowed){self.online_message=err;}
@@ -7743,6 +7810,8 @@ impl eframe::App for StickApp {
                                 "لما تخرج بشكل عادي، أقدم مشارك موجود بيستلم الاستضافة. لو الجهاز فصل فجأة، الغرفة ممكن تقفل.",studio_ui::SKY);
                         });
                         if ui.small_button(tr(lang, "Sync full project", "مزامنة المشروع بالكامل")).clicked() { resync = true; }
+                    }else if ui.small_button(tr(lang,"Reload from host","تحديث من المضيف")).clicked(){
+                        session.request_refresh();
                     }
                     if ui.add(egui::Button::new(
                         tr(lang,"📄 Online Guide","📄 دليل الأونلاين"))
@@ -7909,7 +7978,7 @@ impl eframe::App for StickApp {
                         ui.menu_button(tr(lang,"View","العرض"),|ui|{
                             if ui.button(tr(lang,"Zoom in +15%","تكبير +15%")).clicked(){self.zoom_level=(self.zoom_level*1.15).clamp(0.1,6.0);}
                             if ui.button(tr(lang,"Zoom out -15%","تصغير -15%")).clicked(){self.zoom_level=(self.zoom_level/1.15).clamp(0.1,6.0);}
-                            if ui.button(tr(lang,"Center canvas (R)","توسيط الكانفا (R)")).clicked(){self.zoom_level=0.75;self.pan_offset=egui::Vec2::ZERO;}
+                            if ui.button(tr(lang,"Center canvas (R)","توسيط الكانفا (R)")).clicked(){self.reset_view();}
                             if ui.button(tr(lang,"Fullscreen (F10)","ملء الشاشة (F10)")).clicked(){
                                 self.is_fullscreen=!self.is_fullscreen;
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
@@ -8177,8 +8246,9 @@ impl eframe::App for StickApp {
                     let mut kf = std::collections::BTreeMap::new();
                     kf.insert(1, Default::default());
                     self.advanced_selected_cels.clear();
-                    self.project.layers.insert(0, Layer { name: format!("Layer_{}", self.project.layers.len() + 1), visible: true, locked: false, is_guide: false, is_pose_rig: false, background: None, is_reference: false, xp_first_paint_rewarded: false, opacity: 1.0, effect: LayerEffectPreset::None, keyframes: kf });
-                    self.active_layer_idx = 0;
+                    let pos=if self.online_session.as_ref().is_some_and(|s|!s.can_reorder()){self.project.layers.len()}else{0};
+                    self.project.layers.insert(pos, Layer { room_key:0, annotations:Default::default(), name: format!("Layer_{}", self.project.layers.len() + 1), visible: true, locked: false, is_guide: false, is_pose_rig: false, background: None, is_reference: false, xp_first_paint_rewarded: false, opacity: 1.0, effect: LayerEffectPreset::None, keyframes: kf });
+                    self.active_layer_idx = pos;
                     self.has_unsaved_changes = true;
                 }
                 if ui.add_enabled(!selected_is_pose_rig,
@@ -8271,7 +8341,7 @@ impl eframe::App for StickApp {
                     }
                     let (lock_rect, lock_resp) = ui.allocate_exact_size(
                         egui::vec2(27.0,27.0),egui::Sense::click());
-                    draw_layer_status_icon(ui.painter(),lock_rect,layer.locked,false);
+                    draw_layer_status_icon(ui.painter(),lock_rect,layer.locked || self.online_session.as_ref().is_some_and(|s|s.member_id()!=owned_layers::owner(layer.room_key)),false);
                     if lock_resp.on_hover_text(tr(lang, "Lock or unlock layer", "اقفل أو افتح قفل اللير")).clicked() {
                         dock_lock_toggle = Some(idx);
                     }
@@ -8296,6 +8366,12 @@ impl eframe::App for StickApp {
                             let display_name=if layer.is_pose_rig {
                                 tr(lang,"Pose Rig","هيكل الوضعية")
                             } else if layer.is_perspective_guide() {tr(lang,"Perspective Guide","طبقة المنظور")} else { layer.name.clone() };
+                            let display_name=if let Some(s)=&self.online_session {
+                                let user=owned_layers::owner(layer.room_key);
+                                let name=if user==s.member_id(){tr(lang,"Me","أنا")}
+                                    else{self.online_participants.iter().find(|p|p.id==user).map(|p|fix_ar(&p.name)).unwrap_or_else(||format!("#{user}"))};
+                                format!("{name} • {display_name}")
+                            }else{display_name};
                             let response=ui.selectable_label(selected_row,
                                 egui::RichText::new(display_name).strong().size(14.0));
                             let stroke_count: usize = layer.keyframes.values().map(|f| f.strokes.len()).sum();
@@ -8674,6 +8750,7 @@ impl eframe::App for StickApp {
         if let Some(idx) = paste_layer_index {
             if let Some(mut cloned) = self.layer_clipboard.clone() {
                 self.save_undo_state();
+                cloned.room_key=0;
                 cloned.name = format!("{} Copy", cloned.name);
                 cloned.xp_first_paint_rewarded = false;
                 cloned.locked = false;
@@ -8744,10 +8821,13 @@ impl eframe::App for StickApp {
                     });
                 });
         }
-        if let Some((index, action)) = layer_menu_action {
+        if let Some((index,action))=layer_menu_action.filter(|(i,action)|self.owns(*i) &&
+            (!matches!(action,layer_ops::LayerAction::MoveUp|layer_ops::LayerAction::MoveDown) ||
+              self.online_session.as_ref().is_none_or(|s|s.can_reorder()))) {
             self.save_undo_state();
             match layer_ops::apply_layer_action(&mut self.project, index, action) {
                 Ok(new_index) => {
+                    if action==layer_ops::LayerAction::Duplicate{self.project.layers[new_index].room_key=0;}
                     self.active_layer_idx = new_index;
                     self.advanced_selected_cels.clear();
                     self.selected_stroke_indices.clear();
@@ -8925,6 +9005,7 @@ impl eframe::App for StickApp {
                     {
                         self.has_unsaved_changes = true;
                     }
+                    self.tags_menu(ui,lang);
                     ui.separator();
                     ui.group(|ui|{
                         ui.horizontal(|ui|{
@@ -9249,6 +9330,11 @@ impl eframe::App for StickApp {
                                         cr.shrink(1.5),4.0,
                                         egui::Stroke::new(2.5_f32,egui::Color32::from_rgb(65,235,115)));
                                 }
+                                if let Some(note)=layer.annotations.get(&f){
+                                    let badge=egui::Rect::from_center_size(cr.center_top()+egui::vec2(0.,8.),egui::vec2(cr.width().min(16.),15.));
+                                    note.paint(ui,badge);
+                                    cresp.clone().on_hover_text(fix_ar(&note.label));
+                                }
                                 if cresp.clicked() && !layer.is_perspective_guide() {
                                      timeline_seek = Some((l_idx, f));
                                     timeline_cell_clicked = true;
@@ -9303,7 +9389,7 @@ impl eframe::App for StickApp {
                                         advanced_relocate_request=Some((selection,dy,dx,mode));
                                     }
                                 }
-                                let is_locked = layer.locked;
+                                let is_locked = layer.locked || self.online_session.as_ref().is_some_and(|s|!s.can_draw() || s.member_id()!=owned_layers::owner(layer.room_key));
                                 if !is_b && !layer.is_perspective_guide() {
                                      cresp.context_menu(|ui| {
                                         // The timeline cell may be only a few pixels wide.
@@ -9809,13 +9895,14 @@ impl eframe::App for StickApp {
                 ctx.request_repaint();
             }
         }
-        if let Some((idx, action)) = timeline_layer_action {
+        if let Some((idx, action)) = timeline_layer_action.filter(|(idx,_)|self.owns(*idx)) {
             if action == layer_ops::LayerAction::Delete {
                 self.pending_delete_layer=Some(idx);
             } else {
                 self.save_undo_state();
                 match layer_ops::apply_layer_action(&mut self.project,idx,action) {
                     Ok(selected) => {
+                        if action==layer_ops::LayerAction::Duplicate{self.project.layers[selected].room_key=0;}
                         self.active_layer_idx=selected;
                          self.advanced_selected_cels.clear();
                          self.clear_cel_selection();
@@ -9937,7 +10024,9 @@ impl eframe::App for StickApp {
         if let Some((selected,layer_delta,frame_delta,mode))=advanced_relocate_request {
             // Rejected drags must not create an Undo snapshot.
             let mut next=self.project.clone();
-            let prepared=advanced_timeline::materialize_selected_exposures(&mut next,&selected,false);
+            let prepared=if selected.iter().any(|c|!self.owns(c.layer) || !self.owns((c.layer as i64+i64::from(layer_delta)) as usize)){
+                Err("Choose your own layers")
+            }else{advanced_timeline::materialize_selected_exposures(&mut next,&selected,false)};
              let result=if let Err(reason)=prepared { Err(reason) }
              else if mode==advanced_timeline::RelocateMode::Move
                 && layer_delta==0 && selected.len()==1 {
@@ -9989,7 +10078,11 @@ impl eframe::App for StickApp {
                 draw_system_hud_chrome(&painter,canvas_rect.shrink(7.0));
             }
             let center = canvas_rect.center() + self.pan_offset;
-            let scale = self.zoom_level.max(0.1);
+            if self.extras.fit{
+                self.zoom_level=editing::fit(canvas_rect.size(),self.project.width,self.project.height);
+                self.extras.fit=false;
+            }
+            let scale = self.zoom_level.max(0.00001);
             let (stage_w, stage_h) = (self.project.width as f32, self.project.height as f32);
             let stage_rect = egui::Rect::from_center_size(center, egui::vec2(stage_w, stage_h) * scale);
 
@@ -10612,7 +10705,10 @@ impl eframe::App for StickApp {
                                 let sample=forces.at(pos).map_or(pressure,|raw|stylus::response(raw,
                                     self.config.tablet_min_pressure,self.config.tablet_pressure_sensitivity));
                                 if sample<=0.001{continue;}
-                                self.append_freehand_sample(point, previous, sample, stabilization);
+                                self.extras.straight=!vector && ctx.input(|i|i.modifiers.shift);
+                                if self.extras.straight && self.current_stroke.is_some(){
+                                    self.constrain_line(point,sample);
+                                }else{self.append_freehand_sample(point, previous, sample, stabilization);}
                                 previous = Some(point);
                             }
                         }
@@ -11246,7 +11342,7 @@ impl eframe::App for StickApp {
             // the current frame. Only active in Animation workspace. No
             // changes to saved data and never exported as actual artwork.
             if self.workspace_mode == WorkspaceMode::AnimationStudio
-                && self.project.onion_skin.enabled
+                && !self.is_playing && self.project.onion_skin.enabled
             {
                 let settings = &self.project.onion_skin;
                 for ghost in onion_skin::ghost_frames(
@@ -11868,15 +11964,40 @@ impl eframe::App for StickApp {
         // Relay all document mutations after each UI frame, including erasing,
         // layer operations, frame/keyframe changes, fills, text and transform.
         if let Some(session) = &self.online_session {
-            if let Some(document)=session.viewer_restore(&self.project) {
+            if session.can_draw() && self.project.layers.iter().any(|l|l.room_key==0){
+                owned_layers::assign(&mut self.project,session.member_id());
+            }
+            // Pointer-only repaints do not need to traverse the full document.
+            let editing=ctx.input(|i|i.pointer.any_down() || i.pointer.any_released() ||
+                i.events.iter().any(|e|matches!(e,egui::Event::Key{..}|egui::Event::Copy|egui::Event::Cut|egui::Event::Paste(_))));
+            let due=self.extras.next_sync.is_none_or(|t|t<=std::time::Instant::now());
+            if !editing && !due{
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }else if let Some(mut document)=session.viewer_restore(&self.project) {
+                document.onion_skin=self.project.onion_skin.clone();
                 self.project=document;
                 self.current_stroke=None;
                 self.undo_stack.clear();
                 self.redo_stack.clear();
                 self.refresh_online_timeline();
                 self.status_message=tr(lang,"Drawing disabled by host","المضيف أوقف الرسم لحسابك");
-            } else if let Err(err) = session.sync_local_changes(&self.project) {
-                self.online_message = format!("Online sync: {err}");
+            } else if let Err(err) = if self.current_stroke.is_some() {Ok(())} else {
+                self.extras.next_sync=Some(std::time::Instant::now()+Duration::from_millis(100));
+                session.sync_local_changes(&self.project)
+            } {
+                if let Some(doc)=session.restore_known(){
+                    if err.contains("packet limit"){
+                        let _=persistence::atomic_save::write_recovery_snapshot(&self.project,"before_oversize");
+                    }
+                    self.project=doc;
+                    self.refresh_online_timeline();
+                }
+                self.online_message = match err.as_str(){
+                    "Another artist owns this layer"=>tr(lang,"Select your own layer","اختار لير من ليراتك"),
+                    "Reordering disabled by host"=>tr(lang,"Reordering disabled by host","المضيف منع تحريك الليرات"),
+                    "Only the host can change project settings"=>tr(lang,"Project settings are host-only","إعدادات المشروع عند المضيف بس"),
+                    _=>format!("Online sync: {err}")
+                };
                 self.status_message = self.online_message.clone();
             }
         }
@@ -12201,7 +12322,7 @@ mod tool_discovery_tests {
             });
             keyframes.insert(frame,data);
         }
-        let mut layer=Layer{name:"Video".into(),visible:true,locked:false,is_guide:false,is_pose_rig: false, background: None,is_reference:false,
+        let mut layer=Layer{ room_key:0, annotations:Default::default(),name:"Video".into(),visible:true,locked:false,is_guide:false,is_pose_rig: false, background: None,is_reference:false,
             xp_first_paint_rewarded:false,opacity:1.0,effect:LayerEffectPreset::None,keyframes};
         assert_eq!(StickApp::video_layer_range(&layer),Some((5,8)));
         assert!(StickApp::move_video_layer(&mut layer,20,100));
@@ -12216,7 +12337,7 @@ mod tool_discovery_tests {
             path:"image.png".into(),media_type:MediaType::Image,x:0.0,y:0.0,
             width:100.0,height:100.0,rotation_deg:0.0,flip_h:false,flip_v:false,
         });
-        let mut layer=Layer{name:"Image".into(),visible:true,locked:false,is_guide:false,is_pose_rig: false, background: None,is_reference:false,
+        let mut layer=Layer{ room_key:0, annotations:Default::default(),name:"Image".into(),visible:true,locked:false,is_guide:false,is_pose_rig: false, background: None,is_reference:false,
             xp_first_paint_rewarded:false,opacity:1.0,effect:LayerEffectPreset::None,keyframes:std::collections::BTreeMap::from([(3,data)])};
         assert_eq!(StickApp::image_layer_range(&layer,30),Some((3,30)));
         assert!(StickApp::set_image_layer_end(&mut layer,12,30));
@@ -12248,7 +12369,7 @@ mod tool_discovery_tests {
         data.media_items.push(MediaItem{
             path:"still.png".into(),media_type:MediaType::Image,x:0.,y:0.,
             width:100.,height:100.,rotation_deg:0.,flip_h:false,flip_v:false});
-        let mut layer=Layer{name:"Still".into(),visible:true,locked:false,is_guide:false,is_pose_rig: false, background: None,is_reference:false,
+        let mut layer=Layer{ room_key:0, annotations:Default::default(),name:"Still".into(),visible:true,locked:false,is_guide:false,is_pose_rig: false, background: None,is_reference:false,
             xp_first_paint_rewarded:false,opacity:1.0,effect:LayerEffectPreset::None,
             keyframes:std::collections::BTreeMap::from([(3,data)])};
         assert!(StickApp::set_image_layer_end(&mut layer,12,30));
@@ -12266,7 +12387,7 @@ mod tool_discovery_tests {
         data.media_items.push(MediaItem{
             path:"still.png".into(),media_type:MediaType::Image,x:0.,y:0.,
             width:100.,height:100.,rotation_deg:0.,flip_h:false,flip_v:false});
-        let mut layer=Layer{name:"Still".into(),visible:true,locked:false,is_guide:false,is_pose_rig: false, background: None,is_reference:false,
+        let mut layer=Layer{ room_key:0, annotations:Default::default(),name:"Still".into(),visible:true,locked:false,is_guide:false,is_pose_rig: false, background: None,is_reference:false,
             xp_first_paint_rewarded:false,opacity:1.0,effect:LayerEffectPreset::None,
             keyframes:std::collections::BTreeMap::from([(3,data)])};
         assert!(StickApp::set_image_layer_end(&mut layer,30,30));

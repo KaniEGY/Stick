@@ -1,6 +1,6 @@
 # Stick Online — friends over the Internet and LAN
 
-Stick is **hosted on the creator's own computer**. In LAN mode it listens on TCP 47554 for collaborators and uses UDP 47553 to discover rooms. Protocol v8 carries document edits and live canvas pointers through the host.
+Stick is **hosted on the creator's own computer**. In LAN mode it listens on TCP 47554 for collaborators and uses UDP 47553 to discover rooms. Protocol v9 carries document edits and live canvas pointers through the host.
 
 While viewing the same frame, you see each artist's name and roster color beside their pointer. Each viewer can zoom, pan, rotate or flip the canvas independently. The pointer hides when the artist leaves the stage, switches frames or disconnects. Stick also hides a pointer after six seconds without a fresh position. Pointers exist only during the session.
 
@@ -10,26 +10,32 @@ While viewing the same frame, you see each artist's name and roster color beside
 
 ٢. اختار رسم أو أنيميشن واكتب اسم الغرفة. ممكن تختار صورة. كلمة السر اختيارية، لو حطيتها لازم تكون ٤ حروف أو أرقام على الأقل. يفضّل تختار كلمة أطول. ابعت الدعوة وكلمة السر بشكل منفصل لأشخاص موثوقين.
 
-٣. للدخول اختار «انضمام لغرفة» والصق رابط الدعوة كامل. تقدر تخفي صورة حسابك قبل الدخول. تقدر كمان تفتح «الغرف الموجودة» وتبحث بالاسم أو رقم الغرفة. عشان غرفة الإنترنت تظهر في البحث، المضيف بيفعّل الاختيار عند الإنشاء. الاسم والصورة والدعوة وحالة الغرفة هيتنشروا على خوادم نوستر العامة وممكن يفضلوا محفوظين عندها. كود الغرفة المكوّن من ٨ أرقام مختلف عن كلمة السر.
+٣. اختار «إنشاء وإظهار الغرفة للجميع» أو «إنشاء غرفة بالدعوة فقط». لو الغرفة ظاهرة، الاسم والصورة ورابط الدعوة وحالة الغرفة بيتنشروا على خوادم عامة ممكن تحتفظ بيهم. لو مفيش كلمة سر أي حد يقدر يدخل. فوق اللوحة هتلاقي حالة النشر وزر نسخ رقم الغرفة. تقدر توقف الإعلان أو تظهر الغرفة تاني. إخفاء الغرفة مش بيلغي الروابط اللي اتبعتت قبل كده. بعد نقل الاستضافة المضيف الجديد يقدر يظهر الغرفة من نفس المكان.
 
-٤. من قائمة المضيف تقدر تغيّر اسم الضيف في الغرفة وتوقف أو تسمح بالرسم. لما تخرج من زر «مغادرة الغرفة» أقدم ضيف لسه متصل بيستلم الاستضافة. الضيوف الجدد هيحتاجوا دعوة جديدة.
+للدخول افتح «الغرف الموجودة». ابحث بالاسم أو برقم الغرفة المكوّن من ٨ أرقام. لو الإعلان مش ظاهر خلّي صاحبك يبعتلك الدعوة من فوق اللوحة والصق الرابط كله في البحث أو «انضمام لغرفة». اتأكد إنكم محدّثين البرنامج، وإن صاحبك اختار إنترنت لو أنتم على شبكات مختلفة. لو نسخة واحد منكم أقدم من ٤٫٧ احفظوا المشروع وحدّثوا وافتحوا غرفة جديدة.
+
+٤. كل رسام يقدر يعدّل ليراته وفريماته ويحرّك ليراته فوق أو تحت باقي الليرات. زر العين وجلد البصل بيغيّروا العرض عندك بس. لو احتجت نسخة جديدة اضغط «تحديث من المضيف» بعد حفظ شغلك. من قائمة المضيف تقدر تغيّر اسم الضيف في الغرفة وتوقف أو تسمح بالرسم. لما تخرج من زر «مغادرة الغرفة» أقدم ضيف لسه متصل بيستلم الاستضافة. الضيوف الجدد هيحتاجوا دعوة جديدة.
 
 ٥. دعوات الإنترنت بتستخدم خوادم ربط خارجية، وممكن المشاركين يشوفوا عنوان جهازك. الاتصال المحلي المباشر غير مشفّر. لو الجهاز فصل فجأة مفيش ضمان لنقل الاستضافة، فاحفظ نسخة من شغلك.
 
-## Available rooms (4.5)
+## Available rooms and layer ownership (4.7)
 
-Search by name or the eight-digit ID. LAN / Tailscale hosts answer local discovery requests. Public Internet listings are optional. A host must enable listing when creating the room. The browser queries public Nostr relays and refreshes every 30 seconds while open. Listings can lag occupancy changes or remain visible for up to 105 seconds after exit. After host transfer use the new invitation. The new host does not automatically consent to publication.
+Update everyone before joining. Public Internet rooms can be found by name or eight-digit ID, including Arabic digits. Invite-only rooms need a full link. The browser also checks LAN and Tailscale. Hosts can publish a running room, check whether a relay served the announcement, retry or stop listing above the canvas. After a transfer the new host chooses whether to publish again. When search is incomplete, paste the host's entire invitation into the search bar or Join room. Posting a visitor request via a link still requires host approval. Protect private work with a unique password.
 
-The public announcement includes the Iroh invitation, title, ID, mode, optional 32×32 thumbnail, lock status, occupancy and capacity. Public relays can retain announcements. The listing contains no password, project, artist roster or local file paths. Names and IDs are discovery hints. For a private room leave public listing off and share the full invitation and password separately. Relay access is best effort. A stale or missing listing does not prevent direct invitations.
+The host owns the initial project layers. Each incoming artist gets a separate layer and may add others. Only its owner may change a layer or its keys. Host controls can disable reordering independently from drawing. Visibility, playhead position and onion-skin preferences belong to each editor. Shared document properties such as frame rate and canvas dimensions are host controls. Use Reload from host to request a fresh snapshot. Save work locally before reloading. Ownership is session-specific and rejoining without a handoff creates a new identity.
 
-Visible pen and line previews use up to 96 sample points and refresh up to 25 times a second. They are transient. The final stroke syncs on release. Selections and symbol editing send only the committed edit. Stable mark IDs keep successive personal undo and redo across peers' ink edits. History stops at incompatible structural edits or a full host resync.
+The browser retries after 12 seconds on an empty or failed search and otherwise refreshes every 24 seconds while open. Announcements expire after 105 seconds. Cached results may briefly outlive them. Stopping an announcement leaves previously shared invitations valid.
 
-## Internet invitation (Stick 4.5)
+The public announcement includes the Iroh invitation, title, ID, mode, optional 32×32 thumbnail, lock status, occupancy and capacity. Public relays can retain announcements. The listing contains no password, project, artist roster or local file paths. Names and IDs are discovery hints. For a private room choose Invite only and share the full invitation and password separately. Relay access is best effort. A stale or missing listing does not prevent direct invitations.
 
-1. Both people save their work and update Stick. The host chooses **Online → Create room → Internet invitation**. Set a name, capacity and an optional password (at least four characters when set). Choose **Create and Start**.
+Visible pen and line previews use up to 96 sample points and refresh up to 25 times a second. They are transient. The final stroke syncs on release. Selections and symbol editing send only the committed edit. Personal undo preserves other artists’ current work. A full resync resets undo history.
+
+## Internet invitation (Stick 4.7)
+
+1. Both people save their work and update Stick. The host chooses **Online → Create room → Internet**. Set a name, capacity and an optional password (at least four characters when set). Choose **Create and list publicly** or **Create invite-only room**.
 2. Wait for **Copy internet invite** above the canvas. Send that text privately to trusted friends and send the password separately. Choose **Join Room**, paste the entire invite and enter the password if required. An unlisted Internet room needs an invitation.
 3. This option uses encrypted Iroh connections and n0 relays. Network providers and relays may see connection metadata and peers may see each other's IP addresses. Only invite people you trust with the shared project and editing access. Use a new invitation if the host restarts. On a normal exit, the oldest connected guest takes ownership using their own Iroh endpoint. Use the next host’s new invitation for future guests. A crash or network outage can still end the room.
-4. External media and brush files stay local. Use built-in brushes or install the same brushes on each PC. Keep snapshots below 8 MiB of serialized room data. If relays are unavailable, try again later or use the LAN / Tailscale option below.
+4. External media and brush files stay local. Use built-in brushes or install the same brushes on each PC. Snapshots are limited to 8 MiB on the wire and 64 MiB after decompression. If relays are unavailable, try again later or use the LAN / Tailscale option below.
 
 ## LAN / Tailscale rooms on different networks
 
@@ -71,7 +77,7 @@ Stick is provider-neutral here. If an external service gives the host a reachabl
 - TCP **47554** carries all edits and the joining snapshot.
 - UDP **47553** advertises rooms using LAN broadcast or unicast to visible Tailscale peers.
 - Two instances on the same PC can test `127.0.0.1:47554`.
-- Everyone in the room needs a protocol v8 build. Update together when moving from earlier builds.
+- Everyone in the room needs a protocol v9 build. Update together when moving from earlier builds.
 
 ## Troubleshooting
 

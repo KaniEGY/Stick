@@ -106,6 +106,15 @@ impl StickApp {
                             if control(ui,Icon::Heart,&tr(lang,"Supporters","المتبرعين"),ROSE,true,false).clicked(){
                                 self.show_support_dialog=true;
                             }
+                            ui.menu_button(if rtl{"AR"}else{"EN"},|ui|{
+                                for (language,label) in [(AppLang::Arabic,fix_ar("العربية")),(AppLang::English,"English".into())]{
+                                    if ui.selectable_value(&mut self.config.lang,language,label).clicked(){
+                                        self.config.save();
+                                        ui.close_menu();
+                                        ui.ctx().request_repaint();
+                                    }
+                                }
+                            }).response.on_hover_text(tr(lang,"Language","اللغة"));
                         });
                         if self.has_unsaved_changes {
                             ui.horizontal_wrapped(|ui|{

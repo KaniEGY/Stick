@@ -1,4 +1,4 @@
-# Stick 4.6.0
+# Stick 4.7.0
 
 **Stick من صنع هادي** · **Created by Hady** · [ابلكاش انميشن على يوتيوب](https://www.youtube.com/@%D8%A7%D8%A8%D9%84%D9%83%D8%A7%D8%B4-%D8%A7%D9%86%D9%85%D9%8A%D8%B4%D9%86)
 
@@ -6,36 +6,32 @@
 
 ### إيه الجديد؟
 
-- حدّثوا Stick كلكم قبل ما تدخلوا نفس الغرفة. شات الغرفة بيدعم العربي والإنجليزي والإيموجي، والرسائل مش بتتحفظ في المشروع.
-- مكتبة الفرش بقت في نص الشريط العلوي. اضغط على عيّنة الخط عشان تضبط الفرشة، واسحب رقم الحجم للتغيير السريع.
-- من فئة «حبر» اختار «الدمج»، وافتح المكتبة تاني عشان تختار لون البداية والنهاية ونسبة كل لون. التدرّج بيظهر لما ترفع القلم.
-- اختار «نحت / صباع» بمفتاح J وفعّل «مزج ألوان الراستر». اسحب بين لونين على نفس الطبقة، وتقدر تتراجع عن السحبة كلها مرة واحدة.
-- في التايم لاين، حدّد الفريمات وفعّل التكرار واختار «تكرار التحديد». «المشهد كله» بيرجع النطاق الكامل.
-- النجمة جنب زر التحديث بتفتح وضع VIP الدهبي. التفعيل بيتصفّر مع كل إصدار. دخول ضيف لغرفة مقفولة أو كاملة محتاج موافقة صاحبها، والضيف بيبدأ بالمشاهدة.
-- فحص التحديث بيشتغل في الخلفية عند الفتح. الأحمر معناه تحديث متاح، والأخضر آخر إصدار، والرمادي معناه الفحص ما كملش.
+- احفظوا المشروع واعملوا تحديث للبرنامج على كل الأجهزة قبل إنشاء الغرفة. الأونلاين بيستخدم بروتوكول ٩. اختار «إنشاء وإظهار الغرفة للجميع» أو «إنشاء غرفة بالدعوة فقط». لو اخترت الظهور وسيبت كلمة السر فاضية أي حد يقدر يدخل.
+- للمضيف زر فوق اللوحة لنشر الغرفة أو إيقاف ظهورها ونسخ رقمها. ابحث بالاسم أو الرقم أو الصق الدعوة كاملة. تقدر تطلب مقعد VIP بالدعوة بموافقة المضيف.
+- كل رسام بيبدأ بلير خاص بيه. تقدر ترتّب ليراتك فوق وتحت باقي الليرات. المضيف يقدر يوقف صلاحية الترتيب لوحدها أو يمنع الرسم. الكلام ده بيسري طول الجلسة.
+- اضغط Shift واسحب بالفرشة لرسم خط مستقيم. زر R بيعرض اللوحة كلها. استخدم Ctrl+C وCtrl+X وCtrl+V لنسخ وقص ولصق التحديد. الحد الأقصى للتراجع ١٠٠ خطوة.
+- حدّد فريمات بالكنترول وافتح «علامات الفريمات» عشان تميّز الكيهات والإنبتوين أو تختار شكل ولون ومعنى لعلامتك. العلامة ملاحظة بصرية وملهاش تأثير في التصدير.
+- غيّر اللغة من AR أو EN جنب المتبرعين. القوائم الداخلية بتختفي تدريجيًا. تفعيل VIP المحلي بيتصفّر مع كل تحديث.
 
 ### المشاكل اللي اتصلحت
 
-- خطوط الفرشة المتحركة رجعت تتحرك على الكانفا بعد رفع القلم حتى لو غيّرت الأداة. عيّنة المكتبة بتتحرك بس وقت اختيار الفرشة.
-- عرض كل شريط جانبي بحد أقصى ٢٠٪ من عرض النافذة، حتى لو الشريط كان متمدّد قبل التحديث.
-- أيقونة القلم بقت بخلفية شفافة وحواف دهبية. فتح المكتبة والنوافذ الداخلية بقى تدريجي، وفحص الغرف بيظهر بمؤشر تحميل جوّه Stick.
-- لو لقيت مشكلة، استخدم «بلّغ عن مشكلة أو اقترح ميزة» من الرئيسية واكتب رقم الإصدار والخطوات اللي حصلت.
+- البحث بيفرّق بين تعذّر الاتصال وعدم وجود غرف. لو النشر ما اتأكدش، استخدم «نسخ دعوة الإنترنت». الغرف القديمة اللي بتعلن عن نفسها بيظهر جنبها تنبيه للتحديث.
+- المزامنة بتتابع كل لير حتى لو مكانه اتغيّر. الضيف يقدر يطلب «تحديث من المضيف». إظهار الليرات وجلد البصل محليين، وجلد البصل بيختفي وقت التشغيل.
+- ضغطنا رسائل المشروع الكبيرة. تصدير الفيديو بيجهّز الفريمات بالتوازي مع الترميز، وبيجرّب تسريع NVIDIA لفيديوهات H.264 المؤهلة. حسّنا إلغاء التصدير وكتابة صور PNG.
 
 ## English (US)
 
 ### What's new
 
-- Update everyone in the room together for protocol v8. Room chat supports Arabic, English and emoji. Messages stay out of project files.
-- Open the brush sample in the center toolbar for raster controls. Drag the size readout for quick adjustments.
-- Pick Blend ink under Inking. Reopen the picker for start and end colors, swap and balance. Color follows the stroke on release.
-- Select Sculpt / Finger (J), enable Mix raster colors and drag between painted colors on one layer. Undo the whole gesture in one step.
-- In the timeline, select keys and use Loop selection or Full range in the loop controls.
-- The star unlocks a version-local gold theme. A host can approve one additional view-only guest for a locked or full room and separately grant drawing access.
-- Check for updates runs in the background at startup. Red means an update is available, green means current and gray means the check failed.
+- Save your project and use Check for updates on all devices before hosting. Rooms use protocol 9. Choose a listed or invite-only room. Anyone can enter an open public room.
+- Hosts can publish, unlist and copy their ID above the canvas. Find a room by name, ID or full invitation. VIP visitor requests still require host approval.
+- Each artist has a personal layer. Hosts can independently disable moving layers or drawing. Layer ownership applies during the session.
+- Hold Shift while drawing a straight line, press R to fit the canvas, and use Ctrl+C, Ctrl+X or Ctrl+V on a selection. Undo holds up to 100 steps.
+- Ctrl-click multiple frames, then use Frame marks for keys, in-betweens or custom labels with a shape and color. Marks stay out of exports.
+- Change language with AR or EN next to Supporters. In-app menus fade out. VIP activation resets with each build.
 
 ### Bugs fixed
 
-- Finished Wiggle lines animate on the idle canvas independently of the selected tool. Only the selected brush animates in the library.
-- Each side panel is limited to 20% of the window width, including after a resize.
-- The transparent pen icon is used throughout Stick. In-app windows fade in and room checks no longer need a visible console.
-- Send feedback from the launcher with the build number and steps to reproduce.
+- Room discovery reports relay failures and retries. Hosts can share the full invitation if listing is unavailable. Older advertised rooms show an update hint.
+- Layer identity survives concurrent insertions. Guests can request a fresh host snapshot. Layer visibility and onion skin stay local. Playback hides ghosts.
+- Large project packets use bounded compression. Rendering and video encoding overlap, with optional NVENC acceleration and a software fallback for eligible Windows H.264 jobs. Improved cancellation and PNG encoding.

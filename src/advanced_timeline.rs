@@ -38,7 +38,9 @@ pub fn move_keyframe_with_push(
     let Some(data)=project.layers[source.layer].keyframes.remove(&source.frame)
         else{return Err("Selection contains a held exposure, not a keyframe.");};
 
-    let keys=&mut project.layers[source.layer].keyframes;
+    let l=&mut project.layers[source.layer];
+    let keys=&mut l.keyframes;
+    let annotations=&mut l.annotations;
     if keys.contains_key(&destination_frame) {
         let mut hole=destination_frame;
         while keys.contains_key(&hole) {
@@ -50,12 +52,14 @@ pub fn move_keyframe_with_push(
         }
         // Shift from right to left so no key is overwritten.
         for frame in (destination_frame..hole).rev() {
+            if let Some(tag)=annotations.remove(&frame){annotations.insert(frame+1,tag);}
             if let Some(existing)=keys.remove(&frame) {
                 keys.insert(frame+1,existing);
             }
         }
         project.total_frames=project.total_frames.max(hole);
     }
+    if let Some(tag)=annotations.remove(&source.frame){annotations.insert(destination_frame,tag);}
     keys.insert(destination_frame,data);
     keys.entry(1).or_default();
     project.total_frames=project.total_frames.max(destination_frame);
@@ -106,6 +110,9 @@ pub fn relocate_keyframes(
         targets.push(destination);
     }
 
+    let notes:Vec<_>=selected.iter().map(|c|project.layers[c.layer].annotations.get(&c.frame).cloned()).collect();
+    if mode==RelocateMode::Move{for c in selected{project.layers[c.layer].annotations.remove(&c.frame);}}
+    for (c,note) in targets.iter().zip(notes){if let Some(tag)=note{project.layers[c.layer].annotations.insert(c.frame,tag);}}
     let content: Vec<_> = selected.iter().map(|c| {
         let mut data = project.layers[c.layer].keyframes[&c.frame].clone();
         if mode == RelocateMode::Copy {

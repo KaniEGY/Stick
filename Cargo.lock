@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "Stick"
-version = "4.6.0"
+version = "4.7.0"
 dependencies = [
  "arabic_reshaper",
  "base64 0.22.1",
@@ -15,6 +15,7 @@ dependencies = [
  "egui",
  "flate2",
  "fontdue",
+ "futures-util",
  "getrandom 0.2.17",
  "image",
  "iroh",
@@ -32,6 +33,7 @@ dependencies = [
  "sha2 0.10.9",
  "tiny-skia",
  "tokio",
+ "tokio-tungstenite",
  "unicode-bidi",
  "ureq",
  "winres",

@@ -14,6 +14,12 @@ pub struct Extras {
     pub gradient: blend::Gradient,
     pub smudge: blend::Smudge,
     pub chat: room_chat::Chat,
+    pub fit:bool,
+    pub tags:frame_tags::Editor,
+    pub clip:Option<FrameData>,
+    pub joined:bool,
+    pub next_sync:Option<std::time::Instant>,
+    pub straight:bool,
 }
 impl AppConfig {
     pub fn vip(&self) -> bool {
@@ -23,7 +29,7 @@ impl AppConfig {
 fn valid_code(code: &str) -> bool {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(code.as_bytes()))
-        == "5326690eab3b566417f229ddb0e8fde34e5763ab8511454e451cba30eb0fab37"
+        == "0166c7ec13e72cdd14ad7a02182f00119378abed713338f2e22e6202ff77b34f"
 }
 pub fn gold(style: &mut egui::Style) {
     let v = &mut style.visuals;

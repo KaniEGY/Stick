@@ -1,0 +1,519 @@
+//! Layer identities survive insertion and sorting. The authenticated peer id,
+//! never the packet, determines which part of the stack may be changed.
+use crate::{
+    project_sync::{self, ProjectEdit},
+    AniProject, Layer,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+pub fn owner(key: u64) -> u64 {
+    (key >> 32).saturating_sub(1)
+}
+pub fn protected(p: &AniProject) -> bool {
+    p.layers.first().is_some_and(|l| l.room_key != 0)
+}
+pub fn order(p: &AniProject) -> Vec<u64> {
+    p.layers.iter().map(|l| l.room_key).collect()
+}
+pub fn assign(p: &mut AniProject, user: u64) {
+    let mut used: HashSet<_> = order(p).into_iter().collect();
+    for l in &mut p.layers {
+        if l.room_key != 0 {
+            continue;
+        }
+        let mut bytes = [0; 4];
+        let _ = getrandom::getrandom(&mut bytes);
+        let mut n = u32::from_le_bytes(bytes);
+        loop {
+            let k = ((user + 1) << 32) | n as u64;
+            if used.insert(k) {
+                l.room_key = k;
+                break;
+            }
+            n = n.wrapping_add(1);
+        }
+    }
+}
+pub fn start(p: &mut AniProject) {
+    for l in &mut p.layers {
+        l.room_key = 0;
+    }
+    assign(p, 0);
+}
+pub fn promote(p: &mut AniProject, successor: u64) {
+    if !protected(p) {
+        return;
+    }
+    for l in &mut p.layers {
+        if owner(l.room_key) == successor {
+            l.room_key = 0;
+        }
+    }
+    assign(p, 0);
+}
+
+fn clean(mut l: Layer) -> Layer {
+    for f in l.keyframes.values_mut() {
+        for m in &mut f.media_items {
+            m.path.clear();
+        }
+    }
+    l.xp_first_paint_rewarded = false;
+    l
+}
+fn isolated(l: Layer) -> AniProject {
+    AniProject {
+        layers: vec![l],
+        ..Default::default()
+    }
+}
+fn shared(p: &AniProject) -> AniProject {
+    let mut doc = AniProject {
+        width: p.width,
+        height: p.height,
+        background_color: p.background_color,
+        background_transparent: p.background_transparent,
+        fps: p.fps,
+        library_symbols: p.library_symbols.clone(),
+        audio_tracks: p.audio_tracks.clone(),
+        ..Default::default()
+    };
+    for a in &mut doc.audio_tracks {
+        a.file_path.clear();
+    }
+    doc
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct Delta {
+    // Layout is omitted for ordinary strokes, frame and layer edits.
+    pub layout: Option<(Vec<u64>, Vec<u64>)>,
+    created: Vec<Layer>,
+    edits: Vec<(u64, Vec<ProjectEdit>)>,
+    globals: Vec<ProjectEdit>,
+    duration: usize,
+}
+
+fn check_order(base: &[u64], next: &[u64], user: u64, reorder: bool) -> Result<(), String> {
+    let valid = |v: &[u64]| {
+        !v.is_empty()
+            && v.len() <= 256
+            && v.iter().all(|k| k >> 32 > 0)
+            && v.iter().collect::<HashSet<_>>().len() == v.len()
+    };
+    if !valid(base) || !valid(next) {
+        return Err("Invalid layer IDs".into());
+    }
+    let other = |k: &&u64| owner(**k) != user;
+    if base.iter().filter(other).ne(next.iter().filter(other)) {
+        return Err("Another artist owns this layer".into());
+    }
+    if !reorder
+        && (base
+            .iter()
+            .filter(|k| next.contains(k))
+            .ne(next.iter().filter(|k| base.contains(k)))
+            || next
+                .iter()
+                .skip_while(|k| base.contains(k))
+                .any(|k| base.contains(k)))
+    {
+        return Err("Reordering disabled by host".into());
+    }
+    Ok(())
+}
+impl Delta {
+    pub fn between(
+        old: &AniProject,
+        new: &AniProject,
+        user: u64,
+        reorder: bool,
+    ) -> Result<Option<Self>, String> {
+        let mut d = Self::default();
+        let a = order(old);
+        let b = order(new);
+        if a != b {
+            check_order(&a, &b, user, reorder)?;
+            d.layout = Some((a, b));
+        }
+        for layer in &new.layers {
+            let key = layer.room_key;
+            let Some(before) = old.layers.iter().find(|l| l.room_key == key) else {
+                if owner(key) != user {
+                    return Err("Invalid layer owner".into());
+                }
+                d.created.push(clean(layer.clone()));
+                continue;
+            };
+            if layer == before {
+                continue;
+            }
+            let mut prior = before.clone();
+            prior.visible = layer.visible;
+            if prior == *layer {
+                continue;
+            }
+            if owner(key) != user {
+                return Err("Another artist owns this layer".into());
+            }
+            let mut from = isolated(clean(prior));
+            let mut to = isolated(clean(layer.clone()));
+            from.total_frames = new.total_frames;
+            to.total_frames = new.total_frames;
+            let ops = if let Some(delta) = crate::online_ink::Change::between(&from, &to) {
+                vec![ProjectEdit::Ink(delta)]
+            } else {
+                project_sync::structural_diff(&from, &to)?
+            };
+            if !ops.is_empty() {
+                d.edits.push((key, ops));
+            }
+        }
+        if new.total_frames != old.total_frames {
+            d.duration = new.total_frames;
+        }
+        if new.width != old.width
+            || new.height != old.height
+            || new.fps != old.fps
+            || new.background_color != old.background_color
+            || new.background_transparent != old.background_transparent
+            || new.audio_tracks != old.audio_tracks
+            || new.library_symbols != old.library_symbols
+        {
+            if user != 0 {
+                return Err("Only the host can change project settings".into());
+            }
+            d.globals = project_sync::structural_diff(&shared(old), &shared(new))?;
+        }
+        if d.layout.is_none() && d.edits.is_empty() && d.duration == 0 && d.globals.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(d))
+    }
+
+    // Validate and prepare every mutation before touching the live document.
+    pub fn apply(&self, p: &mut AniProject, user: u64, reorder: bool) -> Result<(), String> {
+        if self.duration > 20000 || self.edits.len() > 256 || self.created.len() > 256 {
+            return Err("Invalid room edit".into());
+        }
+        let mut removed = HashSet::new();
+        if let Some((base, next)) = &self.layout {
+            check_order(base, next, user, reorder)?;
+            let current = order(p);
+            removed.extend(base.iter().filter(|k| !next.contains(k)).copied());
+            let additions: HashSet<_> =
+                next.iter().filter(|k| !base.contains(k)).copied().collect();
+            if additions.len() != self.created.len()
+                || additions != self.created.iter().map(|l| l.room_key).collect()
+                || additions
+                    .iter()
+                    .any(|k| current.contains(k) || owner(*k) != user)
+                || removed.iter().any(|k| !current.contains(k))
+                || current.len() + additions.len() - removed.len() > 256
+                || current.len() + additions.len() == removed.len()
+            {
+                return Err("Stale room layout".into());
+            }
+        } else if !self.created.is_empty() {
+            return Err("Missing room layout".into());
+        }
+        for l in &self.created {
+            if l.keyframes
+                .keys()
+                .chain(l.annotations.keys())
+                .any(|k| !(1..=20000).contains(k))
+                || l.keyframes
+                    .values()
+                    .any(|f| f.media_items.iter().any(|m| !m.path.is_empty()))
+            {
+                return Err("Invalid new layer".into());
+            }
+        }
+        let mut changed = Vec::new();
+        let mut seen = HashSet::new();
+        for (key, ops) in &self.edits {
+            if owner(*key) != user || !seen.insert(*key) || removed.contains(key) {
+                return Err("Another artist owns this layer".into());
+            }
+            let index = p
+                .layers
+                .iter()
+                .position(|l| l.room_key == *key)
+                .ok_or("Missing room layer")?;
+            let mut doc = isolated(p.layers[index].clone());
+            project_sync::apply_edits(&mut doc, ops)?;
+            if doc.layers.len() != 1
+                || doc.layers[0].room_key != *key
+                || doc.layers[0]
+                    .annotations
+                    .keys()
+                    .any(|n| !(1..=20000).contains(n))
+            {
+                return Err("Invalid layer edit".into());
+            }
+            doc.layers[0].visible = p.layers[index].visible;
+            changed.push((index, doc.layers.remove(0)));
+        }
+        if !self.globals.is_empty() {
+            if user != 0 {
+                return Err("Host only".into());
+            }
+            let mut doc = shared(p);
+            project_sync::apply_edits(&mut doc, &self.globals)?;
+            p.width = doc.width;
+            p.height = doc.height;
+            p.fps = doc.fps;
+            p.background_color = doc.background_color;
+            p.background_transparent = doc.background_transparent;
+            if doc.audio_tracks != shared(p).audio_tracks {
+                p.audio_tracks = doc.audio_tracks;
+            }
+            p.library_symbols = doc.library_symbols;
+        }
+        for (i, layer) in changed {
+            p.layers[i] = layer;
+        }
+        if let Some((_, next)) = &self.layout {
+            p.layers.retain(|l| !removed.contains(&l.room_key));
+            p.layers.extend(self.created.clone());
+            // Move only the sender's layers. Preserve concurrent foreign changes.
+            if reorder {
+                place(&mut p.layers, next, user);
+            }
+        }
+        if self.duration > 0 {
+            let end = p
+                .layers
+                .iter()
+                .filter_map(|l| l.keyframes.keys().next_back())
+                .max()
+                .copied()
+                .unwrap_or(1);
+            p.total_frames = if user == 0 {
+                self.duration.max(end)
+            } else {
+                self.duration.max(p.total_frames)
+            };
+        }
+        Ok(())
+    }
+}
+
+fn place(layers: &mut Vec<Layer>, next: &[u64], user: u64) {
+    let mut anchor = None;
+    for &key in next.iter().rev() {
+        let Some(i) = layers.iter().position(|l| l.room_key == key) else {
+            continue;
+        };
+        if owner(key) == user {
+            let layer = layers.remove(i);
+            let at = layers
+                .iter()
+                .position(|l| Some(l.room_key) == anchor)
+                .unwrap_or(layers.len());
+            layers.insert(at, layer);
+        }
+        anchor = Some(key);
+    }
+}
+pub fn align(p: &mut AniProject, keys: &[u64]) {
+    if keys.len() > 256 {
+        return;
+    }
+    // Keep optimistic, not-yet-acknowledged additions in their current slots.
+    let mut slots = p
+        .layers
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| keys.contains(&l.room_key))
+        .map(|(i, _)| i)
+        .collect::<Vec<_>>()
+        .into_iter();
+    for key in keys {
+        if let Some(i) = p.layers.iter().position(|l| l.room_key == *key) {
+            if let Some(target) = slots.next() {
+                p.layers.swap(i, target);
+            }
+        }
+    }
+}
+
+// Rebuild only the local artist's past state on demand, without replaying each
+// incoming stroke through up to 100 deep undo snapshots.
+pub fn personal(current: &AniProject, past: &mut AniProject, user: u64, reorder: bool) {
+    let keys = order(past);
+    let mut mine: Vec<_> = std::mem::take(&mut past.layers)
+        .into_iter()
+        .filter(|l| owner(l.room_key) == user)
+        .collect();
+    past.layers = current
+        .layers
+        .iter()
+        .filter(|l| owner(l.room_key) != user)
+        .cloned()
+        .collect();
+    past.layers.append(&mut mine);
+    if reorder {
+        place(&mut past.layers, &keys, user);
+    } else {
+        align(past, &order(current));
+    }
+    if user != 0 {
+        let layers = std::mem::take(&mut past.layers);
+        *past = current.clone();
+        past.layers = layers;
+    }
+    past.onion_skin = current.onion_skin.clone();
+    past.total_frames = past.total_frames.max(current.total_frames);
+}
+
+impl crate::StickApp {
+    pub fn owns(&self, index: usize) -> bool {
+        self.online_session.as_ref().is_none_or(|s| {
+            s.can_draw()
+                && self
+                    .project
+                    .layers
+                    .get(index)
+                    .is_some_and(|l| l.room_key == 0 || owner(l.room_key) == s.member_id())
+        })
+    }
+    pub fn personal_layer_on_join(&mut self) {
+        let Some(s) = self.online_session.as_ref() else {
+            return;
+        };
+        if self.extras.joined
+            || s.is_host
+            || !s.can_draw()
+            || !protected(&self.project)
+            || s.member_id() == u64::MAX
+            || self.workspace_mode == crate::WorkspaceMode::OnlineLobby
+        {
+            return;
+        }
+        let user = s.member_id();
+        self.extras.joined = true;
+        if let Some(index) = self
+            .project
+            .layers
+            .iter()
+            .position(|l| owner(l.room_key) == user)
+        {
+            self.active_layer_idx = index;
+        } else if self.project.layers.len() < 256 {
+            let mut layer = AniProject::default().layers.remove(0);
+            layer.name = format!("{} • 1", self.room_artist().0);
+            self.active_layer_idx = if s.can_reorder() {
+                0
+            } else {
+                self.project.layers.len()
+            };
+            self.project.layers.insert(self.active_layer_idx, layer);
+            assign(&mut self.project, user);
+        }
+    }
+    pub fn remap_layers(&mut self, active: Option<u64>, changed: bool) {
+        if changed {
+            if let Some(i) = self
+                .project
+                .layers
+                .iter()
+                .position(|l| Some(l.room_key) == active)
+            {
+                self.active_layer_idx = i;
+                if let Some(context) = &mut self.pixel_selection_context {
+                    context.0 = i;
+                }
+            } else {
+                self.active_layer_idx = (0..self.project.layers.len())
+                    .find(|&i| self.owns(i))
+                    .unwrap_or(0);
+                self.current_stroke = None;
+                self.clear_cel_selection();
+            }
+            self.advanced_selected_cels.clear();
+            self.timeline_cel_drag = None;
+            self.pending_delete_layer = None;
+            self.layer_rename_index = None;
+            self.layer_settings_window = None;
+            self.layer_effect_window = None;
+            self.layer_preview_cache.clear();
+        }
+        self.timeline_length = self.project.total_frames;
+        self.canvas_width_edit = self.project.width;
+        self.canvas_height_edit = self.project.height;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn new_layer(p: &mut AniProject, user: u64) {
+        p.layers.insert(0, AniProject::default().layers.remove(0));
+        assign(p, user);
+    }
+    #[test]
+    fn stable_key_survives_concurrent_additions_and_personal_undo() {
+        let mut original = AniProject::default();
+        start(&mut original);
+        new_layer(&mut original, 3);
+        let mut mine = original.clone();
+        mine.layers[0].name = "own".into();
+        mine.layers[0].keyframes.entry(6).or_default().label = "pose".into();
+        mine.total_frames = 6;
+        let change = Delta::between(&original, &mine, 3, true).unwrap().unwrap();
+        let mut host = original.clone();
+        new_layer(&mut host, 4);
+        host.layers[0].name = "other".into();
+        change.apply(&mut host, 3, true).unwrap();
+        assert_eq!(host.layers[1].name, "own");
+        assert_eq!(host.layers[1].keyframes[&6].label, "pose");
+        assert_eq!(host.total_frames, 6);
+        let mut past = original;
+        personal(&host, &mut past, 3, true);
+        assert_eq!(past.layers.len(), 3);
+        assert_eq!(past.layers[0].name, "other");
+        assert!(!past.layers[1].keyframes.contains_key(&6));
+        assert_eq!(past.layers[2], host.layers[2]);
+    }
+
+    #[test]
+    fn rejects_foreign_edit_order_and_delete_atomically() {
+        let mut original = AniProject::default();
+        start(&mut original);
+        new_layer(&mut original, 1);
+        let mut host = original.clone();
+        let mut change = original.clone();
+        change.layers[0].name = "altered".into();
+        let forged = Delta::between(&original, &change, 1, true)
+            .unwrap()
+            .unwrap();
+        assert!(forged.apply(&mut host, 2, true).is_err());
+        change = original.clone();
+        change.layers.swap(0, 1);
+        let movement = Delta::between(&original, &change, 1, true)
+            .unwrap()
+            .unwrap();
+        assert!(movement.apply(&mut host, 1, false).is_err());
+        change = original.clone();
+        change.layers.remove(0);
+        let deletion = Delta::between(&original, &change, 1, true)
+            .unwrap()
+            .unwrap();
+        assert!(deletion.apply(&mut host, 2, true).is_err());
+        assert_eq!(original, host);
+        movement.apply(&mut host, 1, true).unwrap();
+        assert_eq!(host.layers[1], original.layers[0]);
+    }
+    #[test]
+    fn local_preferences_do_not_generate_packets() {
+        let mut p = AniProject::default();
+        start(&mut p);
+        let mut view = p.clone();
+        view.onion_skin.enabled = !view.onion_skin.enabled;
+        view.xp_credited_frames.push(2);
+        view.layers[0].visible = false;
+        assert!(Delta::between(&p, &view, 4, true).unwrap().is_none());
+    }
+}

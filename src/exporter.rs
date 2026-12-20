@@ -105,6 +105,10 @@ pub fn find_ffmpeg_executable() -> Option<PathBuf> {
 }
 
 pub fn ensure_ffmpeg_installed(target_dir: &Path) -> Result<PathBuf, String> {
+    ensure_encoder(target_dir,&ExportProgress::default())
+}
+fn ensure_encoder(target_dir:&Path, progress:&ExportProgress)->Result<PathBuf,String>{
+    progress.checkpoint(0)?;
     if let Some(existing) = find_ffmpeg_executable() {
         return Ok(existing);
     }
@@ -114,15 +118,21 @@ pub fn ensure_ffmpeg_installed(target_dir: &Path) -> Result<PathBuf, String> {
     }
 
     let url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
-    let resp = ureq::get(url)
+    let resp = ureq::AgentBuilder::new().timeout_connect(std::time::Duration::from_secs(6)).timeout_read(std::time::Duration::from_secs(5)).build().get(url)
         .set("User-Agent", "Stick-Studio")
         .call()
         .map_err(|e| format!("فشل الاتصال لتحميل FFmpeg: {}", e))?;
 
     let mut zip_bytes = Vec::new();
-    resp.into_reader()
-        .read_to_end(&mut zip_bytes)
-        .map_err(|e| format!("خطأ أثناء تحميل FFmpeg: {}", e))?;
+    let mut input=resp.into_reader();
+    let mut chunk=[0;65536];
+    loop {
+        progress.checkpoint(0)?;
+        let n=input.read(&mut chunk).map_err(|e|e.to_string())?;
+        if n==0{break;}
+        zip_bytes.extend_from_slice(&chunk[..n]);
+        if zip_bytes.len()>300*1024*1024{return Err("Encoder download too large".into());}
+    }
 
     let cursor = Cursor::new(zip_bytes);
     let mut archive = zip::ZipArchive::new(cursor).map_err(|e| format!("فشل فك ضغط FFmpeg: {}", e))?;
@@ -131,8 +141,16 @@ pub fn ensure_ffmpeg_installed(target_dir: &Path) -> Result<PathBuf, String> {
     for i in 0..archive.len() {
         if let Ok(mut file) = archive.by_index(i) {
             if file.name().ends_with("bin/ffmpeg.exe") || file.name().ends_with("bin\\ffmpeg.exe") {
-                let mut out_file = fs::File::create(&target_exe).map_err(|e| format!("فشل حفظ ffmpeg.exe: {}", e))?;
-                std::io::copy(&mut file, &mut out_file).map_err(|e| e.to_string())?;
+                staged_output(&target_exe,"exe",|path|{
+                    let mut out=fs::File::create(path).map_err(|e|e.to_string())?;
+                    loop{
+                        progress.checkpoint(0)?;
+                        let n=file.read(&mut chunk).map_err(|e|e.to_string())?;
+                        if n==0{break;}
+                        out.write_all(&chunk[..n]).map_err(|e|e.to_string())?;
+                    }
+                    progress.checkpoint(0)
+                })?;
                 return Ok(target_exe);
             }
         }
@@ -151,6 +169,10 @@ pub(crate) fn render_filtered_frame(
     project: &AniProject, frame_idx: usize, transparent_bg: bool, bg_rgba: [u8; 4],
     include: impl Fn(usize, &crate::project::Layer) -> bool,
 ) -> Pixmap {
+    render_abortable(project,frame_idx,transparent_bg,bg_rgba,include,None)
+}
+fn render_abortable(project:&AniProject,frame_idx:usize,transparent_bg:bool,bg_rgba:[u8;4],
+    include:impl Fn(usize,&crate::project::Layer)->bool,progress:Option<&ExportProgress>)->Pixmap{
     let w = project.width.max(1);
     let h = project.height.max(1);
     let mut pixmap = Pixmap::new(w, h).unwrap();
@@ -162,6 +184,7 @@ pub(crate) fn render_filtered_frame(
     // Composite every layer only once with its opacity. This ensures that
     // overlapping strokes in a layer are not individually dimmed again.
     for (index, layer) in project.layers.iter().enumerate().rev() {
+        if progress.is_some_and(ExportProgress::cancelled){break;}
         if !layer.visible || layer.is_guide || !include(index, layer) {
             continue;
         }
@@ -185,7 +208,7 @@ pub(crate) fn render_filtered_frame(
             .then(|| Pixmap::new(w, h).expect("Canvas dimensions already checked"));
         let layer_pixmap = layer_buffer.as_mut().unwrap_or(&mut pixmap);
 
-        render_layer_contents(project, layer, &fd, frame_idx, layer_pixmap);
+        render_layer_contents(project, layer, &fd, frame_idx, layer_pixmap,progress);
 
         if let Some(layer_pixmap) = layer_buffer {
             pixmap.draw_pixmap(
@@ -211,6 +234,7 @@ fn render_layer_contents(
     fd: &crate::project::FrameData,
     frame_idx: usize,
     layer_pixmap: &mut Pixmap,
+    progress:Option<&ExportProgress>,
 ) {
     if let Some(c) = layer.background {
         if let Some(rect) = tiny_skia::Rect::from_xywh(0.0, 0.0,
@@ -221,6 +245,7 @@ fn render_layer_contents(
         }
     }
     for m in &fd.media_items {
+        if progress.is_some_and(ExportProgress::cancelled){return;}
         if let Ok(img) = image::open(&m.path) {
             let mut resized = img
                 .resize_exact(
@@ -257,6 +282,7 @@ fn render_layer_contents(
     }
 
     for s in &fd.strokes {
+        if progress.is_some_and(ExportProgress::cancelled){return;}
             let animated=crate::wiggle::at(s,crate::wiggle::frame_time(frame_idx,project.fps));
             let s=animated.as_ref().unwrap_or(s);
         if layer.effect == crate::project::LayerEffectPreset::None {
@@ -281,6 +307,7 @@ fn render_layer_contents(
     }
 
     for inst in &fd.symbol_instances {
+        if progress.is_some_and(ExportProgress::cancelled){return;}
         if let Some(sym) = project.library_symbols.get(&inst.symbol_name) {
             let sym_strokes = project.evaluate_symbol_strokes(sym, frame_idx);
             let ts = Transform::from_translate(-inst.anchor_offset_x, -inst.anchor_offset_y)
@@ -288,6 +315,7 @@ fn render_layer_contents(
                 .post_rotate(inst.rotation_deg)
                 .post_translate(inst.x + inst.anchor_offset_x, inst.y + inst.anchor_offset_y);
             for s in sym_strokes {
+        if progress.is_some_and(ExportProgress::cancelled){return;}
             let animated=crate::wiggle::at(s,crate::wiggle::frame_time(frame_idx,project.fps));
             let s=animated.as_ref().unwrap_or(s);
                 if layer.effect == crate::project::LayerEffectPreset::None {
@@ -311,7 +339,7 @@ pub(crate) fn render_layer_rgba(
     frame_idx: usize,
 ) -> Option<RgbaImage> {
     let mut pixmap = Pixmap::new(project.width.max(1), project.height.max(1))?;
-    render_layer_contents(project, layer, fd, frame_idx, &mut pixmap);
+    render_layer_contents(project, layer, fd, frame_idx, &mut pixmap,None);
     Some(pixmap_to_rgba_image(&pixmap))
 }
 
@@ -585,6 +613,24 @@ impl Job {
     }
 }
 
+// Stream compressed PNG chunks straight to the staged file. The encoder sees
+// straight RGBA, so semitransparent edges keep their color on reimport.
+struct CheckedWriter<'a>{file:BufWriter<fs::File>,progress:&'a ExportProgress}
+impl Write for CheckedWriter<'_>{
+    fn write(&mut self,data:&[u8])->std::io::Result<usize>{
+        if self.progress.cancelled(){return Err(std::io::Error::other("Export cancelled"));}
+        self.file.write(data)
+    }
+    fn flush(&mut self)->std::io::Result<()>{self.file.flush()}
+}
+fn write_png(path:&Path,w:u32,h:u32,data:&[u8],progress:&ExportProgress)->Result<(),String>{
+    use image::{ImageEncoder,ExtendedColorType,codecs::png::{PngEncoder,CompressionType,FilterType}};
+    let mut output=CheckedWriter{file:BufWriter::with_capacity(128*1024,fs::File::create(path).map_err(|e|e.to_string())?),progress};
+    PngEncoder::new_with_quality(&mut output,CompressionType::Fast,FilterType::Sub)
+        .write_image(data,w,h,ExtendedColorType::Rgba8).map_err(|e|e.to_string())?;
+    output.flush().map_err(|e|e.to_string())
+}
+
 fn export_single_image_format(
     project: &AniProject,
     frame_idx: usize,
@@ -594,11 +640,12 @@ fn export_single_image_format(
     progress:&ExportProgress,
 ) -> Result<(), String> {
     crate::persistence::validate_project_bounds(project)?;
-    let pixmap = render_frame_pixmap(project, frame_idx, format.is_transparent(), bg_rgba);
+    let pixmap=progress.render(project,frame_idx,format.is_transparent(),bg_rgba);
     progress.checkpoint(1)?;
     if matches!(format, ImageExportFormat::PngTransparent | ImageExportFormat::PngSolid) {
-        // tiny-skia writes PNG using straight RGBA (including transparent pixels).
-        return pixmap.save_png(out_path).map_err(|e| e.to_string());
+        let straight=format.is_transparent().then(||pixmap_to_rgba_image(&pixmap));
+        let bytes=straight.as_ref().map(|img|img.as_raw().as_slice()).unwrap_or_else(||pixmap.data());
+        return write_png(out_path,pixmap.width(),pixmap.height(),bytes,progress);
     }
     let img_buf = pixmap_to_rgba_image(&pixmap);
     let dyn_img = image::DynamicImage::ImageRgba8(img_buf);
@@ -643,12 +690,12 @@ fn export_sprite_sheet(project: &AniProject, out_path: &Path, progress:&ExportPr
     let mut sheet = RgbaImage::new(width, height);
     for f in 1..=total {
         progress.checkpoint(f-1)?;
-        let pix = render_frame_pixmap(project, f, project.background_transparent, project.background_color);
+        let pix=progress.render(project,f,project.background_transparent,project.background_color);
         let frame = pixmap_to_rgba_image(&pix);
         image::imageops::replace(&mut sheet, &frame, (f as i64 - 1) * i64::from(fw), 0);
     }
     progress.checkpoint(total)?;
-    sheet.save_with_format(out_path, ImageFormat::Png).map_err(|e| e.to_string())?;
+    write_png(out_path,sheet.width(),sheet.height(),sheet.as_raw(),progress)?;
     Ok(total)
 }
 
@@ -758,6 +805,10 @@ pub struct ExportProgress {
     pub cancel: std::sync::atomic::AtomicBool,
 }
 impl ExportProgress {
+    fn cancelled(&self)->bool{self.cancel.load(std::sync::atomic::Ordering::Acquire)}
+    fn render(&self,p:&AniProject,f:usize,transparent:bool,bg:[u8;4])->Pixmap{
+        render_abortable(p,f,transparent,bg,|_,_|true,Some(self))
+    }
     fn checkpoint(&self, frames: usize) -> Result<(), String> {
         use std::sync::atomic::Ordering::Relaxed;
         self.frames.store(frames, Relaxed);
@@ -812,7 +863,8 @@ fn encode_gif(project: &AniProject, out_path: &Path, bg_rgba: [u8; 4],
     for batch in runs.chunks(export_batch_size(project)) {
         progress.checkpoint(batch[0].0 - 1)?;
         let images: Vec<RgbaImage> = batch.par_iter().map(|&(frame, _)| {
-            pixmap_to_rgba_image(&render_frame_pixmap(project, frame, false, bg_rgba))
+            let pix=progress.render(project,frame,false,bg_rgba);
+            RgbaImage::from_raw(pix.width(),pix.height(),pix.take()).unwrap()
         }).collect();
         for (img, &(start, repeats)) in images.into_iter().zip(batch) {
             // A held drawing needs one GIF frame, split only at GIF's u16 delay limit.
@@ -852,7 +904,12 @@ pub fn export_video_multi_format(
         if format==VideoExportFormat::GifInstant {
             encode_gif(project,path,bg_rgba,progress)?;
         } else {
-            encode_video(project,path,format,bg_rgba,progress)?;
+            let hardware=project.total_frames>=24 && matches!(format,VideoExportFormat::Mp4|VideoExportFormat::Mkv|VideoExportFormat::Mov)
+                && project.width>=160 && project.height>=128 && cfg!(windows);
+            if !hardware || encode_video(project,path,format,bg_rgba,progress,true).is_err(){
+                progress.checkpoint(0)?;
+                encode_video(project,path,format,bg_rgba,progress,false)?;
+            }
         }
         progress.checkpoint(project.total_frames)
     })
@@ -870,12 +927,12 @@ impl Drop for Encoder {
 }
 
 fn encode_video(project:&AniProject, output_path:&Path, format:VideoExportFormat,
-    bg_rgba:[u8;4], progress:&ExportProgress) -> Result<(),String> {
+    bg_rgba:[u8;4], progress:&ExportProgress,hardware:bool) -> Result<(),String> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
-    let ffmpeg_bin = ensure_ffmpeg_installed(&exe_dir)?;
+    let ffmpeg_bin=ensure_encoder(&exe_dir,progress)?;
     let fps = project.fps.max(1).to_string();
     let size = format!("{}x{}", project.width.max(1), project.height.max(1));
     let transparent = format == VideoExportFormat::Webm && project.background_transparent;
@@ -895,8 +952,13 @@ fn encode_video(project:&AniProject, output_path:&Path, format:VideoExportFormat
     let bt709 = "scale=out_color_matrix=bt709:out_range=tv";
     match format {
         VideoExportFormat::Mp4 | VideoExportFormat::Mov | VideoExportFormat::Mkv => {
-            cmd.args(["-vf", even_bt709, "-c:v", "libx264", "-preset", "ultrafast",
-                "-crf", "18", "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+            cmd.args(["-vf",even_bt709]);
+            if hardware{
+                cmd.args(["-c:v","h264_nvenc","-preset","p3","-rc","vbr","-cq","18","-b:v","0"]);
+            }else{
+                cmd.args(["-c:v","libx264","-preset","ultrafast","-crf","18"]);
+            }
+            cmd.args(["-pix_fmt", "yuv420p", "-colorspace", "bt709",
                 "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]);
             if format == VideoExportFormat::Mov { cmd.args(["-f", "mov"]); }
         }
@@ -927,30 +989,41 @@ fn encode_video(project:&AniProject, output_path:&Path, format:VideoExportFormat
         bytes
     });
 
-    let write_result: Result<(), String> = (|| {
-        let runs = export_frame_runs(project);
-        for batch in runs.chunks(export_batch_size(project)) {
-            progress.checkpoint(batch[0].0-1)?;
-            let rendered: Vec<Pixmap> = batch.par_iter().map(|&(frame, _)| {
-                render_frame_pixmap(project, frame, transparent, bg_rgba)
-            }).collect();
-            for (pixmap, &(start, repeats)) in rendered.into_iter().zip(batch) {
-                // An opaque Pixmap already contains straight RGB because alpha=255.
-                // Transparent WebM needs explicit unpremultiplication.
-                let straight = transparent.then(|| pixmap_to_rgba_image(&pixmap));
-                let bytes = straight.as_ref().map(|img| img.as_raw().as_slice())
-                    .unwrap_or_else(|| pixmap.data());
+    // The bounded queue overlaps rasterization and encoding. The supervisor
+    // can kill FFmpeg even when a pipe write or the final mux is blocked.
+    let (write_result,status)=std::thread::scope(|scope|->Result<_,String>{
+        let (tx,rx)=std::sync::mpsc::sync_channel::<(Pixmap,usize,usize)>(1);
+        let writer=scope.spawn(move||->Result<(),String>{
+            for (pixmap,start,repeats) in rx {
+                let straight=transparent.then(||pixmap_to_rgba_image(&pixmap));
+                let bytes=straight.as_ref().map(|img|img.as_raw().as_slice()).unwrap_or_else(||pixmap.data());
                 for index in start..start+repeats {
                     progress.checkpoint(index-1)?;
-                    stdin.write_all(bytes).map_err(|e| format!("FFmpeg frame write error: {e}"))?;
+                    stdin.write_all(bytes).map_err(|e|format!("FFmpeg frame write error: {e}"))?;
                 }
             }
-        }
-        Ok(())
-    })();
-    drop(stdin);
-    if write_result.is_err() { let _ = child.0.kill(); }
-    let status = child.0.wait().map_err(|e| format!("FFmpeg wait error: {e}"))?;
+            Ok(())
+        });
+        let renderer=scope.spawn(move||{
+            let runs=export_frame_runs(project);
+            for batch in runs.chunks(export_batch_size(project)){
+                if progress.cancelled(){break;}
+                let rendered:Vec<_>=batch.par_iter().map(|&(frame,repeats)|{
+                    (progress.render(project,frame,transparent,bg_rgba),frame,repeats)
+                }).collect();
+                for item in rendered{
+                    if progress.cancelled()||tx.send(item).is_err(){return;}
+                }
+            }
+        });
+        let status=loop{
+            if progress.cancelled(){let _=child.0.kill();}
+            if let Some(s)=child.0.try_wait().map_err(|e|e.to_string())?{break s;}
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        renderer.join().map_err(|_|"Renderer failed")?;
+        Ok((writer.join().map_err(|_|"Encoder pipe failed")?,status))
+    })?;
     let stderr = stderr_reader.join().unwrap_or_default();
     progress.checkpoint(project.total_frames)?;
     if !status.success() {
@@ -1420,5 +1493,42 @@ mod layer_opacity_tests {
         project.layers[0].visible = true;
         project.layers[0].is_guide = true;
         assert_eq!(center_alpha(&project), 0);
+    }
+}
+
+#[cfg(test)]
+mod encoder_tests {
+    use super::*;
+    #[test]
+    fn png_preserves_straight_alpha_and_color(){
+        let file=std::env::temp_dir().join(format!("stick-{}-rgba.png",std::process::id()));
+        let data=[255,50,12,128,9,10,11,255];
+        write_png(&file,2,1,&data,&ExportProgress::default()).unwrap();
+        assert_eq!(image::open(&file).unwrap().into_rgba8().as_raw(),&data);
+        fs::remove_file(file).unwrap();
+    }
+    #[test]
+    fn installed_ffmpeg_exports_and_cancels_in_flight(){
+        if find_ffmpeg_executable().is_none(){return;}
+        let file=std::env::temp_dir().join(format!("stick-{}-stream.mp4",std::process::id()));
+        let mut doc=AniProject{width:320,height:180,total_frames:12,..Default::default()};
+        Job::Video(VideoExportFormat::Mp4).run(&doc,&file,&ExportProgress::default()).unwrap();
+        let old=fs::read(&file).unwrap();assert_eq!(&old[4..8],b"ftyp");
+        doc.total_frames=19000;
+        let progress=ExportProgress::default();
+        std::thread::scope(|scope|{
+            let work=scope.spawn(||Job::Video(VideoExportFormat::Mp4).run(&doc,&file,&progress));
+            let start=std::time::Instant::now();
+            while progress.frames.load(std::sync::atomic::Ordering::Relaxed)<3 && !work.is_finished() && start.elapsed().as_secs()<15 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let cancelled=std::time::Instant::now();
+            progress.cancel.store(true,std::sync::atomic::Ordering::Release);
+            assert!(work.join().unwrap().is_err());
+            eprintln!("Stopping active video export took {:?}",cancelled.elapsed());
+            assert!(cancelled.elapsed().as_secs()<5);
+        });
+        assert_eq!(fs::read(&file).unwrap(),old);
+        fs::remove_file(file).unwrap();
     }
 }

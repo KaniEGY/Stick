@@ -1,6 +1,6 @@
 //! Opt-in Stick rooms. LAN uses TCP/UDP. Internet rooms use a separate
-//! encrypted Iroh endpoint and are not advertised on the local network.
-use crate::live_ink::Preview;
+//! encrypted Iroh endpoint. Only listed ones answer local discovery requests.
+use crate::{live_ink::Preview,owned_layers::{self,Delta}};
 use crate::project::{AniProject, Stroke};
 use crate::cursor_sync::{CursorPosition, CursorSender, RemoteCursors};
 use crate::project_sync::{self, ProjectEdit};
@@ -22,7 +22,8 @@ const DISCOVER_REQUEST: &[u8] = b"STICK_STUDIO_LAN_DISCOVER_V1";
 // v6 carries private reconnect seats, avatar thumbnails and editing rights.
 // v8 adds room chat and one-time, host-approved guest requests. Older peers cannot
 // decode these packets, so reject them at Hello.
-pub const PROTOCOL: u16 = 8;
+// v9 requires owner-scoped deltas. Never let a v8 indexed edit target an owned room.
+pub const PROTOCOL: u16 = 9;
 const MAX_PACKET: usize = 8 * 1024 * 1024;
 const MAX_MEMBERS: usize = 12;
 const MAX_FRAME: usize = 20_000;
@@ -46,6 +47,16 @@ pub struct RoomListing {
     pub cover:String,
 }
 
+// Compare in logical order, accepting Arabic and Persian digits copied from chat.
+fn search_key(s:&str)->String {
+    s.chars().filter_map(|c| match c {
+        '٠'..='٩'=>Some((b'0'+(c as u32 - '٠' as u32) as u8) as char),
+        '۰'..='۹'=>Some((b'0'+(c as u32 - '۰' as u32) as u8) as char),
+        '\u{0640}'|'\u{064b}'..='\u{065f}'|'\u{200e}'|'\u{200f}'|'\u{061c}'=>None,
+        _=>Some(c),
+    }).flat_map(char::to_lowercase).collect()
+}
+
 impl RoomListing {
     pub fn valid(&self)->bool{
         self.protocol==PROTOCOL && !self.title.trim().is_empty() && self.title.chars().count()<=48
@@ -53,9 +64,15 @@ impl RoomListing {
          && self.room_code.bytes().all(|b|b.is_ascii_digit()) && (2..=MAX_MEMBERS).contains(&self.limit)
          && (1..=self.limit).contains(&self.members) && (self.cover.is_empty() || avatar_bytes(&self.cover).is_some())
     }
+    // The previous protocol can be shown with an update hint, never joined.
+    pub fn displayable(&self)->bool{
+        if self.protocol==8{
+            let mut old=self.clone();old.protocol=PROTOCOL;old.valid()
+        }else{self.valid()}
+    }
     pub fn matches(&self,query:&str)->bool {
-        let q=query.trim().trim_start_matches('#').to_lowercase();
-        self.title.to_lowercase().contains(&q) || self.room_code.contains(&q)
+        let q=search_key(query.trim().trim_start_matches('#').trim());
+        search_key(&self.title).contains(&q) || self.room_code.contains(&q)
     }
 }
 
@@ -66,6 +83,7 @@ pub struct Participant {
     pub level: u32,
     pub color: [u8;3],
     pub can_draw: bool,
+    pub can_reorder: bool,
     pub avatar: String,
 }
 
@@ -136,6 +154,9 @@ enum Packet {
     Rejected { reason: String },
     Strokes { layer: usize, frame: usize, strokes: Vec<Stroke> },
     Edits { edits: Vec<ProjectEdit> },
+    Layers{user:u64,delta:Delta},
+    Order(Vec<u64>),
+    Refresh,
     Snapshot { project: Box<AniProject> },
     Members { count: usize },
     Roster { participants: Vec<Participant> },
@@ -155,6 +176,8 @@ pub enum OnlineEvent {
     Disconnected(String),
     Strokes { layer: usize, frame: usize, strokes: Vec<Stroke> },
     Edits(Vec<ProjectEdit>),
+    Layers{user:u64,delta:Delta},
+    Order(Vec<u64>),
     Snapshot(AniProject),
     Members(usize),
     Roster(Vec<Participant>),
@@ -176,10 +199,24 @@ fn nonce() -> String {
     format!("{:x}-{:x}", t, NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
+// Protocol 9 keeps interactive cursor packets tiny and caps both sides of
+// compression. The high bit is never accepted during pre-admission handshakes.
+const COMPRESSED:u32=1<<31;
+const MAX_EXPANDED:usize=64*1024*1024;
+fn packet_body(msg:&Packet)->io::Result<(u32,Vec<u8>)>{
+    let mut bytes=serde_json::to_vec(msg).map_err(io::Error::other)?;
+    if bytes.len()>MAX_EXPANDED{return Err(io::Error::other("Room snapshot exceeds 64 MiB"));}
+    let mut flag=0;
+    if bytes.len()>=16*1024{
+        let small=zstd::bulk::compress(&bytes,1)?;
+        if small.len()<bytes.len(){flag=COMPRESSED;bytes=small;}
+    }
+    if bytes.len()>MAX_PACKET{return Err(io::Error::other("Compressed room message exceeds 8 MiB"));}
+    Ok((flag|bytes.len() as u32,bytes))
+}
 fn packet_write(stream: &mut TcpStream, msg: &Packet) -> io::Result<()> {
-    let bytes = serde_json::to_vec(msg).map_err(io::Error::other)?;
-    if bytes.len() > MAX_PACKET { return Err(io::Error::new(io::ErrorKind::InvalidData, "Message too large")); }
-    stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    let (header,bytes)=packet_body(msg)?;
+    stream.write_all(&header.to_be_bytes())?;
     stream.write_all(&bytes)?;
     Ok(())
 }
@@ -209,10 +246,21 @@ fn packet_read(stream: &mut TcpStream, running: &AtomicBool) -> io::Result<Packe
 fn read_packet(stream:&mut TcpStream,running:&AtomicBool,limit:usize,deadline:Option<Instant>)->io::Result<Packet>{
     let mut header = [0u8; 4];
     read_exact_running(stream, &mut header, running,deadline)?;
-    let len = u32::from_be_bytes(header) as usize;
+    let word=u32::from_be_bytes(header);
+    let compressed=word&COMPRESSED!=0;
+    if compressed && limit!=MAX_PACKET{return Err(io::Error::other("Invalid handshake encoding"));}
+    let len=(word&!COMPRESSED) as usize;
     if len == 0 || len > limit { return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid packet length")); }
     let mut body = vec![0u8; len];
     read_exact_running(stream, &mut body, running,deadline)?;
+    if compressed{
+        let mut decoder=zstd::stream::read::Decoder::new(&body[..])?;
+        decoder.window_log_max(26)?;
+        let mut output=Vec::new();
+        decoder.take(MAX_EXPANDED as u64+1).read_to_end(&mut output)?;
+        if output.len()>MAX_EXPANDED{return Err(io::Error::other("Oversized room message"));}
+        body=output;
+    }
     serde_json::from_slice(&body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 fn valid_strokes(layer: usize, frame: usize, strokes: &[Stroke], project: &AniProject) -> bool {
@@ -269,6 +317,8 @@ struct HostShared {
     local_color: Mutex<[u8; 3]>,
     local_avatar:Mutex<String>,
     cover:Mutex<String>,
+    directory:crate::room_directory::Publisher,
+    protected:bool,
     seats:Mutex<HashMap<String,Participant>>,
     asking:AtomicBool,
     transferring:AtomicBool,
@@ -322,6 +372,38 @@ impl HostShared {
     }
     fn writable(&self,id:u64)->bool{
         !self.transferring.load(Ordering::Acquire) && self.peers.lock().is_ok_and(|p|p.get(&id).is_some_and(|(_,m,_)|m.can_draw))
+    }
+    fn listing(&self,address:String,port:u16)->RoomListing {
+        RoomListing {
+            title:self.title.clone(), address, mode:self.mode, members:self.member_count(),
+            limit:self.limit, locked:!self.password.is_empty(), port, protocol:PROTOCOL,
+            room_code:self.room_code.clone(),cover:self.cover.lock().unwrap().clone(),
+        }
+    }
+    fn refresh(&self,id:u64){
+        let Some(p)=self.project.lock().ok().map(|p|public_project(p.clone())) else{return};
+        if let Some((tx,_,_))=self.peers.lock().unwrap().get(&id){
+            let _=tx.send(Packet::Snapshot{project:Box::new(p)});
+        }
+    }
+    fn commit_layers(&self,user:u64,delta:Delta,reorder:bool)->Result<(),String>{
+        let layout=delta.layout.is_some();
+        let keys={
+            let mut p=self.project.lock().map_err(|_|"Room unavailable")?;
+            delta.apply(&mut p,user,reorder)?;
+            layout.then(||owned_layers::order(&p))
+        };
+        if user!=0{
+            let _=self.events.send(OnlineEvent::Layers{user,delta:delta.clone()});
+        }
+        self.broadcast(&Packet::Layers{user,delta},Some(user));
+        if let Some(keys)=keys{
+            // Acknowledge the canonical order even to the optimistic sender.
+            let _=self.events.send(OnlineEvent::Order(keys.clone()));
+            self.broadcast(&Packet::Order(keys),None);
+        }
+        if let Some(wake)=self.cursor_wake.get(){wake();}
+        Ok(())
     }
     fn member_count(&self) -> usize { self.peers.lock().map(|p| 1+p.values().filter(|(_,_,route)|!route.visitor).count()).unwrap_or(1) }
     fn broadcast(&self, msg: &Packet, exclude: Option<u64>) {
@@ -449,7 +531,7 @@ fn host_peer(mut stream: TcpStream, host: Arc<HostShared>, remote:Option<String>
         let color = (0..MEMBER_COLORS.len()).map(|offset| member_color(id.wrapping_add(offset as u64)))
             .find(|color| *color != local_color && peers.values().all(|(_, member, _)| member.color != *color))
             .unwrap_or_else(|| member_color(id));
-        let member=previous.unwrap_or(Participant{id,name,level:level.min(1000),color,can_draw,avatar:String::new()});
+        let member=previous.unwrap_or(Participant{id,name,level:level.min(1000),color,can_draw,can_reorder:true,avatar:String::new()});
         peers.insert(id,(out_tx,member,Route{target,visitor}));
     }
     host.announce_members();
@@ -458,6 +540,7 @@ fn host_peer(mut stream: TcpStream, host: Arc<HostShared>, remote:Option<String>
     thread::spawn(move || writer_loop(writer, out_rx, running));
     let mut avatar_sent=false;
     let mut last_chat:Option<Instant>=None;
+    let mut last_refresh:Option<Instant>=None;
     let mut last_sketch:Option<Instant>=None;
     loop {
         if !host.peers.lock().map(|peers| peers.contains_key(&id)).unwrap_or(false) { break; }
@@ -492,6 +575,22 @@ fn host_peer(mut stream: TcpStream, host: Arc<HostShared>, remote:Option<String>
                 if let Some(wake) = host.cursor_wake.get() { wake(); }
                 host.broadcast(&Packet::ParticipantPointer { id, position }, Some(id));
             }
+            Ok(Packet::Refresh)=>{
+                if last_refresh.is_none_or(|t|t.elapsed()>=Duration::from_secs(1)){
+                    let _gate=host.edit_order.lock().unwrap();
+                    host.refresh(id);
+                    last_refresh=Some(Instant::now());
+                }
+            }
+            Ok(Packet::Layers{delta,..}) if host.protected=>{
+                let _gate=host.edit_order.lock().unwrap();
+                if !host.writable(id){continue;}
+                let reorder=host.peers.lock().unwrap().get(&id).is_some_and(|(_,m,_)|m.can_reorder);
+                if host.commit_layers(id,delta,reorder).is_err(){
+                    host.refresh(id);
+                }
+            }
+            Ok(Packet::Strokes{..}|Packet::Edits{..}) if host.protected=>host.refresh(id),
             Ok(Packet::Strokes { layer, frame, strokes }) => {
                 // Strokes and structural edits must use the same host gate;
                 // otherwise a stroke and a layer delete may be broadcast in
@@ -547,6 +646,7 @@ type CursorWake = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
 pub struct OnlineSession {
     pub standby:crate::internet::Standby,
     drawing:Arc<AtomicBool>,
+    reorder:Arc<AtomicBool>,
     identity:Arc<AtomicU64>,
     pub internet: bool,
     pub internet_invite: crate::internet::Invite,
@@ -585,9 +685,7 @@ impl OnlineSession {
                          project: AniProject, nickname: String, level: u32) -> Result<Self,String> {
 
         let snapshot=Packet::Welcome{project:Box::new(public_project(project.clone())),id:u64::MAX,can_draw:false,title:title.clone(),room_code:"00000000".into()};
-        if serde_json::to_vec(&snapshot).map_err(|e|e.to_string())?.len()>MAX_PACKET {
-            return Err("Project too large for an Internet room (8 MiB snapshot limit)".into());
-        }
+        packet_body(&snapshot).map_err(|e|e.to_string())?;
         Self::start_room(title,password,limit,mode,project,nickname,level,None,true,None,Transfer::default())
     }
 
@@ -596,7 +694,8 @@ impl OnlineSession {
         project: AniProject, nickname: String, level: u32, retained_code: Option<String>,
         internet:bool,standby:Option<crate::internet::Standby>,transfer:Transfer) -> Result<Self, String> {
         if !transfer.validate(){return Err("Bad room transfer".into());}
-        let first_id=transfer.seats.values().map(|m|m.id).max().unwrap_or(0)+1;
+        let first_id=transfer.seats.values().map(|m|m.id)
+            .chain(project.layers.iter().map(|l|owned_layers::owner(l.room_key))).max().unwrap_or(0)+1;
         if title.trim().is_empty() || title.chars().count() > 48 || title.chars().any(char::is_control) { return Err("Room name must have 1–48 characters".into()); }
         if !password.is_empty() && (!(4..=128).contains(&password.trim().chars().count()) || password.len()>512 || password.chars().any(char::is_control)){
             return Err("Use an empty password or 4–128 characters".into());
@@ -610,7 +709,8 @@ impl OnlineSession {
         let cursor_wake = CursorWake::default();
         let host = Arc::new(HostShared {
             running: running.clone(), peers: Mutex::new(HashMap::new()),
-            local: Participant { id: 0, name: nickname, level, color: member_color(0),can_draw:true,avatar:String::new() },
+            local: Participant { id: 0, name: nickname, level, color: member_color(0),can_draw:true,can_reorder:true,avatar:String::new() },
+            directory:Default::default(),protected:owned_layers::protected(&project),
             cover:Mutex::new(transfer.cover),local_avatar:Mutex::new(String::new()),seats:Mutex::new(transfer.seats),
             asking:AtomicBool::new(false),transferring:AtomicBool::new(false),receipts:Mutex::new(None),
             local_color: Mutex::new(member_color(0)),
@@ -645,35 +745,9 @@ impl OnlineSession {
                     }
                 }
             });
-            let host_discover = host.clone();
-            thread::spawn(move || {
-                let socket = match UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        let _ = host_discover.events.send(OnlineEvent::Notice("LAN discovery unavailable. Direct-IP join still works.".into()));
-                        return;
-                    }
-                };
-                let _ = socket.set_read_timeout(Some(Duration::from_millis(400)));
-                let mut buf = [0u8; 512];
-                while host_discover.running.load(Ordering::Relaxed) {
-                    if let Ok((len, address)) = socket.recv_from(&mut buf) {
-                        if &buf[..len] == DISCOVER_REQUEST {
-                            let listing = RoomListing {
-                                title: host_discover.title.clone(), address: String::new(),
-                                mode: host_discover.mode, members: host_discover.member_count(),
-                                limit: host_discover.limit, locked: !host_discover.password.is_empty(),
-                                port: TCP_PORT, protocol: PROTOCOL,
-                                room_code: host_discover.room_code.clone(),
-                                cover: host_discover.cover.lock().unwrap().clone(),
-                            };
-                            if let Ok(json) = serde_json::to_vec(&listing) { let _ = socket.send_to(&json, address); }
-                        }
-                    }
-                }
-            });
+            serve_discovery(host.clone(),None);
         }
-        Ok(Self { standby:Default::default(),drawing:Arc::new(AtomicBool::new(true)),identity:Arc::new(AtomicU64::new(0)),internet,internet_invite,title, mode, address: if internet {String::new()} else {local_address()}, is_host: true,
+        Ok(Self { standby:Default::default(),reorder:Arc::new(AtomicBool::new(true)),drawing:Arc::new(AtomicBool::new(true)),identity:Arc::new(AtomicU64::new(0)),internet,internet_invite,title, mode, address: if internet {String::new()} else {local_address()}, is_host: true,
             room_code, password, event_rx, outgoing: None, host: Some(host),
             baseline: Mutex::new(Some(project)), sketches:Default::default(),sketch_sender:Default::default(),cursor_sender: Default::default(), cursor_wake, cursors: Default::default(), running })
     }
@@ -724,6 +798,8 @@ impl OnlineSession {
         let self_id=identity.clone();
         let drawing=Arc::new(AtomicBool::new(false));
         let permission=drawing.clone();
+        let reorder=Arc::new(AtomicBool::new(true));
+        let order_permission=reorder.clone();
         let receipts=out_tx.clone();
         let address_for_worker=address.clone();
         thread::spawn(move || {
@@ -805,6 +881,11 @@ impl OnlineSession {
                         Ok(Packet::Strokes { layer, frame, strokes }) => {
                             let _ = event_tx.send(OnlineEvent::Strokes { layer, frame, strokes });
                         }
+                        Ok(Packet::Layers{user,delta})=>{
+                            let _=event_tx.send(OnlineEvent::Layers{user,delta});
+                            if let Some(wake)=worker_wake.get(){wake();}
+                        }
+                        Ok(Packet::Order(keys))=>{let _=event_tx.send(OnlineEvent::Order(keys));}
                         Ok(Packet::Snapshot { project }) => { let _ = event_tx.send(OnlineEvent::Snapshot(checked_snapshot(*project)?)); }
                         Ok(Packet::Edits { edits }) => { let _ = event_tx.send(OnlineEvent::Edits(edits)); if let Some(wake)=worker_wake.get(){wake();} }
                         Ok(Packet::Members { count }) => { let _ = event_tx.send(OnlineEvent::Members(count)); }
@@ -812,6 +893,7 @@ impl OnlineSession {
                             if participants.len()>MAX_MEMBERS+1 || !participants.iter().all(valid_member){return Err("Invalid roster".into());}
                             if let Some(me)=participants.iter().find(|p|p.id==self_id.load(Ordering::Acquire)){
                                 permission.store(me.can_draw,Ordering::Release);
+                                order_permission.store(me.can_reorder,Ordering::Release);
                             }
                             let _ = event_tx.send(OnlineEvent::Roster(participants));
                         }
@@ -840,7 +922,7 @@ impl OnlineSession {
                 let _ = event_tx.send(OnlineEvent::Disconnected(result.err().unwrap_or_else(|| "Room closed".into())));
             }
         });
-        Ok(Self { standby,drawing,identity,internet,internet_invite:Default::default(),title: String::new(), mode, address, is_host: false,
+        Ok(Self { standby,drawing,reorder,identity,internet,internet_invite:Default::default(),title: String::new(), mode, address, is_host: false,
             room_code: String::new(), password: guest_password, event_rx, outgoing: Some(out_tx),
             host: None, baseline: Mutex::new(None), sketches:Default::default(),sketch_sender:Default::default(),cursor_sender: Default::default(), cursor_wake, cursors: Default::default(), running })
     }
@@ -848,18 +930,26 @@ impl OnlineSession {
     pub fn configure_listing(&self,cover:String,listed:bool){
         let Some(host)=&self.host else{return};
         if !cover.is_empty() && avatar_bytes(&cover).is_none(){return;}
-        *host.cover.lock().unwrap()=cover.clone();
-        if !self.internet || !listed{return;}
+        *host.cover.lock().unwrap()=cover;
+        self.set_listed(listed);
+    }
+
+    pub fn listing_status(&self)->crate::room_directory::Status {
+        self.host.as_ref().map(|h|h.directory.status()).unwrap_or_default()
+    }
+
+    pub fn set_listed(&self,listed:bool){
+        let Some(host)=&self.host else{return};
+        if !self.internet{return;}
         let invite=self.internet_invite.clone();
-        let host=host.clone();
-        let events=host.events.clone();
-        crate::room_directory::advertise(self.running.clone(),move||Some(RoomListing{
-            address:invite.lock().ok()?.clone()?, title:host.title.clone(),mode:host.mode,port:0,
-            room_code:host.room_code.clone(),protocol:PROTOCOL,locked:!host.password.is_empty(),
-            limit:host.limit,members:host.member_count(),cover:cover.clone(),
-        }),move||{
-            let _=events.send(OnlineEvent::Notice("Public listing unavailable. Share an invite instead.".into()));
-        });
+        let source=host.clone();
+        if host.directory.set(listed,self.running.clone(),move||{
+            let target=invite.lock().ok()?.clone()?;
+            Some(source.listing(target,0))
+        }){
+            // Same LAN / tailnet can find a public Iroh host even during a directory outage.
+            serve_discovery(host.clone(),Some(self.internet_invite.clone()));
+        }
     }
 
     pub fn send_chat(&self,text:String)->bool{
@@ -895,9 +985,41 @@ impl OnlineSession {
         Ok(())
     }
 
+    pub fn can_reorder(&self)->bool{self.reorder.load(Ordering::Acquire)}
+    pub fn allow_reorder(&self,id:u64,allowed:bool)->Result<(),String>{
+        let host=self.host.as_ref().ok_or("Host only")?;
+        let _gate=host.edit_order.lock().map_err(|_|"Room unavailable")?;
+        host.peers.lock().unwrap().get_mut(&id).ok_or("Guest not found")?.1.can_reorder=allowed;
+        host.announce_members();
+        Ok(())
+    }
+    pub fn restore_known(&self)->Option<AniProject>{self.baseline.lock().ok()?.clone()}
+    pub fn request_refresh(&self){
+        if let Some(tx)=&self.outgoing{let _=tx.send(Packet::Refresh);}
+        if let Some(h)=&self.host{
+            let _gate=h.edit_order.lock().unwrap();
+            let _=h.events.send(OnlineEvent::Snapshot(h.project.lock().unwrap().clone()));
+        }
+    }
+    pub fn ingest_layers(&self,doc:&mut AniProject,user:u64,delta:&Delta)->Result<(),String>{
+        let mut baseline=self.baseline.lock().unwrap();
+        if let Some(known)=baseline.as_mut(){delta.apply(known,user,true)?;}
+        delta.apply(doc,user,true)
+    }
+    pub fn align(&self,doc:&mut AniProject,keys:&[u64]){
+        owned_layers::align(doc,keys);
+        if let Some(known)=self.baseline.lock().unwrap().as_mut(){owned_layers::align(known,keys);}
+    }
+
     pub fn viewer_restore(&self,document:&AniProject)->Option<AniProject>{
         if self.can_draw(){return None;}
-        self.baseline.lock().ok()?.as_ref().filter(|original|*original!=document).cloned()
+        let mut lock=self.baseline.lock().ok()?;
+        let original=lock.as_mut()?;
+        original.onion_skin.clone_from(&document.onion_skin);
+        for (a,b) in original.layers.iter_mut().zip(&document.layers){
+            if a.room_key==b.room_key{a.visible=b.visible;}
+        }
+        (*original!=*document).then(||original.clone())
     }
 
     pub fn events(&self) -> Vec<OnlineEvent> { self.event_rx.try_iter().collect() }
@@ -951,6 +1073,21 @@ impl OnlineSession {
         let Some(known) = baseline.as_ref() else { return Ok(()); };
         // Pointer-only repaints must not clone and serialize the entire document.
         if known == project { return Ok(()); }
+        if owned_layers::protected(known){
+            let user=self.member_id();
+            if let Some(delta)=Delta::between(known,project,user,self.can_reorder())?{
+                if serde_json::to_vec(&delta).map_err(|e|e.to_string())?.len()+128>MAX_PACKET &&
+                    packet_body(&Packet::Layers{user,delta:delta.clone()}).is_err(){return Err("Room edit exceeds packet limit".into());}
+                if let Some(host)=&self.host{
+                    let _gate=host.edit_order.lock().map_err(|_|"Room unavailable")?;
+                    host.commit_layers(0,delta,true)?;
+                }else if let Some(tx)=&self.outgoing{
+                    tx.send(Packet::Layers{user,delta}).map_err(|_|"Room disconnected")?;
+                }
+            }
+            *baseline=Some(project.clone());
+            return Ok(());
+        }
         // Never transmit host/guest filesystem paths through incremental edits.
         // A typed ink operation contains no media paths. Only copy and
         // sanitize whole documents for the generic, structural fallback.
@@ -997,7 +1134,12 @@ impl OnlineSession {
     pub fn resync_from_host(&self, project: AniProject) {
         if let Some(host) = &self.host {
             let Ok(_order) = host.edit_order.lock() else { return; };
-            if let Ok(mut state) = host.project.lock() { *state = project.clone(); }
+            let project=if host.protected{
+                host.project.lock().unwrap().clone()
+            }else{
+                if let Ok(mut state) = host.project.lock() { *state = project.clone(); }
+                project
+            };
             self.set_baseline(&project);
             host.broadcast(&Packet::Snapshot { project: Box::new(public_project(project)) }, None);
         }
@@ -1023,7 +1165,8 @@ impl OnlineSession {
         // edits already accepted by the network worker.
         let snapshot = host.project.lock().map_err(|_| "Room project unavailable")?
             .clone();
-        let snapshot = public_project(snapshot);
+        let mut snapshot = public_project(snapshot);
+        owned_layers::promote(&mut snapshot,successor_id);
         let mut transfers = Vec::new();
         for (&id, (tx, _, route)) in peers.iter() {
             if route.visitor {continue;}
@@ -1038,7 +1181,7 @@ impl OnlineSession {
                 },
                 project: if promote { Some(Box::new(snapshot.clone())) } else { None },
             };
-            if serde_json::to_vec(&packet).map_err(|e| e.to_string())?.len() > MAX_PACKET {
+            if packet_body(&packet).is_err() {
                 return Err("Room project is too large to transfer the host safely".into());
             }
             transfers.push((tx.clone(), packet));
@@ -1129,8 +1272,51 @@ pub fn discover_rooms_with_remote() -> RoomSearchResult {
 }
 
 
+// Port zero identifies a relay ticket. Never use a direct destination supplied
+// in an advertisement: LAN TCP must always point back to the UDP sender.
+fn discovery_reply(data:&[u8],from:SocketAddr)->Option<RoomListing>{
+    let mut room=serde_json::from_slice::<RoomListing>(data).ok()?;
+    if !room.displayable(){return None;}
+    match room.port {
+        TCP_PORT=>room.address=SocketAddr::new(from.ip(),TCP_PORT).to_string(),
+        0 if crate::internet::valid(&room.address,None)=>{},
+        _=>return None,
+    }
+    Some(room)
+}
+
+fn serve_discovery(host:Arc<HostShared>,invite:Option<crate::internet::Invite>){
+    thread::spawn(move||{
+        let Ok(socket)=UdpSocket::bind(("0.0.0.0",DISCOVERY_PORT)) else {
+            if invite.is_none(){
+                let _=host.events.send(OnlineEvent::Notice("LAN discovery unavailable. Direct-IP join still works.".into()));
+            }
+            return;
+        };
+        let _=socket.set_read_timeout(Some(Duration::from_millis(400)));
+        let mut buf=[0u8;512];
+        while host.running.load(Ordering::Acquire) {
+            let Ok((len,peer))=socket.recv_from(&mut buf) else{continue};
+            if &buf[..len]!=DISCOVER_REQUEST || !host.running.load(Ordering::Acquire){continue;}
+            let mut room=if let Some(ticket)=&invite {
+                if host.directory.status()==crate::room_directory::Status::Private{continue;}
+                let Some(address)=ticket.lock().ok().and_then(|t|t.clone()) else{continue};
+                host.listing(address,0)
+            }else{
+                host.listing(String::new(),TCP_PORT)
+            };
+            // Some networks discard fragmented UDP. Also send an MTU-safe row.
+            if let Ok(json)=serde_json::to_vec(&room){let _=socket.send_to(&json,peer);}
+            if !room.cover.is_empty(){
+                room.cover.clear();
+                if let Ok(json)=serde_json::to_vec(&room){let _=socket.send_to(&json,peer);}
+            }
+        }
+    });
+}
+
 fn discover_rooms_from_peers(peer_ips: &[Ipv4Addr]) -> Vec<RoomListing> {
-    let mut rooms = Vec::new();
+    let mut rooms:Vec<RoomListing> = Vec::new();
     let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else { return rooms };
     let _ = socket.set_broadcast(true);
     let _ = socket.set_read_timeout(Some(Duration::from_millis(1200)));
@@ -1157,10 +1343,10 @@ fn discover_rooms_from_peers(peer_ips: &[Ipv4Addr]) -> Vec<RoomListing> {
     while Instant::now()<deadline && rooms.len()<128 {
         match socket.recv_from(&mut buf) {
             Ok((len, from)) => {
-                if let Ok(mut listing) = serde_json::from_slice::<RoomListing>(&buf[..len]) {
-                    if !listing.valid() || listing.port != TCP_PORT { continue; }
-                    listing.address = format!("{}:{}", from.ip(), listing.port);
-                    if !rooms.iter().any(|r: &RoomListing| r.address == listing.address) { rooms.push(listing); }
+                if let Some(listing)=discovery_reply(&buf[..len],from){
+                    if let Some(old)=rooms.iter_mut().find(|r|r.address==listing.address){
+                        if old.cover.is_empty() && !listing.cover.is_empty(){*old=listing;}
+                    }else{rooms.push(listing);}
                 }
             }
             Err(_) => break,
@@ -1195,6 +1381,25 @@ mod tests {
         assert!(!listings[0].matches("unrelated"));
         assert_eq!(find_room_by_code(&listings,&code).unwrap().title,"Art");
         assert!(find_room_by_code(&listings,"123").is_none());
+    }
+    #[test]
+    fn search_accepts_arabic_digits_and_lan_replies_cannot_redirect(){
+        let from="192.168.0.25:47553".parse().unwrap();
+        let mut room=RoomListing{title:"مَـرسَم".into(),address:"other.net:123".into(),
+            mode:OnlineMode::Animation,members:3,limit:3,locked:true,port:TCP_PORT,
+            protocol:PROTOCOL,room_code:"12804567".into(),cover:String::new()};
+        assert!(room.matches("مرسم") && room.matches("# ١٢٨٠٤٥٦٧") && room.matches("۱۲۸۰۴۵۶۷"));
+        assert!(!room.matches("١٢٨٩"));
+        let reply=|room:&RoomListing|discovery_reply(&serde_json::to_vec(room).unwrap(),from);
+        assert_eq!(reply(&room).unwrap().address,"192.168.0.25:47554");
+        room.port=0;
+        assert!(reply(&room).is_none());
+        room.address=format!("iroh-0-{}",iroh::SecretKey::from_bytes(&[8;32]).public());
+        assert_eq!(reply(&room).unwrap().address,room.address);
+        room.protocol=8;
+        assert!(reply(&room).is_some() && !room.valid());
+        room.protocol=7;
+        assert!(reply(&room).is_none());
     }
     #[test]
     fn challenge_changes_proof_and_does_not_contain_password() {
@@ -1454,6 +1659,22 @@ mod tests {
     }
 
     #[test]
+    fn project_packets_compress_and_decode_but_handshakes_stay_small(){
+        let mut doc=AniProject::default();
+        doc.layers[0].keyframes.get_mut(&1).unwrap().label="frame".repeat(15000);
+        let packet=Packet::Snapshot{project:Box::new(doc.clone())};
+        let (word,body)=packet_body(&packet).unwrap();
+        assert!(word&COMPRESSED!=0 && body.len()<8192);
+        let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();
+        let mut guest=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer,_)=listener.accept().unwrap();
+        packet_write(&mut guest,&packet).unwrap();
+        let Packet::Snapshot{project}=packet_read(&mut peer,&AtomicBool::new(true)).unwrap() else{panic!()};
+        assert_eq!(doc,*project);
+        guest.write_all(&word.to_be_bytes()).unwrap();
+        assert!(read_packet(&mut peer,&AtomicBool::new(true),4096,None).is_err());
+    }
+    #[test]
     fn packet_roundtrip() {
         let packet = Packet::Members { count: 7 };
         let text = serde_json::to_string(&packet).unwrap();
@@ -1549,6 +1770,87 @@ mod succession {
         next.close();
         let last=follow(guest,true)?;
         assert_eq!(last.host.as_ref().unwrap().project.lock().unwrap().layers[0].name,"Changed");
+        Ok(())
+    }
+
+    #[test]
+    fn room_artists_receive_existing_keys_keep_selections_and_undo_independently()->Result<(),String>{
+        let _guard=TRANSPORT.lock().unwrap_or_else(|e|e.into_inner());
+        struct Reset;
+        impl Drop for Reset{fn drop(&mut self){crate::internet::use_loopback(false);}}
+        let _reset=Reset;
+        crate::internet::use_loopback(true);
+        let ctx=egui::Context::default();
+        let mut doc=AniProject::default();
+        doc.layers.push(doc.layers[0].clone());
+        doc.total_frames=9;
+        doc.layers[1].keyframes.entry(7).or_default().label="before".into();
+        owned_layers::start(&mut doc);
+        let host=OnlineSession::host_internet("Studio".into(),String::new(),4,OnlineMode::Animation,doc.clone(),"Host".into(),1)?;
+        let end=Instant::now()+Duration::from_secs(10);
+        let target=loop{
+            if let Some(addr)=host.internet_invite.lock().unwrap().clone(){break addr;}
+            assert!(Instant::now()<end);
+            thread::sleep(Duration::from_millis(10));
+        };
+        let join=|name:&str|->Result<crate::StickApp,String>{
+            let mut app=crate::StickApp::new(&ctx);
+            app.config.sound_effects_enabled=false;
+            app.workspace_mode=crate::WorkspaceMode::OnlineLobby;
+            app.online_mode=OnlineMode::Animation;
+            app.current_frame=5;
+            app.project.onion_skin.enabled=true;
+            app.online_session=Some(OnlineSession::join_room(target.clone(),String::new(),name.into(),1,app.online_mode)?);
+            while !app.extras.joined{
+                app.poll_online_events(&ctx);
+                assert!(Instant::now()<end,"join timeout {}",app.online_message);
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(app.current_frame,1);
+            assert_eq!(app.timeline_length,9);
+            assert!(app.project.onion_skin.enabled);
+            assert!(app.project.layers.iter().any(|l|l.keyframes.get(&7).is_some_and(|f|f.label=="before")));
+            assert!(app.owns(app.active_layer_idx));
+            Ok(app)
+        };
+        let mut a=join("a")?;
+        let mut b=join("b")?;
+        let sync=|a:&crate::StickApp|a.online_session.as_ref().unwrap().sync_local_changes(&a.project);
+        let poll=|a:&mut crate::StickApp,b:&mut crate::StickApp,check:fn(&crate::StickApp)->bool|{
+            loop{
+                a.poll_online_events(&ctx);b.poll_online_events(&ctx);
+                if check(a)&&check(b) && owned_layers::order(&a.project)==owned_layers::order(&b.project){return;}
+                assert!(Instant::now()<end,"clients diverged {:?} {:?}",owned_layers::order(&a.project),owned_layers::order(&b.project));
+                thread::sleep(Duration::from_millis(8));
+            }
+        };
+        sync(&a)?;sync(&b)?;
+        poll(&mut a,&mut b,|a|a.project.layers.len()==4);
+        let edit=|a:&mut crate::StickApp,name:&str|{
+            assert!(a.owns(a.active_layer_idx));
+            a.save_undo_state();
+            a.project.layers[a.active_layer_idx].keyframes.entry(9).or_default().label=name.into();
+        };
+        edit(&mut a,"left");edit(&mut b,"right");sync(&a)?;sync(&b)?;
+        poll(&mut a,&mut b,|a|a.project.layers.iter().filter(|l|l.keyframes.contains_key(&9)).count()==2);
+        a.undo();sync(&a)?;
+        poll(&mut a,&mut b,|a|a.project.layers.iter().filter_map(|l|l.keyframes.get(&9)).map(|f|f.label.as_str()).eq(["right"]));
+        let id=b.online_session.as_ref().unwrap().member_id();
+        host.allow_reorder(id,false)?;
+        while b.online_session.as_ref().unwrap().can_reorder(){
+            assert!(Instant::now()<end);
+            thread::sleep(Duration::from_millis(8));
+        }
+        let i=b.active_layer_idx;
+        b.project.layers.swap(i,i+1);
+        assert!(sync(&b).is_err());
+        b.project.layers.swap(i,i+1);
+        let host_index=b.project.layers.iter().position(|l|owned_layers::owner(l.room_key)==0).unwrap();
+        b.project.layers[host_index].name="tamper".into();
+        assert!(sync(&b).is_err());
+        b.online_session.as_ref().unwrap().request_refresh();
+        poll(&mut a,&mut b,|a|a.project.layers.iter().all(|l|l.name!="tamper"));
+        assert!(b.project.onion_skin.enabled);
         Ok(())
     }
 
