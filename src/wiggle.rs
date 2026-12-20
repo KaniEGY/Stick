@@ -28,7 +28,24 @@ impl Motion {
             self.percent.clamp(1, 10)
         )
     }
-    pub fn swatch(&self, ui: &mut egui::Ui, title: &str) -> egui::Response {
+    pub fn canvas(
+        &self,
+        stroke: &Stroke,
+        time: f64,
+        playing: bool,
+        ctx: &egui::Context,
+    ) -> Option<Stroke> {
+        if playing {
+            return at(stroke, time);
+        }
+        if self.paused {
+            return None;
+        }
+        let result = live(stroke, time)?;
+        ctx.request_repaint_after(std::time::Duration::from_millis(40));
+        Some(result)
+    }
+    pub fn swatch(&self, ui: &mut egui::Ui, title: &str, selected: bool) -> egui::Response {
         let (r, res) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 55.), egui::Sense::click());
         if ui.is_rect_visible(r) {
@@ -48,10 +65,17 @@ impl Motion {
                 egui::FontId::proportional(13.),
                 egui::Color32::WHITE,
             );
+            let phase = if self.active && selected {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(40));
+                (ui.input(|i| i.time) * self.rate as f64).rem_euclid(1.) as f32 * TAU
+            } else {
+                0.
+            };
             let pts = (0..=60)
                 .map(|i| {
                     let t = i as f32 / 60.;
-                    let y = (t * TAU * 2.0).sin() * (2. + self.percent as f32);
+                    let y = (t * TAU * 2.0 - phase).sin() * (2. + self.percent as f32);
                     r.left_top() + egui::vec2(12. + (r.width() - 24.) * t, 36. + y)
                 })
                 .collect();
@@ -180,4 +204,35 @@ mod tests {
         assert_eq!(preview.points.first(), full.points.first());
         assert_eq!(preview.points.last(), full.points.last());
     }
+}
+
+#[test]
+fn canvas_uses_wall_time_when_idle_but_not_for_frozen_preview_or_playback() {
+    let ctx = egui::Context::default();
+    let mut m = Motion::default();
+    let mut s: Stroke = serde_json::from_str("{}").unwrap();
+    s.brush_texture_id = Some(m.descriptor());
+    s.points = vec![
+        StrokePoint {
+            x: 5.,
+            y: 2.,
+            pressure: 1.,
+        },
+        StrokePoint {
+            x: 200.,
+            y: 2.,
+            pressure: 1.,
+        },
+    ];
+    assert!(!m.active);
+    let a = m.canvas(&s, 0., false, &ctx).unwrap();
+    let b = m.canvas(&s, 0.15, false, &ctx).unwrap();
+    assert_ne!(a.points, b.points);
+    m.paused = true;
+    assert!(m.canvas(&s, 0.15, false, &ctx).is_none());
+    assert_eq!(m.canvas(&s, 0.15, true, &ctx), at(&s, 0.15));
+    s.brush_texture_id = None;
+    m.paused = false;
+    m.active = true;
+    assert!(m.canvas(&s, 0.1, false, &ctx).is_none());
 }

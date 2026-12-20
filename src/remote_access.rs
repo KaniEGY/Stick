@@ -6,7 +6,7 @@
 use serde_json::Value;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::Output;
 
 #[derive(Debug, Clone, Default)]
 pub struct TailnetInfo {
@@ -58,7 +58,7 @@ fn status_output() -> Option<Output> {
     }
     candidates.push(PathBuf::from("tailscale"));
     for candidate in candidates {
-        if let Ok(result) = Command::new(&candidate).args(["status", "--json"]).output() {
+        if let Ok(result) = crate::hidden_command(&candidate).args(["status", "--json"]).output() {
             return Some(result);
         }
     }

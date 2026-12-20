@@ -6,7 +6,7 @@ mod creator;
 fn main() {
     println!("cargo:rerun-if-changed=src/app_mark.rs");
     println!("cargo:rerun-if-changed=src/creator.rs");
-    println!("cargo:rerun-if-changed=assets/stick.webp");
+    println!("cargo:rerun-if-changed=assets/stick.png");
     if std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() == "windows" {
         use image::codecs::ico::{IcoEncoder, IcoFrame};
         let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("stick.ico");

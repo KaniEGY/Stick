@@ -9,7 +9,7 @@ use std::sync::{
 use std::time::Duration;
 
 const KIND: Kind = Kind::ApplicationSpecificData;
-const TOPIC: &str = "stick-studio-rooms-v7";
+const TOPIC: &str = "stick-studio-rooms-v8";
 const TTL: u64 = 105;
 const RELAYS: [&str; 2] = ["wss://relay.damus.io", "wss://nos.lol"];
 

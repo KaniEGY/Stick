@@ -38,6 +38,12 @@ impl Library {
             StrokePoint{x:t*span,y:(t*std::f32::consts::TAU).sin()*8.,pressure:0.2+0.8*(t*std::f32::consts::PI).sin()}
         }).collect();
         self.engine.finish(&mut stroke.points,stroke.base_width);
+        if ui.is_rect_visible(rect) {
+            if let Some(animated)=crate::wiggle::live(&stroke,ui.input(|i|i.time)){
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+                stroke=animated;
+            }
+        }
         let zoom=(27./stroke.base_width).min(1.);
         let origin=rect.left_center()+egui::vec2(29.,0.);
         crate::brushes::draw_stroke_pro(&painter,&stroke,None,1.,zoom,0.,0.,&|p|origin+p.to_vec2());

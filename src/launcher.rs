@@ -21,9 +21,9 @@ impl StickApp {
                 });
             });
         }
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(C::from_rgb(27,23,25)))
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(if self.config.vip(){C::from_rgb(32,25,14)}else{C::from_rgb(27,23,25)}))
             .show(ctx,|ui|{
-            if self.discard_pending && self.has_unsaved_changes { ui.disable(); }
+            if self.extras.vip_open || (self.discard_pending && self.has_unsaved_changes) { ui.disable(); }
             egui::ScrollArea::vertical().id_salt("stick_home").auto_shrink([false,false]).show(ui,|ui|{
                 let width=(ui.available_width()-36.).clamp(220.,900.);
                 let compact=width<670.;
@@ -67,6 +67,9 @@ impl StickApp {
                             (Icon::Animate,tr(lang,"Animation","أنيميشن"),tr(lang,"Frames, timing and sound","فريمات وتوقيت وصوت"),LILAC),
                             (Icon::Online,tr(lang,"Online","أونلاين"),tr(lang,"Create or join a room","أنشئ غرفة أو ادخل بدعوة"),MINT),
                         ];
+                        if self.config.vip() {
+                            for (item,color) in modes.iter_mut().zip([C::from_rgb(255,201,77),C::from_rgb(255,229,161),C::from_rgb(226,162,74)]){item.3=color;}
+                        }
                         if rtl && !compact {modes.reverse();}
                         let draw_cards=|ui:&mut egui::Ui|{
                             let w=if compact {width}else{(width-20.)/3.};
@@ -89,9 +92,8 @@ impl StickApp {
                         if compact {ui.vertical(draw_cards);}else{ui.horizontal(draw_cards);}
                         ui.add_space(3.);
                         ui.horizontal_wrapped(|ui|{
-                            if control(ui,Icon::Update,&tr(lang,"Check for Updates","تحديث البرنامج"),SKY,true,false).clicked(){
-                                self.check_for_updates(ctx.clone());
-                            }
+                            self.update_button(ui,lang);
+                            self.vip_star(ui,lang);
                             if control(ui,Icon::Undo,&tr(lang,"Recover project","استرجاع مشروع"),MINT,true,false).clicked(){
                                 self.show_recovery_dialog=true;
                             }

@@ -165,7 +165,7 @@ pub fn check_online(installed: &str) -> Result<Option<ReleaseInfo>, String> {
 // Release assets remain accessible independently of the anonymous GitHub API quota.
 fn check_packaged_manifest(installed: &str) -> Result<Option<ReleaseInfo>, String> {
     const URL: &str = "https://github.com/KaniEGY/Stick/releases/latest/download/update-manifest.json";
-    let response = std::process::Command::new("curl.exe")
+    let response = crate::hidden_command("curl.exe")
         .args(["--fail", "--silent", "--show-error", "--location", "--proto", "=https",
             "--proto-redir", "=https", "--max-time", "25", "--max-filesize", "16384", URL])
         .output().map_err(|e| format!("Release manifest download: {e}"))?;
@@ -272,7 +272,7 @@ fn download_with_windows_curl(info:&ReleaseInfo,destination:&Path)->Result<(),St
     // Windows 10/11 ship curl.exe using the Windows TLS stack (Schannel).
     // It is deliberately a fallback for TLS/CDN failures in the Rust client,
     // not a replacement for our SHA-256 and PE verification below.
-    let output=std::process::Command::new("curl.exe")
+    let output=crate::hidden_command("curl.exe")
         .arg("--location")
         .arg("--fail")
         .arg("--silent")
@@ -532,7 +532,7 @@ try {
 "#;
     std::fs::write(&script_path, script)
         .map_err(|e| format!("Couldn't prepare the restart helper: {e}"))?;
-    std::process::Command::new("powershell.exe")
+    crate::hidden_command("powershell.exe")
         .arg("-NoProfile").arg("-NonInteractive").arg("-WindowStyle").arg("Hidden")
         .arg("-ExecutionPolicy").arg("Bypass")
         .arg("-File").arg(&script_path)

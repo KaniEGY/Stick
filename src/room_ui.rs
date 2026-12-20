@@ -19,7 +19,7 @@ pub struct RoomView {
     directory_failed:bool,
 }
 
-fn wrap(logical:&str,width:f32,measure:impl Fn(&str)->f32)->Vec<String>{
+pub(crate) fn wrap(logical:&str,width:f32,measure:impl Fn(&str)->f32)->Vec<String>{
     let mut lines=Vec::new();
     for paragraph in logical.lines(){
         let mut line=String::new();
@@ -109,7 +109,7 @@ impl StickApp {
             match rx.try_recv(){
                 Err(std::sync::mpsc::TryRecvError::Empty)=>{ui.ctx().request_repaint_after(Duration::from_millis(200));}
                 result=>{
-                    self.room_view.directory_failed=!matches!(result,Ok(Ok(_)));
+                    self.room_view.directory_failed = !matches!(result,Ok(Ok(_)));
                     self.room_view.public=result.ok().and_then(Result::ok).unwrap_or_default();
                     self.room_view.search=None;
                 }
@@ -146,7 +146,7 @@ impl StickApp {
                     let access=if room.members>=room.limit {label("Full","كاملة")}else if room.locked{label("Locked","مقفولة")}else{label("Open","مفتوحة")};
                     let caption=format!("{}   #{}    {}/{}   {}   {}",fix_ar(&room.title),room.room_code,room.members,room.limit,access,kind);
                     let selected=self.room_view.selected==room.address;
-                    if ui.add_enabled(room.members<room.limit,egui::SelectableLabel::new(selected,caption)).clicked(){
+                    if ui.add_enabled(room.members<room.limit || self.config.vip(),egui::SelectableLabel::new(selected,caption)).clicked(){
                         self.room_view.selected=room.address;
                         self.online_code_input=room.room_code;
                         self.online_password.clear();
@@ -190,10 +190,10 @@ impl StickApp {
         self.online_participants=roster;
     }
 
-    fn room_action(&mut self,creating:bool)->Result<(),String>{
+    fn room_action(&mut self,creating:bool,visit:bool)->Result<(),String>{
         let (name,level)=self.room_artist();
         let lang=self.config.lang;
-        let pass=self.online_password.clone();
+        let pass=if visit {String::new()}else{self.online_password.clone()};
         if creating {
             let title=self.online_room_name.trim().to_owned();
             if title.is_empty()||title.chars().count()>48{return Err(tr(lang,"Use a room name of 1–48 characters.","اكتب اسم غرفة من حرف واحد لحد ٤٨ حرف."));}
@@ -225,7 +225,7 @@ impl StickApp {
                     let room=self.online_rooms.iter().chain(&self.room_view.public)
                         .find(|r|r.address==self.room_view.selected && r.room_code==self.online_code_input)
                         .ok_or_else(||tr(lang,"Select a room first.","اختار غرفة الأول."))?;
-                    if room.locked && pass.trim().chars().count()<4 {return Err(tr(lang,"Enter the room password","اكتب كلمة سر الغرفة"));}
+                    if !visit && room.locked && pass.trim().chars().count()<4 {return Err(tr(lang,"Enter the room password","اكتب كلمة سر الغرفة"));}
                     self.online_mode=room.mode;
                     room.address.clone()
                 }
@@ -234,7 +234,10 @@ impl StickApp {
             if !pass.is_empty() && pass.trim().chars().count()<4 {
                 return Err(tr(lang,"Enter the room password.","اكتب كلمة سر الغرفة، ٤ حروف أو أرقام على الأقل."));
             }
-            self.online_session=Some(OnlineSession::join_room(address,pass,name,level,self.online_mode)?);
+            self.online_session=Some(if visit{
+                OnlineSession::request_visit(address,name,level,self.online_mode)?
+            }else{OnlineSession::join_room(address,pass,name,level,self.online_mode)?});
+            self.extras.chat.requesting=visit;
         }
         self.online_password.clear();
         self.online_message.clear();
@@ -265,7 +268,8 @@ impl StickApp {
         }
         if self.online_session.is_some(){
             ui.spinner();
-            paragraph(ui,lang,"Connecting to the host…","جاري الاتصال بصاحب الغرفة…",SKY);
+            if self.extras.chat.requesting {paragraph(ui,lang,"Waiting for host approval…","مستني موافقة صاحب الغرفة…",SKY);}
+            else{paragraph(ui,lang,"Connecting to the host…","جاري الاتصال بصاحب الغرفة…",SKY);}
             if ui.button(label("Cancel connection","إلغاء الاتصال")).clicked(){self.leave_online_session();}
             return;
         }
@@ -369,16 +373,22 @@ impl StickApp {
         if self.user_profile.avatar_path.is_some(){
             ui.checkbox(&mut self.room_view.hide_avatar,label("Hide my artist photo in this room","إخفاء صورة الفنان داخل الغرفة"));
         }
+        let allow_request=!creating && self.config.vip() && self.room_view.tab==1 && selected.is_some_and(|r|r.locked || r.members>=r.limit);
+        if allow_request && ui.button(egui::RichText::new(label("VIP • Ask host for a visitor seat","VIP • طلب دخول كضيف من صاحب الغرفة")).color(C::from_rgb(255,204,95))).clicked(){
+            if let Err(e)=self.room_action(false,true){self.online_message=e;}
+            return;
+        }
         let action=if creating {label("Create and start","إنشاء وبدء الغرفة")}else{label("Join room","دخول الغرفة")};
         if ui.add_sized([ui.available_width(),42.],egui::Button::new(RichText::new(action).size(17.).strong().color(C::WHITE))
             .fill(C::from_rgb(26,119,107)).rounding(9.)).clicked(){
-            if let Err(e)=self.room_action(creating){self.online_message=e;}
+            if let Err(e)=self.room_action(creating,false){self.online_message=e;}
         }
         if !self.online_message.is_empty(){
             let msg=match self.online_message.as_str() {
                 "Incorrect room password"=>label("Incorrect room password","كلمة السر مش صحيحة"),
                 "Internet relay unavailable. Try LAN."|"No supported relay available"=>label("Cannot reach the relay. Retry or choose LAN.","خادم الربط مش متاح. جرّب تاني أو اختار الشبكة المحلية."),
                 "Internet room unreachable. Ask for a fresh invitation or try LAN."=>label("Ask for a fresh invitation or try LAN.","اطلب دعوة جديدة من المضيف أو جرّب الشبكة المحلية."),
+                "Visit not approved"=>label("Request declined, expired or visitor seat in use","الطلب اترفض أو انتهى وقته أو مقعد الضيف مشغول"),
                 "Room is full"=>label("Room is full","الغرفة كاملة"),
                 "Invalid name or client protocol"=>label("Update both copies of Stick.","حدّث البرنامج على الجهازين."),
                 _=>self.online_message.clone(),

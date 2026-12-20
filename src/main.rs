@@ -40,6 +40,22 @@ mod project;
 mod room_ui;
 mod room_directory;
 mod wiggle;
+mod desktop;
+mod blend;
+mod room_chat;
+
+fn hidden_command(exe: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let command = std::process::Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut command = command;
+        command.creation_flags(0x08000000);
+        command
+    }
+    #[cfg(not(windows))]
+    command
+}
 mod launcher;
 mod app_mark;
 mod studio_ui;
@@ -719,7 +735,7 @@ fn create_desktop_shortcut(target_exe: &Path) -> Result<(), String> {
         target_exe.parent().unwrap_or(Path::new(".")).display().to_string().replace('\'', "''"),
         target_exe.display().to_string().replace('\'', "''")
     );
-    let status = std::process::Command::new("powershell")
+    let status = crate::hidden_command("powershell")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
         .status()
         .map_err(|e| e.to_string())?;
@@ -748,6 +764,8 @@ enum RollbackState {
 #[derive(Serialize, Deserialize, Clone)]
 struct AppConfig {
     lang: AppLang,
+    #[serde(default)]
+    vip_build: String,
     #[serde(default)]
     last_seen_patch_version: String,
     #[serde(default)]
@@ -1018,6 +1036,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             lang: AppLang::Arabic,
+            vip_build: String::new(),
             last_seen_patch_version: String::new(),
             recent_projects: Vec::new(),
             sound_effects_enabled: true,
@@ -1181,6 +1200,7 @@ impl AppConfig {
         // never local account identity or recent private file paths.
         copy.recent_projects.clear();
         copy.last_seen_patch_version.clear();
+        copy.vip_build.clear();
         copy.cloud_email.clear();
         copy.cloud_auto_backup = false;
         copy.cloud_google_client_id = default_google_client_id();
@@ -1196,6 +1216,7 @@ impl AppConfig {
         imported.cloud_email = local.cloud_email.clone();
         imported.cloud_auto_backup = local.cloud_auto_backup;
         imported.recent_projects = local.recent_projects.clone();
+        imported.vip_build=local.vip_build.clone();
         imported.last_seen_patch_version = local.last_seen_patch_version.clone();
         Ok(imported)
     }
@@ -1376,6 +1397,8 @@ fn apply_user_theme(ctx: &egui::Context, config: &AppConfig) {
         style.visuals.widgets.active.bg_fill=egui::Color32::from_rgb(10,70,90);
         style.visuals.widgets.active.bg_stroke=egui::Stroke::new(1.4_f32,egui::Color32::from_rgb(255,205,63));
     }
+    style.animation_time = 0.20;
+    if config.vip() {desktop::gold(&mut style);}
     ctx.set_style(style);
 }
 
@@ -1923,6 +1946,7 @@ struct StickApp {
     online_page: OnlinePage,
     online_internet: bool,
     room_view: room_ui::RoomView,
+    extras: desktop::Extras,
     motion: wiggle::Motion,
     brush_library: brush_library::Library,
     online_enabled: bool,
@@ -2168,6 +2192,7 @@ impl StickApp {
             online_page: OnlinePage::ChooseMode,
             online_internet: true,
             room_view: Default::default(),
+            extras: Default::default(),
             motion: Default::default(),
             brush_library: Default::default(),
             online_enabled: false,
@@ -2432,7 +2457,10 @@ impl StickApp {
         }).unwrap_or_default();
         for event in events {
             match event {
+                OnlineEvent::Chat(line)=>self.extras.chat.push(line),
+                OnlineEvent::Visit(request)=>self.extras.chat.visit=Some(request),
                 OnlineEvent::Connected(project,title,room_code) => {
+                    self.extras.chat.requesting=false;
                     if let Some(session)=&mut self.online_session {
                         self.online_code_input=room_code.clone();
                         self.online_room_name=title.clone();
@@ -2574,6 +2602,7 @@ impl StickApp {
                 }
                 OnlineEvent::Notice(message) => self.online_message = message,
                 OnlineEvent::Disconnected(message) => {
+                    self.extras.chat=Default::default();
                     if self.online_session.as_ref().is_some_and(|s|s.is_host && s.internet &&
                         s.internet_invite.lock().is_ok_and(|i|i.is_none())) {
                         self.workspace_mode=WorkspaceMode::OnlineLobby;
@@ -2597,6 +2626,7 @@ impl StickApp {
     }
 
     fn leave_online_session(&mut self) {
+        self.extras.chat=Default::default();
             self.room_view.avatars.clear(); self.pending_online_rename=None;
         self.online_participants.clear();
         self.online_members = 1;
@@ -2697,6 +2727,7 @@ impl StickApp {
         self.active_tool_ui=ActiveToolUI::Brush;
         self.active_custom_brush=None;
         self.active_krita_brush=KritaBrushPreset::GPenInk;
+        self.extras.gradient.active=false;
         self.motion.active=true;
         self.brush_opacity=1.;
     }
@@ -3756,6 +3787,7 @@ impl StickApp {
         let different=|a:&Stroke,b:&Stroke| a.points.iter().zip(&b.points)
             .any(|(p,q)|(p.x-q.x).abs()>0.001||(p.y-q.y).abs()>0.001);
 
+        if self.symmetry_mode==SymmetryMode::Off {return vec![stroke];}
         let mut result=vec![stroke.clone()];
         match self.symmetry_mode {
             SymmetryMode::Off => {}
@@ -3802,7 +3834,7 @@ impl StickApp {
                 self.eraser_full_size = value.clamp(2.0, 120.0),
             ActiveToolUI::VectorEraser => self.vector_eraser_size = value.clamp(2.0,120.0),
             ActiveToolUI::ShapeLine => self.shape_outline_size = value.clamp(1.0, 120.0),
-            ActiveToolUI::Sculpt => self.sculpt_radius = value.clamp(8.0, 360.0),
+            ActiveToolUI::Sculpt => self.sculpt_radius = value.clamp(8.0, if self.extras.smudge.enabled {180.}else{360.}),
             ActiveToolUI::PuppetWarp => self.puppet_radius = value.clamp(20.0,500.0),
             _ => {}
         }
@@ -4051,6 +4083,7 @@ impl StickApp {
             opacity: if vector { self.vector_pen_opacity } else { self.brush_opacity },
             brush_preset: if vector { KritaBrushPreset::SmoothInk } else { self.active_krita_brush },
             brush_texture_id: if vector { None }
+                else if self.extras.gradient.active {Some(self.extras.gradient.descriptor())}
                 else if self.motion.active && self.active_custom_brush.is_none() {Some(self.motion.descriptor())}
                 else {
                 self.active_custom_brush.as_ref().map(|id| format!("custom:{id}"))
@@ -4090,6 +4123,9 @@ impl StickApp {
             // node count. Geometric shapes use a separate path.
             vector_path::smooth_freehand_nodes(&mut stroke.points,0.58);
             stroke.simplify_vector_nodes(self.vector_tolerance);
+        }
+        if let Some(patch)=blend::finish(&stroke,self.project.width,self.project.height){
+            stroke=patch;
         }
         self.commit_stroke_with_symmetry(stroke, now_time);
     }
@@ -4839,6 +4875,8 @@ impl StickApp {
     }
 
     fn replace_document(&mut self, project: AniProject) {
+        self.extras.smudge.cancel();
+        self.extras.picker_open=false;
         self.discard_pending=false;
         self.reset_edit_targets();
         self.last_autosave_time=0.;
@@ -5402,7 +5440,11 @@ impl StickApp {
     fn tool_rail(&mut self,ctx:&egui::Context,lang:AppLang,initial_width:f32) {
         // Keep keyboard hints in the narrow rail. Dragging back reveals tool names.
         if self.config.show_left_dock {
-        egui::SidePanel::left("tools_panel").resizable(true).default_width(initial_width).min_width(94.0).show(ctx, |ui| {
+        let cap=desktop::dock_cap(ctx);
+        egui::SidePanel::left("tools_panel").resizable(true).width_range(94f32.min(cap)..=cap)
+            .default_width(initial_width.min(cap)).show(ctx, |outer| {
+            let mut bounded=desktop::dock_contents(outer);
+            let ui=&mut bounded;
             let compact=ui.available_width()<150.;
             ui.spacing_mut().item_spacing=egui::vec2(4.,4.);
             ui.vertical_centered(|ui| {
@@ -5602,20 +5644,12 @@ impl StickApp {
                                     }
                                 }
                                 ActiveToolUI::Brush => {
-                                    if ui.selectable_label(self.motion.active,tr(lang,"Wiggle","متحرّكة")).clicked(){
-                                        self.activate_wiggle();ui.close_menu();
-                                    }
-                                    for (preset, en, ar) in KritaBrushPreset::MENU {
-
-                                        let label = tr(lang, en, ar);
-                                        if ui.selectable_label(!self.motion.active && self.active_krita_brush == preset, label).clicked() {
-                                            self.motion.active=false;
-                                            self.active_custom_brush = None;
-                                            self.active_krita_brush = preset;
-                                            self.brush_opacity = preset.default_opacity();
-                                            self.active_tool_ui = ActiveToolUI::Brush;
-                                            ui.close_menu();
-                                        }
+                                    if ui.button(tr(lang,"Open brush library","افتح مكتبة الفرش")).clicked(){
+                                        self.active_tool_ui=ActiveToolUI::Brush;
+                                        self.right_panel_tab=0;
+                                        if !self.config.show_top_bar {self.config.show_right_dock=true;}
+                                        self.extras.picker_open=true;
+                                        ui.close_menu();
                                     }
                                 }
                                 ActiveToolUI::EraserRed | ActiveToolUI::EraserGreen => {
@@ -5949,9 +5983,13 @@ impl StickApp {
             }
             ActiveToolUI::Sculpt => {
                 ui.strong(tr(lang,"Sculpt / Finger (J)","النحت / الصباع (J)"));
-                ui.label(tr(lang,"Drag nearby linework to reshape it with soft falloff.",
-                    "اسحب جزء من الخط لتحريكه بنعومة من غير تحريك الرسمة كلها."));
-                ui.add(egui::Slider::new(&mut self.sculpt_radius,8.0..=360.0)
+                ui.checkbox(&mut self.extras.smudge.enabled,tr(lang,"Mix raster colors","مزج ألوان الراستر"));
+                if self.extras.smudge.enabled {
+                    ui.small(tr(lang,"Drag from one painted color into another on this layer.","اسحب من لون للون على نفس الطبقة."));
+                }else{ui.label(tr(lang,"Drag nearby linework to reshape it with soft falloff.",
+                    "اسحب جزء من الخط لتحريكه بنعومة من غير تحريك الرسمة كلها."));}
+                let max_radius=if self.extras.smudge.enabled {180.}else{360.};
+                ui.add(egui::Slider::new(&mut self.sculpt_radius,8.0..=max_radius)
                     .text(tr(lang,"Radius","حجم التأثير")));
                 ui.add(egui::Slider::new(&mut self.sculpt_strength,0.05..=1.0)
                     .text(tr(lang,"Strength","قوة التأثير")));
@@ -6000,58 +6038,6 @@ impl StickApp {
             }
             ActiveToolUI::Brush => {
                 if !self.config.show_top_bar {self.brush_dropdown(ui,lang);}
-                if self.motion.active {
-                    ui.colored_label(studio_ui::MINT,tr(lang,"Wiggle • new lines","حركة الخطوط الجديدة"));
-                    ui.add(egui::Slider::new(&mut self.motion.rate,0.1..=5.).suffix(" Hz").text(tr(lang,"Speed","السرعة")));
-                    ui.add(egui::Slider::new(&mut self.motion.percent,1..=10).suffix(" %").text(tr(lang,"Range","مدى الحركة")));
-                    ui.checkbox(&mut self.motion.paused,tr(lang,"Freeze preview","تثبيت المعاينة"));
-                }
-                if !self.brush_import_message.is_empty(){ui.small(&self.brush_import_message);}
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(tr(lang, "Size:", "الحجم:"));
-                    ui.add(egui::DragValue::new(&mut self.brush_size).range(1.0..=120.0));
-                });
-                ui.add(egui::Slider::new(&mut self.brush_size, 1.0..=120.0).show_value(false));
-                ui.horizontal(|ui| {
-                    ui.label(tr(lang, "Opacity:", "الشفافية:"));
-                    ui.add(egui::Slider::new(&mut self.brush_opacity, 0.0..=1.0));
-                });
-                ui.horizontal(|ui| {
-                    ui.label(tr(lang, "Stabilizer:", "مثبت اليد:"));
-                    ui.add(egui::Slider::new(&mut self.stabilizer_strength, 0.0..=0.75));
-                });
-                ui.collapsing(tr(lang,"Brush dynamics","ديناميكية الفرشة"),|ui|{
-                    ui.add(egui::Slider::new(&mut self.brush_library.engine.smoothing,0.0..=1.0)
-                        .text(tr(lang,"Pressure smoothing","تنعيم الضغط")));
-                    ui.add(egui::Slider::new(&mut self.brush_library.engine.taper,0.0..=1.0)
-                        .text(tr(lang,"Taper ends","ترقيق الأطراف")));
-                    ui.small(tr(lang,"Taper is applied on release. It also works with a mouse.",
-                        "ترقيق الطرفين بيظهر لما ترفع القلم، وبيشتغل مع الماوس كمان."));
-                    if ui.small_button(tr(lang,"Reset dynamics","استرجاع الافتراضي")).clicked(){
-                        self.brush_library.engine=Default::default();
-                    }
-                });
-                let mut drawing_assist_changed=false;
-                drawing_assist_changed|=ui.checkbox(&mut self.config.perspective_snap_enabled,
-                    tr(lang,"Perspective Snap","تثبيت على المنظور")).changed();
-                drawing_assist_changed|=ui.checkbox(&mut self.config.smart_shape_enabled,
-                    tr(lang,"Smart Shape","شكل ذكي")).changed();
-                if drawing_assist_changed {self.config.save();}
-                ui.separator();
-                ui.strong(tr(lang, "Brush Tip Shape", "شكل الفرشة"));
-                ui.horizontal_wrapped(|ui| {
-                    for (shape, en, ar) in [
-                        (BrushTipShape::Round, "● Circle", "● دائري"),
-                        (BrushTipShape::Square, "■ Square", "■ مربع"),
-                        (BrushTipShape::Triangle, "▲ Triangle", "▲ مثلث"),
-                        (BrushTipShape::Pentagon, "⬟ Pentagon", "⬟ خماسي"),
-                        (BrushTipShape::TallRectangle, "▮ Tall", "▮ مستطيل طويل"),
-                        (BrushTipShape::WideRectangle, "▬ Wide", "▬ مستطيل عريض"),
-                    ] {
-                        ui.selectable_value(&mut self.brush_tip_shape, shape, tr(lang,en,ar));
-                    }
-                });
             }
             ActiveToolUI::ShapeLine => {
                 ui.strong(tr(lang, "Shapes & Line Tool (U)", "أداة الخطوط والأشكال"));
@@ -6193,6 +6179,7 @@ impl eframe::App for StickApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let lang = self.config.lang;
+        if self.workspace_mode!=WorkspaceMode::InstallerSetup { self.startup_check(ctx); }
         self.poll_online_events(ctx);
         self.poll_cloud_job(ctx);
         let now_time = ctx.input(|i| i.time);
@@ -6201,6 +6188,7 @@ impl eframe::App for StickApp {
         let pose_guide_before_update=self.project.pose_guide.clone();
         if self.profile_sync_pending { ctx.request_repaint_after(Duration::from_secs(4)); }
         apply_user_theme(ctx, &self.config);
+        self.room_chat_ui(ctx,lang);
         // The shortcut guide is discoverable even when the toolbar is hidden.
         if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
             self.show_shortcuts_dialog = !self.show_shortcuts_dialog;
@@ -6320,6 +6308,7 @@ impl eframe::App for StickApp {
                 self.trigger_save();
             }
             self.home(ctx);
+            self.vip_dialog(ctx,lang);
             self.recovery_window(ctx,lang);
             self.project_notice(ctx);
             // Show version notes on the first run after an update, even
@@ -6524,7 +6513,10 @@ impl eframe::App for StickApp {
         self.render_drawing_power_windows(ctx,lang);
 
         let transient_system_overlay = artist_intro_visible || now_time < self.level_up_banner_timer;
-        let any_modal_open = self.show_symbol_dialog || self.show_text_dialog || self.show_export_studio
+        if !self.config.show_top_bar && (!self.config.show_right_dock || self.active_tool_ui!=ActiveToolUI::Brush || self.right_panel_tab!=0){
+            self.extras.picker_open=false;
+        }
+        let any_modal_open = self.extras.picker_open || self.show_symbol_dialog || self.show_text_dialog || self.show_export_studio
             || self.show_command_palette || self.show_exit_dialog || self.show_update_dialog
             || self.show_settings_dialog || self.show_credits_dialog
             || self.show_support_dialog || self.show_online_guide
@@ -7600,6 +7592,7 @@ impl eframe::App for StickApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(egui::Color32::from_rgb(60, 210, 160), tr(lang, "ONLINE", "أونلاين"));
                     ui.label(format!("{}  •  {}", fix_ar(&title), self.online_members));
+                    self.extras.chat.button(ui,lang);
                     if !session.can_draw(){ui.colored_label(studio_ui::ROSE,tr(lang,"View only","مشاهدة فقط"));}
                     if host {
                         ui.colored_label(egui::Color32::from_rgb(245, 193, 82),
@@ -7843,7 +7836,6 @@ impl eframe::App for StickApp {
                     if studio_ui::control(ui,studio_ui::Icon::Redo,"",studio_ui::SKY,!self.redo_stack.is_empty(),false)
                         .on_hover_text(tr(lang,"Redo (Ctrl+Y)","إعادة (Ctrl+Y)")).clicked(){self.redo();}
 
-                    self.brush_dropdown(ui,lang);
                     ui.separator();
                     ui.menu_button(egui::RichText::new(tr(lang,"Menu","القائمة")).strong(),|ui|{
                         ui.set_min_width(285.0);
@@ -7911,7 +7903,7 @@ impl eframe::App for StickApp {
                         ui.separator();
                         if ui.button(tr(lang,"Keyboard shortcuts (F1)","الاختصارات (F1)")).clicked(){self.show_shortcuts_dialog=true;ui.close_menu();}
                         if ui.button(tr(lang,"Settings","الإعدادات")).clicked(){self.show_settings_dialog=true;ui.close_menu();}
-                        if ui.button(tr(lang,"Check for updates","تحديث البرنامج")).clicked(){self.check_for_updates(ctx.clone());ui.close_menu();}
+                        if self.update_button(ui,lang){ui.close_menu();}
                         if ui.button(tr(lang,"Feedback / report a problem","إبلاغ عن مشكلة")).clicked(){self.show_feedback_dialog=true;ui.close_menu();}
                         ui.separator();
                         ui.menu_button(tr(lang,"View","العرض"),|ui|{
@@ -7944,6 +7936,7 @@ impl eframe::App for StickApp {
                     ui.separator();
                     ui.label(egui::RichText::new(format!("{:.0}%",self.zoom_level*100.0))
                         .small().color(egui::Color32::from_gray(165)));
+                    self.centered_brush(ui,lang);
                 });
             });
         }
@@ -7974,13 +7967,16 @@ impl eframe::App for StickApp {
         let mut layer_settings_window_request: Option<usize> = None;
         let mut pose_depth_request: Option<bool> = None;
         if self.config.show_right_dock {
-        egui::SidePanel::right("right_panel").resizable(true).default_width(376.0)
-            .min_width(285.0).show(ctx, |ui| {
+        let cap=desktop::dock_cap(ctx);
+        egui::SidePanel::right("right_panel").resizable(true).width_range(168f32.min(cap)..=cap)
+            .default_width(376f32.min(cap)).show(ctx, |outer| {
+            let mut bounded=desktop::dock_contents(outer);
+            let ui=&mut bounded;
             if self.right_panel_tab==2
                 && self.selected_media_idx.is_none() && self.selected_audio_idx.is_none() {
                 self.right_panel_tab=0;
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.small_button("▶")
                     .on_hover_text(tr(lang,"Collapse properties panel","إخفاء شريط الخصائص والطبقات"))
                     .clicked() {
@@ -8007,7 +8003,7 @@ impl eframe::App for StickApp {
                 egui::vec2(ui.available_width(), tool_height),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    egui::ScrollArea::vertical().id_salt("tool_properties_scroll")
+                    egui::ScrollArea::both().id_salt("tool_properties_scroll")
                         .auto_shrink([false, false]).show(ui, |ui| {
                             if self.right_panel_tab != 1 && self.right_panel_tab != 3 && self.right_panel_tab != 4 {
                                 self.render_tool_properties_ui(ui, lang);
@@ -8134,64 +8130,15 @@ impl eframe::App for StickApp {
                 });
             });
             }
-            if self.right_panel_tab == 0 {
-            ui.add_space(8.0);
-            ui.separator();
-            egui::CollapsingHeader::new(tr(lang, "Colors", "الألوان"))
-                .default_open(true).show(ui, |ui| {
-            ui.label(tr(lang, "Click a swatch or use the custom color picker:", "اختار لون جاهز أو افتح منتقي الألوان:"));
-            ui.horizontal_wrapped(|ui| {
-                for (rgb, en_name) in BASIC_COLORS {
-                    let color = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                    let selected = self.brush_color[0..3] == rgb;
-                    let button = egui::Button::new(" ")
-                        .fill(color)
-                        .stroke(if selected {
-                            egui::Stroke::new(2.0_f32, egui::Color32::YELLOW)
-                        } else {
-                            egui::Stroke::new(1.0_f32, egui::Color32::GRAY)
-                        })
-                        .min_size(egui::vec2(27.0, 27.0));
-                    if ui.add(button).on_hover_text(en_name).clicked() {
-                        self.brush_color = [rgb[0], rgb[1], rgb[2], 255];
-                    }
+            if self.right_panel_tab==0 && self.active_tool_ui!=ActiveToolUI::Brush {
+                ui.add_space(8.);
+                ui.separator();
+                self.color_and_symmetry(ui,lang,true);
+            }else if self.right_panel_tab==0 && self.config.show_top_bar {
+                if ui.button(tr(lang,"Open brush library","افتح مكتبة الفرش")).clicked(){
+                    self.extras.picker_open=true;
+                    ctx.request_repaint();
                 }
-            });
-            ui.horizontal(|ui| {
-                ui.label(tr(lang, "Custom color:", "لون مخصص:"));
-                ui.color_edit_button_srgba_unmultiplied(&mut self.brush_color);
-            });
-            });
-            ui.add_space(8.0);
-            ui.separator();
-            egui::CollapsingHeader::new(tr(lang, "Symmetry Mirroring", "الرسم المتماثل"))
-                .default_open(true).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for (mode, en, ar) in [
-                    (SymmetryMode::Off, "Symmetry off", "إيقاف التماثل"),
-                    (SymmetryMode::Horizontal, "Mirror left / right", "تماثل يمين / شمال"),
-                    (SymmetryMode::Vertical, "Mirror top / bottom", "تماثل فوق / تحت"),
-                    (SymmetryMode::Quad, "Four-way quadrant symmetry", "تماثل الأربع مربعات"),
-                ] {
-                    let active = self.symmetry_mode == mode;
-                    let (rect, response) = ui.allocate_exact_size(
-                        egui::vec2(38.0, 32.0), egui::Sense::click());
-                    ui.painter().rect_filled(rect, 5.0, if active {
-                        egui::Color32::from_rgb(29, 105, 151)
-                    } else if response.hovered() {
-                        egui::Color32::from_rgb(59, 62, 70)
-                    } else { egui::Color32::from_rgb(43, 45, 52) });
-                    draw_symmetry_icon(ui.painter(), rect.shrink(4.0), mode, active);
-                    if response.on_hover_text(tr(lang,en,ar)).clicked() {
-                        self.symmetry_mode = mode;
-                    }
-                }
-            });
-            if ui.checkbox(&mut self.config.symmetry_axis_guide,
-                tr(lang, "Show symmetry divider", "إظهار الخط الفاصل للتماثل")).changed() {
-                self.config.save();
-            }
-            });
             }
             ui.add_space(6.0);
                         }); // independent tool-props scroll
@@ -8220,7 +8167,7 @@ impl eframe::App for StickApp {
             ui.add(egui::TextEdit::singleline(&mut self.layer_filter)
                 .hint_text(tr(lang, "Search layers...", "ابحث عن لير..."))
                 .desired_width(f32::INFINITY));
-            egui::ScrollArea::vertical().id_salt("layer_dock_scroll")
+            egui::ScrollArea::both().id_salt("layer_dock_scroll")
                 .auto_shrink([false, false]).show(ui, |ui| {
             let selected_is_pose_rig=self.project.layers.get(self.active_layer_idx)
                 .is_some_and(|layer|layer.is_pose_rig);
@@ -9018,6 +8965,14 @@ impl eframe::App for StickApp {
                         }
                         if ui.small_button(tr(lang, "End = current", "النهاية = الحالي")).clicked() {
                             self.loop_end_frame = self.current_frame.min(self.timeline_length);
+                            self.loop_start_frame=self.loop_start_frame.min(self.loop_end_frame);
+                        }
+                        if ui.add_enabled(!self.advanced_selected_cels.is_empty(),egui::Button::new(tr(lang,"Loop selection","تكرار التحديد"))).clicked(){
+                            self.loop_selection();
+                        }
+                        if ui.small_button(tr(lang,"Full range","المشهد كله")).clicked(){
+                            self.loop_start_frame=1;
+                            self.loop_end_frame=self.timeline_length.max(1);
                         }
                     });
                     if self.loop_start_frame > self.loop_end_frame {
@@ -10833,6 +10788,9 @@ impl eframe::App for StickApp {
                                     "حدد خطوط الأول قبل التحريك الشبكي.");
                             }
                         }
+                        ActiveToolUI::Sculpt if self.extras.smudge.enabled && (pointer_down || pointer_released) => {
+                            self.smudge_drag(stage_pos,pointer_pressed);
+                        }
                         ActiveToolUI::Sculpt if pointer_down => {
                             if !self.is_active_layer_locked() {
                                 if pointer_pressed {
@@ -11177,6 +11135,7 @@ impl eframe::App for StickApp {
             }
 
             if pointer_released {
+                self.finish_smudge(now_time);
                 self.erasing_cel=None;
                 if let (Some(start),Some(end))=(self.pixel_drag_origin.take(),self.pixel_drag_end.take()) {
                     let delta=end-start;
@@ -11358,7 +11317,7 @@ impl eframe::App for StickApp {
                     let l_op = layer.opacity.clamp(0.0, 1.0);
                     if l_op == 0.0 { continue; }
                     let fd = self.project.layer_frame_view(layer, self.current_frame);
-                    let motion_time=wiggle::frame_time(self.current_frame,self.project.fps);
+                    let motion_time=if self.is_playing {wiggle::frame_time(self.current_frame,self.project.fps)} else {now_time};
                     // Export applies layer opacity once after painting its artwork.
                     // Match that group-opacity behavior on the canvas too.
                     let mut group_preview = false;
@@ -11451,7 +11410,7 @@ impl eframe::App for StickApp {
                     }
                     if !group_preview {
                     for s in &fd.strokes {
-                        let animated=if self.is_playing {wiggle::at(s,motion_time)}else{None};
+                        let animated=self.motion.canvas(s,motion_time,self.is_playing,ctx);
                         let s=animated.as_ref().unwrap_or(s);
                         if layer.effect==LayerEffectPreset::None {
                             if animated.is_some() { draw_stroke_pro(&painter,s,None,l_op,scale,0.0,0.0,&to_screen); }
@@ -11492,7 +11451,7 @@ impl eframe::App for StickApp {
                                 to_screen(egui::pos2(x,y))
                             };
                             for stroke in self.project.evaluate_symbol_strokes(symbol,self.current_frame) {
-                                let animated=if self.is_playing {wiggle::at(stroke,motion_time)}else{None};
+                                let animated=self.motion.canvas(stroke,motion_time,self.is_playing,ctx);
                                         let stroke=animated.as_ref().unwrap_or(stroke);
                                 if layer.effect==LayerEffectPreset::None {
                                     if animated.is_some() { draw_stroke_pro(&painter,stroke,None,l_op,scale*instance_scale,
@@ -11681,6 +11640,7 @@ impl eframe::App for StickApp {
                     preview.paint(&self.project,self.current_frame,&painter,scale,&to_screen);
                 }
             }
+            self.extras.smudge.preview(ctx,&painter,to_screen);
             if let Some(stroke) = &self.current_stroke {
                 let moving=if self.motion.paused {None}else{wiggle::live(stroke,now_time)};
                 if moving.is_some(){ctx.request_repaint_after(Duration::from_millis(40));}
@@ -11873,7 +11833,7 @@ impl eframe::App for StickApp {
                     &draft,&self.pending_brush_name,self.pending_brush_icon_path.as_deref())
                 {
                     Ok(meta) => {
-                        self.motion.active=false;
+                        self.extras.gradient.active=false;self.motion.active=false;
                         self.active_custom_brush=Some(meta.id.clone());
                         self.active_krita_brush=KritaBrushPreset::GPenInk;
                         self.brush_size=meta.default_size.clamp(1.0,120.0);

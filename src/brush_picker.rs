@@ -2,6 +2,92 @@
 use crate::*;
 
 impl StickApp {
+    pub fn color_and_symmetry(&mut self, ui: &mut egui::Ui, lang: AppLang, expanded: bool) {
+        egui::CollapsingHeader::new(tr(lang, "Colors", "الألوان"))
+            .default_open(expanded)
+            .show(ui, |ui| {
+                ui.label(tr(
+                    lang,
+                    "Click a swatch or use the custom color picker:",
+                    "اختار لون جاهز أو افتح منتقي الألوان:",
+                ));
+                ui.horizontal_wrapped(|ui| {
+                    for (rgb, en_name) in BASIC_COLORS {
+                        let color = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                        let selected = self.brush_color[0..3] == rgb;
+                        let button = egui::Button::new(" ")
+                            .fill(color)
+                            .stroke(if selected {
+                                egui::Stroke::new(2.0_f32, egui::Color32::YELLOW)
+                            } else {
+                                egui::Stroke::new(1.0_f32, egui::Color32::GRAY)
+                            })
+                            .min_size(egui::vec2(27.0, 27.0));
+                        if ui.add(button).on_hover_text(en_name).clicked() {
+                            self.brush_color = [rgb[0], rgb[1], rgb[2], 255];
+                        }
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr(lang, "Custom color:", "لون مخصص:"));
+                    ui.color_edit_button_srgba_unmultiplied(&mut self.brush_color);
+                });
+            });
+        ui.add_space(8.0);
+        ui.separator();
+        egui::CollapsingHeader::new(tr(lang, "Symmetry Mirroring", "الرسم المتماثل"))
+            .default_open(expanded)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (mode, en, ar) in [
+                        (SymmetryMode::Off, "Symmetry off", "إيقاف التماثل"),
+                        (
+                            SymmetryMode::Horizontal,
+                            "Mirror left / right",
+                            "تماثل يمين / شمال",
+                        ),
+                        (
+                            SymmetryMode::Vertical,
+                            "Mirror top / bottom",
+                            "تماثل فوق / تحت",
+                        ),
+                        (
+                            SymmetryMode::Quad,
+                            "Four-way quadrant symmetry",
+                            "تماثل الأربع مربعات",
+                        ),
+                    ] {
+                        let active = self.symmetry_mode == mode;
+                        let (rect, response) =
+                            ui.allocate_exact_size(egui::vec2(38.0, 32.0), egui::Sense::click());
+                        ui.painter().rect_filled(
+                            rect,
+                            5.0,
+                            if active {
+                                egui::Color32::from_rgb(29, 105, 151)
+                            } else if response.hovered() {
+                                egui::Color32::from_rgb(59, 62, 70)
+                            } else {
+                                egui::Color32::from_rgb(43, 45, 52)
+                            },
+                        );
+                        draw_symmetry_icon(ui.painter(), rect.shrink(4.0), mode, active);
+                        if response.on_hover_text(tr(lang, en, ar)).clicked() {
+                            self.symmetry_mode = mode;
+                        }
+                    }
+                });
+                if ui
+                    .checkbox(
+                        &mut self.config.symmetry_axis_guide,
+                        tr(lang, "Show symmetry divider", "إظهار الخط الفاصل للتماثل"),
+                    )
+                    .changed()
+                {
+                    self.config.save();
+                }
+            });
+    }
     fn brush_controls(&mut self, ui: &mut egui::Ui, lang: AppLang) {
         ui.spacing_mut().slider_width = ui.available_width() * 0.54;
         ui.add(
@@ -21,7 +107,116 @@ impl StickApp {
         {
             self.brush_opacity = pct * 0.01;
         }
-        let stroke = Stroke {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(if self.extras.gradient.active {
+                tr(lang, "Start", "البداية")
+            } else {
+                tr(lang, "Color", "اللون")
+            });
+            ui.color_edit_button_srgba_unmultiplied(&mut self.brush_color);
+            if self.extras.gradient.active {
+                if ui
+                    .small_button("⇄")
+                    .on_hover_text(tr(lang, "Swap", "بدّل اللونين"))
+                    .clicked()
+                {
+                    std::mem::swap(&mut self.brush_color, &mut self.extras.gradient.end);
+                }
+                ui.label(tr(lang, "End", "النهاية"));
+                ui.color_edit_button_srgba_unmultiplied(&mut self.extras.gradient.end);
+            }
+        });
+        if self.extras.gradient.active {
+            ui.add(
+                egui::Slider::new(&mut self.extras.gradient.balance, 5..=95)
+                    .suffix("%")
+                    .text(tr(lang, "Start share", "نسبة البداية")),
+            );
+        }
+        let mut stroke = self.brush_sample();
+        if self.motion.active && self.active_tool_ui == ActiveToolUI::Brush {
+            stroke.brush_texture_id = Some(self.motion.descriptor());
+        }
+        if self.extras.gradient.active {
+            self.extras
+                .gradient
+                .sample(ui, self.brush_color, self.brush_opacity);
+        } else {
+            self.brush_library.sample(ui, stroke);
+        }
+    }
+    fn advanced_controls(&mut self, ui: &mut egui::Ui, lang: AppLang) {
+        ui.collapsing(
+            tr(
+                lang,
+                "Stabilizer, tip & dynamics",
+                "مثبت اليد وشكل الفرشة والديناميكية",
+            ),
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(tr(lang, "Stabilizer:", "مثبت اليد:"));
+                    ui.add(egui::Slider::new(&mut self.stabilizer_strength, 0.0..=0.75));
+                });
+                ui.collapsing(
+                    tr(lang, "Brush dynamics", "ديناميكية الفرشة"),
+                    |ui| {
+                        ui.add(
+                            egui::Slider::new(&mut self.brush_library.engine.smoothing, 0.0..=1.0)
+                                .text(tr(lang, "Pressure smoothing", "تنعيم الضغط")),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.brush_library.engine.taper, 0.0..=1.0)
+                                .text(tr(lang, "Taper ends", "ترقيق الأطراف")),
+                        );
+                        ui.small(tr(
+                            lang,
+                            "Taper is applied on release. It also works with a mouse.",
+                            "ترقيق الطرفين بيظهر لما ترفع القلم، وبيشتغل مع الماوس كمان.",
+                        ));
+                        if ui
+                            .small_button(tr(lang, "Reset dynamics", "استرجاع الافتراضي"))
+                            .clicked()
+                        {
+                            self.brush_library.engine = Default::default();
+                        }
+                    },
+                );
+                let mut drawing_assist_changed = false;
+                drawing_assist_changed |= ui
+                    .checkbox(
+                        &mut self.config.perspective_snap_enabled,
+                        tr(lang, "Perspective Snap", "تثبيت على المنظور"),
+                    )
+                    .changed();
+                drawing_assist_changed |= ui
+                    .checkbox(
+                        &mut self.config.smart_shape_enabled,
+                        tr(lang, "Smart Shape", "شكل ذكي"),
+                    )
+                    .changed();
+                if drawing_assist_changed {
+                    self.config.save();
+                }
+                ui.separator();
+                ui.strong(tr(lang, "Brush Tip Shape", "شكل الفرشة"));
+                ui.horizontal_wrapped(|ui| {
+                    for (shape, en, ar) in [
+                        (BrushTipShape::Round, "● Circle", "● دائري"),
+                        (BrushTipShape::Square, "■ Square", "■ مربع"),
+                        (BrushTipShape::Triangle, "▲ Triangle", "▲ مثلث"),
+                        (BrushTipShape::Pentagon, "⬟ Pentagon", "⬟ خماسي"),
+                        (BrushTipShape::TallRectangle, "▮ Tall", "▮ مستطيل طويل"),
+                        (BrushTipShape::WideRectangle, "▬ Wide", "▬ مستطيل عريض"),
+                    ] {
+                        ui.selectable_value(&mut self.brush_tip_shape, shape, tr(lang, en, ar));
+                    }
+                });
+            },
+        );
+    }
+
+    fn brush_sample(&self) -> Stroke {
+        Stroke {
             ink_id: 0,
             points: vec![],
             color: self.brush_color,
@@ -35,12 +230,32 @@ impl StickApp {
                 .active_custom_brush
                 .as_ref()
                 .map(|id| format!("custom:{id}")),
-        };
-        self.brush_library.sample(ui, stroke);
+        }
+    }
+
+    pub fn centered_brush(&mut self, ui: &mut egui::Ui, lang: AppLang) {
+        let x = ui.ctx().screen_rect().center().x - 111.;
+        if x < ui.next_widget_position().x {
+            // In a narrow window give the brush its own centered row.
+            let at = egui::pos2(x.max(0.), ui.min_rect().bottom() + 4.);
+            let r = egui::Rect::from_min_size(at, egui::vec2(222., 28.));
+            ui.expand_to_include_rect(r);
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(r)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            self.brush_dropdown(&mut child, lang);
+        } else {
+            ui.add_space(x - ui.next_widget_position().x);
+            self.brush_dropdown(ui, lang);
+        }
     }
 
     pub(crate) fn brush_dropdown(&mut self, ui: &mut egui::Ui, lang: AppLang) {
-        let name = if self.motion.active {
+        let name = if self.extras.gradient.active {
+            tr(lang, "Blend ink", "الدمج")
+        } else if self.motion.active {
             tr(lang, "Wiggle", "متحرّكة")
         } else if let Some(meta) = self
             .custom_brushes
@@ -55,28 +270,153 @@ impl StickApp {
                 .map(|(_, en, ar)| tr(lang, en, ar))
                 .unwrap_or_default()
         };
-        ui.menu_button(
-            egui::RichText::new(name).color(studio_ui::SKY).strong(),
-            |ui| {
-                ui.set_width((ui.ctx().screen_rect().width() - 42.).clamp(218., 365.));
-                ui.spacing_mut().item_spacing = egui::vec2(6., 6.);
-                egui::ScrollArea::vertical()
-                    .id_salt("brush_popup")
-                    .max_height((ui.ctx().screen_rect().height() - 85.).max(170.))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        self.brush_picker(ui, lang);
-                    });
+        let (r, button) = ui.allocate_exact_size(egui::vec2(153., 26.), egui::Sense::click());
+        let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(r));
+        let accent = if self.config.vip() {
+            egui::Color32::from_rgb(255, 203, 86)
+        } else {
+            studio_ui::SKY
+        };
+        p.rect_filled(
+            r,
+            7.,
+            if button.hovered() || self.extras.picker_open {
+                egui::Color32::from_rgb(83, 57, 35)
+            } else {
+                egui::Color32::from_rgb(53, 44, 40)
             },
-        )
-        .response
-        .on_hover_text(tr(lang, "Brush library", "مكتبة الفرش"));
+        );
+        let sample =
+            egui::Rect::from_min_size(r.left_top() + egui::vec2(4., 3.), egui::vec2(68., 20.));
+        let [red, green, blue, _] = if self.motion.active {
+            studio_ui::MINT.to_array()
+        } else {
+            self.brush_color
+        };
+        p.rect_filled(
+            sample,
+            5.,
+            if red as usize + 2 * green as usize + blue as usize > 550 {
+                egui::Color32::from_gray(38)
+            } else {
+                egui::Color32::from_rgb(255, 237, 204)
+            },
+        );
+        let p2 = p.with_clip_rect(sample.intersect(p.clip_rect()));
+        if self.extras.gradient.active {
+            self.extras
+                .gradient
+                .paint_sample(&p2, sample, self.brush_color, 1.);
+        } else {
+            let mut stroke = self.brush_sample();
+            stroke.base_width = 5.;
+            stroke.opacity = stroke.opacity.max(0.45);
+            stroke.points = (0..=24)
+                .map(|n| {
+                    let t = n as f32 / 24.;
+                    StrokePoint {
+                        x: 4. + t * 60.,
+                        y: 10. + (t * std::f32::consts::TAU).sin() * 3.,
+                        pressure: 0.25 + 0.75 * (t * std::f32::consts::PI).sin(),
+                    }
+                })
+                .collect();
+            if self.motion.active {
+                stroke.brush_preset = KritaBrushPreset::GPenInk;
+                stroke.color = studio_ui::MINT.to_array();
+            }
+            brushes::draw_stroke_pro(&p2, &stroke, None, 1., 1., 0., 0., &|pos| {
+                sample.min + pos.to_vec2()
+            });
+        }
+        p.with_clip_rect(p.clip_rect().intersect(egui::Rect::from_min_max(
+            sample.right_top(),
+            r.right_bottom() - egui::vec2(14., 0.),
+        )))
+        .text(
+            r.left_center() + egui::vec2(77., 0.),
+            egui::Align2::LEFT_CENTER,
+            &name,
+            egui::FontId::proportional(12.),
+            accent,
+        );
+        let d = r.right_center() - egui::vec2(9., 1.);
+        p.add(egui::Shape::line(
+            vec![
+                d - egui::vec2(3., 0.),
+                d + egui::vec2(0., 3.),
+                d + egui::vec2(3., 0.),
+            ],
+            egui::Stroke::new(1.5_f32, accent),
+        ));
+        if button
+            .on_hover_text(format!(
+                "{} · {}",
+                tr(lang, "Brush library", "مكتبة الفرش"),
+                name
+            ))
+            .clicked()
+        {
+            self.extras.picker_open = !self.extras.picker_open;
+        }
         ui.add(
             egui::DragValue::new(&mut self.brush_size)
                 .range(1.0..=120.)
                 .speed(0.25)
                 .suffix(" px"),
         );
+        let ctx = ui.ctx().clone();
+        let id = egui::Id::new("brush_library_dropdown");
+        let open = ctx.animate_bool(id.with("slide"), self.extras.picker_open);
+        if open <= 0. {
+            return;
+        }
+        let width = (ctx.screen_rect().width() - 40.).clamp(205., 392.);
+        let at = egui::pos2(
+            (r.center().x + 28. - width * 0.5 - 6.).max(2.),
+            r.bottom() + 5. - (1. - open) * 9.,
+        );
+        let area = egui::Area::new(id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(at)
+            .movable(false)
+            .fade_in(false)
+            .show(&ctx, |ui| {
+                if !self.extras.picker_open {
+                    ui.disable();
+                }
+                ui.multiply_opacity(open);
+                egui::Frame::popup(ui.style())
+                    .inner_margin(10.)
+                    .rounding(10.)
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        ui.spacing_mut().item_spacing = egui::vec2(6., 6.);
+                        egui::ScrollArea::vertical()
+                            .id_salt("brush_popup")
+                            .max_height(
+                                ((ctx.screen_rect().bottom() - r.bottom() - 40.).clamp(90., 680.)
+                                    * open)
+                                    .max(1.),
+                            )
+                            .min_scrolled_height(1.)
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                self.brush_picker(ui, lang);
+                            });
+                    });
+            });
+        if !ctx.memory(|m| m.any_popup_open())
+            && ctx.input(|i| {
+                i.key_pressed(egui::Key::Escape)
+                    || (i.pointer.any_pressed()
+                        && i.pointer.interact_pos().is_some_and(|pos| {
+                            !r.contains(pos) && !area.response.rect.contains(pos)
+                        }))
+            })
+        {
+            self.extras.picker_open = false;
+        }
     }
 
     fn brush_picker(&mut self, ui: &mut egui::Ui, lang: AppLang) {
@@ -90,53 +430,64 @@ impl StickApp {
             });
         });
         self.brush_controls(ui, lang);
-        if self.motion.active {
-            egui::Frame::none()
-                .fill(egui::Color32::from_rgb(29, 43, 54))
-                .rounding(8.)
-                .inner_margin(8.)
-                .show(ui, |ui| {
-                    ui.colored_label(
-                        studio_ui::MINT,
-                        tr(lang, "Wiggle • raster", "متحرّكة • راستر"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut self.motion.rate, 0.1..=5.)
-                            .step_by(0.1)
-                            .fixed_decimals(1)
-                            .suffix(" Hz")
-                            .text(tr(lang, "Speed", "السرعة")),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut self.motion.percent, 1..=10)
-                            .suffix(" %")
-                            .text(tr(lang, "Range", "مدى الحركة")),
-                    );
-                    ui.small(tr(
-                        lang,
-                        "Applies to new strokes only",
-                        "الإعدادات للخطوط الجديدة بس",
-                    ));
-                    if self.timeline_length == 1
-                        && self.workspace_mode == WorkspaceMode::AnimationStudio
-                        && !self.view_only()
-                        && ui
-                            .button(tr(lang, "Extend to 2 seconds", "مدّ المشهد لثانيتين"))
-                            .clicked()
-                    {
-                        self.save_undo_state();
-                        self.commit_timeline_duration(
-                            (self.project.fps.clamp(1, 240) * 2) as usize,
-                        );
-                        self.loop_end_frame = self.timeline_length;
-                        self.has_unsaved_changes = true;
-                    }
-                });
-        }
         if self.motion.active || self.motion.paused {
-            ui.checkbox(
-                &mut self.motion.paused,
-                tr(lang, "Freeze canvas preview", "تثبيت الحركة أثناء الرسم"),
+            ui.collapsing(
+                tr(lang, "Wiggle settings", "إعدادات الحركة"),
+                |ui| {
+                    if self.motion.active {
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(29, 43, 54))
+                            .rounding(8.)
+                            .inner_margin(8.)
+                            .show(ui, |ui| {
+                                ui.colored_label(
+                                    studio_ui::MINT,
+                                    tr(lang, "Wiggle • raster", "متحرّكة • راستر"),
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut self.motion.rate, 0.1..=5.)
+                                        .step_by(0.1)
+                                        .fixed_decimals(1)
+                                        .suffix(" Hz")
+                                        .text(tr(lang, "Speed", "السرعة")),
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut self.motion.percent, 1..=10)
+                                        .suffix(" %")
+                                        .text(tr(lang, "Range", "مدى الحركة")),
+                                );
+                                ui.small(tr(
+                                    lang,
+                                    "Applies to new strokes only",
+                                    "الإعدادات للخطوط الجديدة بس",
+                                ));
+                                if self.timeline_length == 1
+                                    && self.workspace_mode == WorkspaceMode::AnimationStudio
+                                    && !self.view_only()
+                                    && ui
+                                        .button(tr(
+                                            lang,
+                                            "Extend to 2 seconds",
+                                            "مدّ المشهد لثانيتين",
+                                        ))
+                                        .clicked()
+                                {
+                                    self.save_undo_state();
+                                    self.commit_timeline_duration(
+                                        (self.project.fps.clamp(1, 240) * 2) as usize,
+                                    );
+                                    self.loop_end_frame = self.timeline_length;
+                                    self.has_unsaved_changes = true;
+                                }
+                            });
+                    }
+                    if self.motion.active || self.motion.paused {
+                        ui.checkbox(
+                            &mut self.motion.paused,
+                            tr(lang, "Freeze canvas preview", "تثبيت الحركة أثناء الرسم"),
+                        );
+                    }
+                },
             );
         }
         ui.add(
@@ -194,13 +545,64 @@ impl StickApp {
                                     found = true;
                                     if self
                                         .motion
-                                        .swatch(ui, &tr(lang, "Wiggle", "متحرّكة"))
+                                        .swatch(
+                                            ui,
+                                            &tr(lang, "Wiggle", "متحرّكة"),
+                                            self.active_tool_ui == ActiveToolUI::Brush,
+                                        )
                                         .clicked()
                                     {
                                         self.activate_wiggle();
                                         self.play_sfx(SfxType::UiClick);
                                         self.active_tool_ui = ActiveToolUI::Brush;
-                                        ui.close_menu();
+                                        self.extras.picker_open = false;
+                                    }
+                                }
+                                if self.brush_library.matches(
+                                    Some(KritaBrushPreset::GPenInk),
+                                    "Blend ink gradient",
+                                    "الدمج تدرج",
+                                ) {
+                                    found = true;
+                                    let (r, hit) = ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width(), 55.),
+                                        egui::Sense::click(),
+                                    );
+                                    let p = ui.painter();
+                                    p.rect_filled(
+                                        r,
+                                        7.,
+                                        if self.extras.gradient.active || hit.hovered() {
+                                            egui::Color32::from_rgb(126, 76, 34)
+                                        } else {
+                                            egui::Color32::from_rgb(36, 40, 50)
+                                        },
+                                    );
+                                    p.text(
+                                        r.left_top() + egui::vec2(10., 5.),
+                                        egui::Align2::LEFT_TOP,
+                                        tr(lang, "Blend ink", "الدمج"),
+                                        egui::FontId::proportional(13.),
+                                        egui::Color32::WHITE,
+                                    );
+                                    let strip = egui::Rect::from_min_max(
+                                        r.left_top() + egui::vec2(8., 22.),
+                                        r.right_bottom() - egui::vec2(8., 3.),
+                                    );
+                                    self.extras.gradient.paint_sample(
+                                        p,
+                                        strip,
+                                        [255, 194, 76, 255],
+                                        1.,
+                                    );
+                                    if hit.clicked() {
+                                        self.motion.active = false;
+                                        self.active_custom_brush = None;
+                                        self.active_krita_brush = KritaBrushPreset::GPenInk;
+                                        self.active_tool_ui = ActiveToolUI::Brush;
+                                        self.extras.gradient.active = true;
+                                        self.extras.picker_open = false;
+                                        self.play_sfx(SfxType::UiClick);
                                     }
                                 }
                                 for (preset, en, ar) in KritaBrushPreset::MENU {
@@ -210,6 +612,7 @@ impl StickApp {
                                     found = true;
                                     let short_name = tr(lang, en, ar);
                                     let is_sel = !self.motion.active
+                                        && !self.extras.gradient.active
                                         && self.active_custom_brush.is_none()
                                         && self.active_krita_brush == preset;
                                     let resp = self.brush_library.swatch(
@@ -221,13 +624,14 @@ impl StickApp {
                                         false,
                                     );
                                     if resp.on_hover_text(fix_ar(preset.label())).clicked() {
+                                        self.extras.gradient.active = false;
                                         self.motion.active = false;
                                         self.active_custom_brush = None;
                                         self.active_krita_brush = preset;
                                         self.brush_opacity = preset.default_opacity();
                                         self.play_sfx(SfxType::UiClick);
                                         self.active_tool_ui = ActiveToolUI::Brush;
-                                        ui.close_menu();
+                                        self.extras.picker_open = false;
                                     }
                                 }
 
@@ -282,6 +686,7 @@ impl StickApp {
                                             self.brush_import_message =
                                                 meta.disabled_reason.clone();
                                         } else {
+                                            self.extras.gradient.active = false;
                                             self.motion.active = false;
                                             self.active_custom_brush = Some(meta.id.clone());
                                             self.active_krita_brush = KritaBrushPreset::GPenInk;
@@ -289,7 +694,7 @@ impl StickApp {
                                             self.brush_opacity = meta.opacity;
                                             self.play_sfx(SfxType::UiClick);
                                             self.active_tool_ui = ActiveToolUI::Brush;
-                                            ui.close_menu();
+                                            self.extras.picker_open = false;
                                         }
                                     }
                                     resp.context_menu(|ui| {
@@ -368,10 +773,13 @@ impl StickApp {
             });
         }
 
+        self.advanced_controls(ui, lang);
+        self.color_and_symmetry(ui, lang, false);
         if let Some(id) = delete_custom_brush {
             custom_brush::delete_brush(&id);
             self.custom_brushes.retain(|b| b.id != id);
             if self.active_custom_brush.as_deref() == Some(id.as_str()) {
+                self.extras.gradient.active = false;
                 self.motion.active = false;
                 self.active_custom_brush = None;
                 self.active_krita_brush = KritaBrushPreset::GPenInk;
@@ -394,6 +802,7 @@ impl StickApp {
                 .as_ref()
                 .is_some_and(|id| selected.iter().any(|selected_id| selected_id == id))
             {
+                self.extras.gradient.active = false;
                 self.motion.active = false;
                 self.active_custom_brush = None;
                 self.active_krita_brush = KritaBrushPreset::GPenInk;
@@ -572,7 +981,7 @@ mod tests {
             },
             |ctx| {
                 egui::TopBottomPanel::top("test_bar").show(ctx, |ui| {
-                    egui::menu::bar(ui, |ui| app.brush_dropdown(ui, lang));
+                    egui::menu::bar(ui, |ui| app.centered_brush(ui, lang));
                 });
             },
         );
@@ -619,6 +1028,10 @@ mod tests {
             frame(&mut app, &ctx, lang, vec![]);
             let toolbar = frame(&mut app, &ctx, lang, vec![]);
             assert!(!toolbar.is_empty());
+            assert!(
+                (toolbar[0].1.x - 450.).abs() < 45.,
+                "Toolbar should be centered {toolbar:?}"
+            );
             click(&mut app, &ctx, lang, toolbar[0].1);
             let dropdown = frame(&mut app, &ctx, lang, vec![]);
             let name = tr(lang, "Wiggle", "متحرّكة");
@@ -637,6 +1050,24 @@ mod tests {
             let closed = frame(&mut app, &ctx, lang, vec![]);
             assert!(!closed.iter().any(|(text, _)| text == &header));
             assert!(closed.iter().any(|(text, _)| text == &name));
+            click(&mut app, &ctx, lang, closed[0].1);
+            let blend = tr(lang, "Blend ink", "الدمج");
+            let list = frame(&mut app, &ctx, lang, vec![]);
+            let at = list
+                .iter()
+                .find(|(text, _)| text == &blend)
+                .unwrap_or_else(|| panic!("{list:?}"))
+                .1;
+            click(&mut app, &ctx, lang, at);
+            assert!(app.extras.gradient.active && !app.extras.picker_open && !app.motion.active);
+            click(&mut app, &ctx, lang, toolbar[0].1);
+            let reopened = frame(&mut app, &ctx, lang, vec![]);
+            assert!(
+                reopened
+                    .iter()
+                    .any(|(text, _)| text == &tr(lang, "Start share", "نسبة البداية")),
+                "{reopened:?}"
+            );
         }
     }
 }

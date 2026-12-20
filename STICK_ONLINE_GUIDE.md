@@ -1,6 +1,6 @@
 # Stick Online — friends over the Internet and LAN
 
-Stick is **hosted on the creator's own computer**. In LAN mode it listens on TCP 47554 for collaborators and uses UDP 47553 to discover rooms. Protocol v7 carries document edits and live canvas pointers through the host.
+Stick is **hosted on the creator's own computer**. In LAN mode it listens on TCP 47554 for collaborators and uses UDP 47553 to discover rooms. Protocol v8 carries document edits and live canvas pointers through the host.
 
 While viewing the same frame, you see each artist's name and roster color beside their pointer. Each viewer can zoom, pan, rotate or flip the canvas independently. The pointer hides when the artist leaves the stage, switches frames or disconnects. Stick also hides a pointer after six seconds without a fresh position. Pointers exist only during the session.
 
@@ -71,7 +71,7 @@ Stick is provider-neutral here. If an external service gives the host a reachabl
 - TCP **47554** carries all edits and the joining snapshot.
 - UDP **47553** advertises rooms using LAN broadcast or unicast to visible Tailscale peers.
 - Two instances on the same PC can test `127.0.0.1:47554`.
-- Everyone in the room needs a protocol v7 build. Update together when moving from earlier builds.
+- Everyone in the room needs a protocol v8 build. Update together when moving from earlier builds.
 
 ## Troubleshooting
 
@@ -110,3 +110,9 @@ Stick is provider-neutral here. If an external service gives the host a reachabl
 - [ ] Confirm old project save/reopen and Previous Versions rollback remain functional.
 
 GitHub Actions compilation/unit tests do **not** replace this acceptance test.
+
+## Room chat and guest requests
+
+Use the Chat button above the stage. The host assigns the displayed name, color and member number from the connected participant. Press Enter or Send to share a message of up to 400 characters. Each client keeps up to 100 messages in memory and clears them on exit. New joiners receive no earlier messages. Chat uses the room transport, so direct LAN chat is unencrypted. Avoid sharing private information.
+
+The gold theme is local to a build. It is not proof of identity. On the room list, the VIP option can **request** one visitor seat for a full or locked room. The host must actively approve that particular connection within 30 seconds. Declining or ignoring the request shares no project. Names are self-reported. Approve only someone you recognize. An approved visitor can see the shared project and chat. Drawing remains disabled until the host grants it. Visitors cannot inherit hosting and leave when that host leaves. One extra visitor is allowed, independent of normal capacity and passwords.

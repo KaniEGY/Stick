@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -87,7 +87,7 @@ pub fn find_ffmpeg_executable() -> Option<PathBuf> {
             return Some(local_ffmpeg);
         }
     }
-    if Command::new("ffmpeg").arg("-version").output().is_ok() {
+    if crate::hidden_command("ffmpeg").arg("-version").output().is_ok() {
         return Some(PathBuf::from("ffmpeg"));
     }
     let common_paths = [
@@ -882,7 +882,7 @@ fn encode_video(project:&AniProject, output_path:&Path, format:VideoExportFormat
 
     // Stream raw frames directly to the encoder: no intermediate PNG
     // compression/decompression, no temporary frame directory.
-    let mut cmd = Command::new(&ffmpeg_bin);
+    let mut cmd = crate::hidden_command(&ffmpeg_bin);
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo",
         "-pixel_format", "rgba", "-video_size", &size, "-framerate", &fps,
         "-i", "pipe:0"]);
@@ -916,11 +916,6 @@ fn encode_video(project:&AniProject, output_path:&Path, format:VideoExportFormat
         VideoExportFormat::GifInstant => unreachable!(),
     }
     cmd.arg(output_path).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
     let mut child = Encoder(cmd.spawn().map_err(|e| format!("FFmpeg launch error: {e}"))?);
     let mut stdin = child.0.stdin.take().ok_or("FFmpeg stdin unavailable")?;
     let mut stderr = child.0.stderr.take().ok_or("FFmpeg stderr unavailable")?;
@@ -997,7 +992,7 @@ pub fn extract_video_frames(video_path: &Path, fps: u32, max_frames: usize) -> R
     let out_dir = new_video_import_dir(&root)?;
     let result = (|| {
         let pattern = out_dir.join("vid_%08d.png");
-        let status = Command::new(&ffmpeg_bin)
+        let status = crate::hidden_command(&ffmpeg_bin)
             .args(["-y", "-i"]).arg(video_path)
             .args(["-vf", &format!("fps={}", fps.max(1)), "-frames:v",
                 &max_frames.saturating_add(1).to_string()])
