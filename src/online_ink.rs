@@ -167,6 +167,68 @@ mod tests {
     use super::*;
     use crate::project_sync::{apply_edits, diff_projects};
     #[test]
+    fn repeated_undo_and_redo_work_before_any_guest_edits() {
+        let mut app = crate::StickApp::new(&egui::Context::default());
+        app.config.sound_effects_enabled = false;
+        let mut mirror = app.project.clone();
+        let sync = |doc: &AniProject, mirror: &mut AniProject| {
+            let edits = diff_projects(mirror, doc).unwrap();
+            assert!(matches!(edits.as_slice(), [ProjectEdit::Ink(_)]));
+            apply_edits(mirror, &edits).unwrap();
+            assert_eq!(mirror, doc);
+        };
+        for i in 0..8 {
+            app.save_undo_state();
+            let mut mark: Stroke = serde_json::from_str("{}").unwrap();
+            mark.points.push(crate::project::StrokePoint {
+                x: i as f32,
+                y: 3.,
+                pressure: 1.,
+            });
+            let marks = &mut app.project.layers[0].keyframes.get_mut(&1).unwrap().strokes;
+            identify(marks, std::slice::from_mut(&mut mark));
+            marks.push(mark);
+            sync(&app.project, &mut mirror);
+        }
+        for n in (0..8).rev() {
+            app.undo();
+            sync(&app.project, &mut mirror);
+            assert_eq!(mirror.layers[0].keyframes[&1].strokes.len(), n);
+        }
+        for n in 1..=8 {
+            app.redo();
+            sync(&app.project, &mut mirror);
+            assert_eq!(mirror.layers[0].keyframes[&1].strokes.len(), n);
+        }
+    }
+
+    #[test]
+    fn remote_change_on_another_cel_survives_undo() {
+        let mut app = crate::StickApp::new(&egui::Context::default());
+        app.config.sound_effects_enabled = false;
+        app.project.layers[0].keyframes.entry(2).or_default();
+        app.project.total_frames = 2;
+        app.timeline_length = 2;
+        app.save_undo_state();
+        app.project.layers[0]
+            .keyframes
+            .get_mut(&1)
+            .unwrap()
+            .motion_tween = true;
+        let before = app.project.clone();
+        app.project.layers[0]
+            .keyframes
+            .get_mut(&2)
+            .unwrap()
+            .motion_tween = true;
+        let edits = diff_projects(&before, &app.project).unwrap();
+        rebase(&mut app.undo_stack, &edits, &before);
+        app.undo();
+        assert!(!app.project.layers[0].keyframes[&1].motion_tween);
+        assert!(app.project.layers[0].keyframes[&2].motion_tween);
+    }
+
+    #[test]
     fn concurrent_identical_marks_converge_and_undo_exactly_once() {
         let base = AniProject::default();
         let author = |id| {

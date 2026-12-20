@@ -165,14 +165,7 @@ impl EasingCurve {
         }
     }
 
-    pub fn label(&self) -> &'static str {
-        match self {
-            EasingCurve::Linear => "Linear (ثابت)",
-            EasingCurve::EaseIn => "Ease In (تسارع تدريجي)",
-            EasingCurve::EaseOut => "Ease Out (تباطؤ ناعم)",
-            EasingCurve::EaseInOut => "Ease In-Out (سينمائي)",
-        }
-    }
+
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -231,43 +224,6 @@ fn default_width() -> f32 {
 }
 
 impl Stroke {
-    pub fn fit_cubic_bezier_spline(&mut self, subdivisions: usize) {
-        if self.points.len() < 3 {
-            return;
-        }
-        let mut dense = Vec::with_capacity(self.points.len() * subdivisions);
-        let n = self.points.len();
-        dense.push(self.points[0].clone());
-
-        for i in 0..(n - 1) {
-            let p0 = &self.points[i.saturating_sub(1)];
-            let p1 = &self.points[i];
-            let p2 = &self.points[(i + 1).min(n - 1)];
-            let p3 = &self.points[(i + 2).min(n - 1)];
-
-            for step in 1..=subdivisions {
-                let t = step as f32 / subdivisions as f32;
-                let t2 = t * t;
-                let t3 = t2 * t;
-
-                let x = 0.5
-                    * ((2.0 * p1.x)
-                        + (-p0.x + p2.x) * t
-                        + (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2
-                        + (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * t3);
-                let y = 0.5
-                    * ((2.0 * p1.y)
-                        + (-p0.y + p2.y) * t
-                        + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2
-                        + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
-                let pressure = p1.pressure + (p2.pressure - p1.pressure) * t;
-
-                dense.push(StrokePoint { x, y, pressure });
-            }
-        }
-        self.points = dense;
-    }
-
     pub fn simplify_vector_nodes(&mut self, tolerance: f32) {
         if self.points.len() <= 3 {
             return;
@@ -854,13 +810,7 @@ impl AniProject {
         &sym.strokes
     }
 
-    pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
-        crate::persistence::save_project_safe(self, path)
-    }
 
-    pub fn load_from_file(path: &Path) -> Result<Self, String> {
-        crate::persistence::open_project_safe(path).map(|o| o.project)
-    }
 }
 
 pub fn parse_svg_to_strokes(svg_path: &Path) -> Result<Vec<Stroke>, String> {
@@ -949,8 +899,6 @@ fn parse_svg_path_d(d: &str) -> Vec<StrokePoint> {
 
     let mut idx = 0;
     let mut cmd = 'M';
-    let mut cur_x = 0.0f32;
-    let mut cur_y = 0.0f32;
     let mut start_x = 0.0f32;
     let mut start_y = 0.0f32;
 
@@ -962,8 +910,6 @@ fn parse_svg_path_d(d: &str) -> Vec<StrokePoint> {
             idx += 1;
             if cmd == 'Z' || cmd == 'z' {
                 pts.push(StrokePoint { x: start_x, y: start_y, pressure: 1.0 });
-                cur_x = start_x;
-                cur_y = start_y;
                 continue;
             }
         }
@@ -975,11 +921,9 @@ fn parse_svg_path_d(d: &str) -> Vec<StrokePoint> {
         match cmd {
             'M' => {
                 if let (Some(x), Some(y)) = (read_f(&mut idx), read_f(&mut idx)) {
-                    cur_x = x;
-                    cur_y = y;
                     start_x = x;
                     start_y = y;
-                    pts.push(StrokePoint { x: cur_x, y: cur_y, pressure: 1.0 });
+                    pts.push(StrokePoint { x, y, pressure: 1.0 });
                     cmd = 'L';
                 } else {
                     idx += 1;
@@ -987,9 +931,7 @@ fn parse_svg_path_d(d: &str) -> Vec<StrokePoint> {
             }
             'L' => {
                 if let (Some(x), Some(y)) = (read_f(&mut idx), read_f(&mut idx)) {
-                    cur_x = x;
-                    cur_y = y;
-                    pts.push(StrokePoint { x: cur_x, y: cur_y, pressure: 1.0 });
+                    pts.push(StrokePoint { x, y, pressure: 1.0 });
                 } else {
                     idx += 1;
                 }

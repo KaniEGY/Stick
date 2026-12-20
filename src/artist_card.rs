@@ -4,7 +4,7 @@ use egui::{vec2, Color32 as C, RichText};
 pub fn frame() -> egui::Frame {
     egui::Frame::none()
         .fill(C::from_rgb(46, 36, 34))
-        .stroke(egui::Stroke::new(1., C::from_rgb(138, 98, 62)))
+        .stroke(egui::Stroke::new(1_f32, C::from_rgb(138, 98, 62)))
         .rounding(17.)
         .inner_margin(18.)
 }

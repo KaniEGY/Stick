@@ -86,15 +86,9 @@ impl DrawingAssets {
         let json=serde_json::to_string_pretty(self).map_err(|e|e.to_string())?;
         std::fs::write(path,json).map_err(|e|e.to_string())
     }
+    #[cfg(test)]
     pub fn pin(&mut self,id:&str){
         if !self.quick_access.iter().any(|x|x==id){self.quick_access.push(id.to_owned());}
-    }
-    pub fn unpin(&mut self,id:&str){self.quick_access.retain(|x|x!=id);}
-    pub fn add_color_to_palette(&mut self,palette:usize,color:[u8;4])->bool{
-        let Some(p)=self.palettes.get_mut(palette) else{return false};
-        if p.colors.contains(&color){return false}
-        if p.colors.len()>=64{return false}
-        p.colors.push(color);true
     }
     pub fn push_recorded_action(&mut self,name:String,commands:Vec<String>)->bool{
         let name=name.trim();

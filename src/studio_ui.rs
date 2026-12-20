@@ -12,11 +12,11 @@ pub fn chrome(style:&mut egui::Style) {
     let v=&mut style.visuals;
     v.window_rounding=12.0.into();
     v.menu_rounding=9.0.into();
-    v.window_stroke=Stroke::new(1.0,C::from_rgb(103,81,63));
+    v.window_stroke=Stroke::new(1.0_f32,C::from_rgb(103,81,63));
     v.extreme_bg_color=C::from_rgb(24,20,22);
     v.faint_bg_color=C::from_white_alpha(8);
     v.widgets.noninteractive.fg_stroke.color=C::from_rgb(199,210,229);
-    v.widgets.noninteractive.bg_stroke=Stroke::new(1.0,C::from_white_alpha(29));
+    v.widgets.noninteractive.bg_stroke=Stroke::new(1.0_f32,C::from_white_alpha(29));
     let accent=v.selection.bg_fill;
     for (state,fill,edge) in [
         (&mut v.widgets.inactive,C::from_rgb(61,51,48),C::from_white_alpha(16)),
@@ -27,11 +27,11 @@ pub fn chrome(style:&mut egui::Style) {
         state.rounding=6.0.into();
         state.bg_fill=fill;
         state.weak_bg_fill=fill;
-        state.bg_stroke=Stroke::new(1.0,edge);
+        state.bg_stroke=Stroke::new(1.0_f32,edge);
         state.fg_stroke.color=LIGHT;
         state.expansion=0.0;
     }
-    v.selection.stroke=Stroke::new(1.4,LIGHT);
+    v.selection.stroke=Stroke::new(1.4_f32,LIGHT);
     style.interaction.tooltip_delay=0.45;
 }
 
@@ -146,7 +146,7 @@ pub fn control(ui:&mut Ui,kind:Icon,label:&str,tint:C,enabled:bool,active:bool)-
     let hot=enabled && res.hovered();
     let fill=if active {tint.gamma_multiply(0.26)} else if hot {C::from_rgb(56,68,87)} else {C::from_rgb(38,45,59)};
     painter.rect_filled(r,6.,fill);
-    if hot || active {painter.rect_stroke(r.shrink(0.5),6.,Stroke::new(1.,tint.gamma_multiply(0.8)));}
+    if hot || active {painter.rect_stroke(r.shrink(0.5),6.,Stroke::new(1_f32,tint.gamma_multiply(0.8)));}
     let x=if label.is_empty(){r.center()}else{r.left_center()+vec2(15.,0.)};
     icon(painter,x,18.,kind,if enabled{tint}else{C::from_gray(105)});
     if !label.is_empty(){
@@ -177,7 +177,7 @@ pub fn mode_card(ui:&mut Ui,width:f32,compact:bool,kind:Icon,
     let hover=res.hovered();
     p.rect_filled(r,15.,C::from_rgb(27,34,49));
     p.rect_filled(r,15.,accent.gamma_multiply(if hover{0.13}else{0.044}));
-    p.rect_stroke(r.shrink(0.7),15.,Stroke::new(1.1,if hover{accent}else{accent.gamma_multiply(0.32)}));
+    p.rect_stroke(r.shrink(0.7),15.,Stroke::new(1.1_f32,if hover{accent}else{accent.gamma_multiply(0.32)}));
     let dir=if rtl{-1.0}else{1.0};
     let side=if rtl{r.right()}else{r.left()};
     let center=egui::pos2(side+dir*39.,r.top()+39.);
@@ -196,11 +196,11 @@ pub fn mode_card(ui:&mut Ui,width:f32,compact:bool,kind:Icon,
             },
             Icon::Animate=>for i in 0..3 {
                 let c=origin+vec2(dir*(i as f32-1.)*18.,-5.*i as f32);
-                p.rect_stroke(Rect::from_center_size(c,vec2(45.,32.)),6.,Stroke::new(1.7,faint));
+                p.rect_stroke(Rect::from_center_size(c,vec2(45.,32.)),6.,Stroke::new(1.7_f32,faint));
             },
             _=>{
                 let pts=[origin+vec2(-39.,8.),origin+vec2(-12.,-14.),origin+vec2(13.,6.),origin+vec2(36.,-11.)];
-                p.add(Shape::line(pts.to_vec(),Stroke::new(1.5,faint)));
+                p.add(Shape::line(pts.to_vec(),Stroke::new(1.5_f32,faint)));
                 for pt in pts {p.circle_filled(pt,4.,accent.gamma_multiply(0.6));}
             }
         }

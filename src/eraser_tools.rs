@@ -68,6 +68,7 @@ fn split_stroke(mut s:Stroke,c:(f32,f32),radius:f32)->Vec<Stroke> {
     let finish=|part:&mut Vec<StrokePoint>,output:&mut Vec<Stroke>|{
         if !part.is_empty() {
             let mut piece=s.clone();
+            piece.ink_id=0; // Fragments cannot share the original online identity.
             piece.points=std::mem::take(part);
             piece.fill_color=None;
             output.push(piece);
@@ -149,6 +150,43 @@ pub fn erase_with_mode(
     }
 }
 
+// A drag may start outside the drawing. Record history on the first actual
+// hit, once per gesture, so empty taps create no cels and preserve Redo.
+impl crate::StickApp {
+    pub(crate) fn erase_drag(&mut self, from:egui::Pos2, to:egui::Pos2, first:bool) {
+        if first {self.erasing_cel=None;}
+        if self.is_active_layer_locked() || !from.is_finite() || !to.is_finite() {return;}
+        let target=(self.active_layer_idx,self.current_frame);
+        let vector=self.active_tool_ui==crate::ActiveToolUI::VectorEraser;
+        let r=if vector {self.vector_eraser_size} else {self.eraser_full_size}.max(2.);
+        let steps=(from.distance(to)/(r*0.5).max(1.)).ceil().clamp(1.,256.) as usize;
+        let start=if from==to || self.erasing_cel==Some(target){1}else{0};
+        for step in start..=steps {
+            let p=from.lerp(to,step as f32/steps as f32);
+            let center=(p.x,p.y);
+            if self.erasing_cel!=Some(target) {
+                let Some(frame)=self.project.layers.get(target.0)
+                    .and_then(|l|Self::get_effective_frame_data(l,target.1)) else{return;};
+                let hit=frame.strokes.iter().any(|s|if vector{
+                    s.is_vector && crate::drawing_power::nearest_segment(s,center,r).is_some()
+                }else{stroke_touched(s,center,r)});
+                if !hit {continue;}
+                self.save_undo_state();
+                self.ensure_editable_keyframe();
+                self.erasing_cel=Some(target);
+            }
+            let Some(frame)=self.project.layers.get_mut(target.0)
+                .and_then(|l|l.keyframes.get_mut(&target.1)) else{return;};
+            let changed=if vector {
+                crate::drawing_power::vector_erase_at(&mut frame.strokes,center,r,self.vector_eraser_mode)
+            }else{
+                erase_with_mode(&mut frame.strokes,center,r,self.eraser_mode)
+            };
+            self.has_unsaved_changes|=changed;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,5 +224,36 @@ mod tests {
         // Brush and eraser rims overlap while the dab's center is outside.
         assert!(erase_partial(&mut strokes,(18.,12.),5.));
         assert!(strokes.is_empty());
+    }
+
+    #[test]
+    fn drag_from_empty_space_is_one_undo_for_both_erasers() {
+        use crate::ActiveToolUI;
+        let ctx=egui::Context::default();
+        for tool in [ActiveToolUI::EraserGreen,ActiveToolUI::VectorEraser] {
+            let mut app=crate::StickApp::new(&ctx);
+            app.config.sound_effects_enabled=false;
+            app.active_tool_ui=tool;
+            app.eraser_full_size=3.;
+            app.vector_eraser_size=3.;
+            let mut s=line(&[(10.,50.),(110.,50.)]);
+            s.ink_id=23;
+            app.project.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(s);
+            let original=app.project.clone();
+            app.current_frame=2;
+            let a=egui::pos2(60.,10.);
+            let b=egui::pos2(60.,80.);
+            app.erase_drag(a,a,true);
+            assert_eq!(app.project,original);
+            assert!(app.undo_stack.is_empty());
+            app.erase_drag(a,b,false);
+            app.erase_drag(b,a,false);
+            assert_eq!(app.undo_stack.len(),1);
+            assert_ne!(app.project.layers[0].keyframes[&2].strokes,original.layers[0].keyframes[&1].strokes);
+            app.undo();
+            assert_eq!(app.project,original);
+            app.erase_drag(a,a,true);
+            assert_eq!(app.redo_stack.len(),1);
+        }
     }
 }

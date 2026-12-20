@@ -160,8 +160,8 @@ pub fn contour_contains(stroke: &Stroke, x: f32, y: f32) -> bool {
     let close_dx = first.x - last.x;
     let close_dy = first.y - last.y;
     // Painter strokes often finish near, but not precisely on, their start.
-/// Permit gaps proportionate to the pen width without treating every open
-/// line as a fillable polygon.
+    // Permit gaps proportionate to the pen width without treating every open
+    // line as a fillable polygon.
     let close_tolerance = (stroke.base_width.abs() * 2.5).clamp(10.0, 30.0);
     if close_dx * close_dx + close_dy * close_dy > close_tolerance * close_tolerance {
         return false;
@@ -471,7 +471,7 @@ fn solve_flood_fill(
     let right = ((cw / cell).ceil() as usize + 2).min(w.saturating_sub(2));
     let bottom = ((ch / cell).ceil() as usize + 2).min(h.saturating_sub(2));
     let mut used_canvas_edge_closure = false;
-    let mut bracket = |contacts: &mut Vec<f32>, seed_coord: f32| -> Option<(f32,f32)> {
+    let bracket = |contacts: &mut Vec<f32>, seed_coord: f32| -> Option<(f32,f32)> {
         contacts.sort_by(f32::total_cmp);
         let merge = (cell * 3.0 + gap.clamp(0.0,14.0) + 3.0).max(5.0);
         contacts.dedup_by(|a,b| (*a-*b).abs() <= merge);

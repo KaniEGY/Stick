@@ -23,6 +23,7 @@ impl StickApp {
         }
         egui::CentralPanel::default().frame(egui::Frame::none().fill(C::from_rgb(27,23,25)))
             .show(ctx,|ui|{
+            if self.discard_pending && self.has_unsaved_changes { ui.disable(); }
             egui::ScrollArea::vertical().id_salt("stick_home").auto_shrink([false,false]).show(ui,|ui|{
                 let width=(ui.available_width()-36.).clamp(220.,900.);
                 let compact=width<670.;

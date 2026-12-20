@@ -221,7 +221,7 @@ fn segment_intersection(a:(f32,f32),b:(f32,f32),c:(f32,f32),d:(f32,f32))
         Some((a.0+r.0*t,a.1+r.1*t,t,u))
     } else {None}
 }
-fn nearest_segment(stroke:&Stroke,pos:(f32,f32),radius:f32)->Option<(usize,f32,f32)>{
+pub(crate) fn nearest_segment(stroke:&Stroke,pos:(f32,f32),radius:f32)->Option<(usize,f32,f32)>{
     let mut best=None;
     for (i,pair) in stroke.points.windows(2).enumerate(){
         let a=(pair[0].x,pair[0].y); let b=(pair[1].x,pair[1].y);
@@ -318,6 +318,7 @@ pub fn vector_erase_at(strokes:&mut Vec<Stroke>,pos:(f32,f32),radius:f32,mode:Ve
     for points in [before,after] {
         if points.len()>=2 {
             let mut part=stroke.clone();
+            part.ink_id=0;
             part.points=points;
             part.fill_color=None;
             strokes.insert(insert,part);

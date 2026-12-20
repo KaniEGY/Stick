@@ -8,7 +8,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-const KIND: Kind = Kind::Custom(31867);
+const KIND: Kind = Kind::ApplicationSpecificData;
 const TOPIC: &str = "stick-studio-rooms-v7";
 const TTL: u64 = 105;
 const RELAYS: [&str; 2] = ["wss://relay.damus.io", "wss://nos.lol"];
@@ -45,6 +45,10 @@ pub fn discover() -> Result<Vec<RoomListing>, String> {
         .map_err(|e| e.to_string())?;
     rt.block_on(async {
         let c = client().await;
+        if !c.relays().await.values().any(|relay| relay.is_connected()) {
+            c.shutdown().await;
+            return Err("Public directory is offline".into());
+        }
         let now = Timestamp::now().as_secs();
         let filter = Filter::new()
             .kind(KIND)

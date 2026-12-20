@@ -11,6 +11,7 @@
 - تقدر تكمّل رسم أثناء تصدير الصور والفيديو وملفات الحركة. هتلاقي النسبة وزر الإلغاء تحت على اليمين.
 - أيقونة وألوان جديدة، وبطاقة الفنان بتعرض تقدّمك ووقت الرسم. زر «حذف» في الرئيسية بيتخلّص من التعديلات غير المحفوظة بعد التأكيد.
 - لازم كل المشاركين يعملوا تحديث لنفس إصدار بروتوكول الغرف ٧ قبل الدخول.
+- من Ctrl+K افتح «الرسومات المحفوظة» عشان تحفظ التحديد وتعيد استخدامه في مشروع تاني.
 
 ### المشاكل اللي اتصلحت
 
@@ -18,6 +19,7 @@
 - الفرشة المتحرّكة بتتحرّك أثناء الاستخدام وتشغيل المشهد والتصدير. المعاينة بتقف وقت الخمول.
 - تعديل خط عرض المقاس مع Ctrl وعجلة الماوس، وتحسين استجابة ضغط القلم والتنقل بين الفريمات.
 - نسخ الاسترجاع التلقائية بتفضل ١٠ ساعات. البرنامج بينضّف النسخ المنتهية أثناء التشغيل وعند الفتح. احفظ شغلك المهم كمشروع مستقل.
+- الممحاة بتحفظ خطوة واحدة حتى لو بدأت السحبة في حتة فاضية. تصدير الفيديو وGIF بيعيد استخدام الفريمات الثابتة قبل الحركة وبعدها.
 
 ## English (US)
 
@@ -30,6 +32,7 @@
 - Keep drawing during exports. Check progress or cancel in the lower right. All formats use a snapshot of the project.
 - New app icon, warm studio colors, artist statistics and a confirmed Discard action for unsaved edits.
 - Use Check for updates on every participating device. Rooms now require protocol 7.
+- Open Saved drawings in Ctrl+K to save a selection and reuse it across projects.
 
 ### Bugs fixed
 
@@ -37,3 +40,4 @@
 - Wiggle preview stops when idle. Playback and export retain motion.
 - Improved tablet samples, Ctrl-wheel labels, keyframe lookup and sound effects.
 - Automatic recovery copies expire after ten hours. Stick clears expired copies while running and on the next launch. Save important work separately.
+- Erasing from empty space is a single undo. Video and GIF export reuse holds around animated intervals.

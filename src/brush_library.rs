@@ -56,6 +56,10 @@ impl Library {
         let ink=Color32::from_rgb(238,242,251);
         painter.text(rect.left_top()+egui::vec2(10.0,5.0),egui::Align2::LEFT_TOP,
             label,egui::FontId::proportional(12.5),ink);
+        if let Some(id)=custom.filter(|_|!unavailable) {
+            let icon=egui::Rect::from_min_size(rect.right_top()+egui::vec2(-25.,4.),egui::vec2(18.,18.));
+            crate::custom_brush::draw_icon(&painter,icon,id);
+        }
         if unavailable {
             painter.text(rect.right_bottom()-egui::vec2(10.0,6.0),egui::Align2::RIGHT_BOTTOM,
                 "!",egui::FontId::proportional(15.0),Color32::LIGHT_RED);

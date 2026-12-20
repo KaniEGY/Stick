@@ -72,7 +72,7 @@ pub fn render_whats_new_modal(
         .frame(
             egui::Frame::window(&ctx.style())
                 .fill(egui::Color32::from_rgb(26, 28, 34))
-                .stroke(egui::Stroke::new(1.8, egui::Color32::from_rgb(255, 215, 25)))
+                .stroke(egui::Stroke::new(1.8_f32, egui::Color32::from_rgb(255, 215, 25)))
                 .rounding(10.0)
                 .inner_margin(16.0),
         )

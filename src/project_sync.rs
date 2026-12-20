@@ -98,10 +98,15 @@ fn diff_value(old: &Value, new: &Value, path: &mut Vec<String>, ops: &mut Vec<Pr
     }
 }
 
+#[cfg(test)]
 pub fn diff_projects(old: &AniProject, new: &AniProject) -> Result<Vec<ProjectEdit>, String> {
     if let Some(change)=crate::online_ink::Change::between(old,new) {
         return Ok(vec![ProjectEdit::Ink(change)]);
     }
+    structural_diff(old,new)
+}
+
+pub fn structural_diff(old:&AniProject,new:&AniProject)->Result<Vec<ProjectEdit>,String>{
     let before = serde_json::to_value(old).map_err(|e| e.to_string())?;
     let after = serde_json::to_value(new).map_err(|e| e.to_string())?;
     let mut ops = Vec::new();

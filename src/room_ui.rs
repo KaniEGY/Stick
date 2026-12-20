@@ -257,7 +257,7 @@ impl StickApp {
                 self.show_online_guide=true;
             }
         });
-        if matches!(self.online_page,ChooseMode|ChooseAction) {
+        if matches!(self.online_page,ChooseMode) {
             self.online_page=CreateRoom;
             self.room_view.tab=0;
             self.online_password.clear();
@@ -281,6 +281,8 @@ impl StickApp {
                 self.online_page=JoinRoom;
                 self.room_view.tab=1;
                 self.room_view.last_scan=None;
+                self.room_view.public.clear();
+                self.online_rooms.clear();
                 self.room_view.selected.clear();
                 self.online_password.clear();
             }
@@ -398,7 +400,7 @@ impl StickApp {
                 ui.horizontal_top(|ui|{
                     ui.add_space(((ui.available_width()-width-46.)*0.5).max(0.));
                     egui::Frame::none().inner_margin(19.).rounding(15.).fill(C::from_rgb(45,37,36))
-                        .stroke(egui::Stroke::new(1.,C::from_rgb(92,70,54))).show(ui,|ui|{
+                        .stroke(egui::Stroke::new(1_f32,C::from_rgb(92,70,54))).show(ui,|ui|{
                         ui.vertical(|ui|{ui.set_width(width);self.room_form(ui,lang);});
                     });
                 });

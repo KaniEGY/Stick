@@ -90,6 +90,7 @@ impl StickApp {
 
     // Layer, cel and media indexes become invalid on replacement, undo or remote reordering.
     pub(crate) fn reset_edit_targets(&mut self) {
+        self.erasing_cel=None;
         self.clear_cel_selection();
         self.timeline_delete_focus=false;
         self.advanced_selected_cels.clear();

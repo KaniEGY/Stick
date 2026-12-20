@@ -423,7 +423,7 @@ pub(crate) fn draw_skia_stroke(pixmap: &mut Pixmap, s: &crate::project::Stroke, 
         return;
     }
     use crate::brush_engine::{visit_round_marks, RoundMark};
-    let Some(first) = s.points.first() else { return };
+    if s.points.is_empty() { return; }
     let alpha = (s.color[3] as f32 * s.opacity.clamp(0.0,1.0)) as u8;
     let mut paint = Paint::default();
     paint.anti_alias = true;
@@ -739,28 +739,8 @@ fn export_lottie_json(project: &AniProject, out_path: &Path, progress:&ExportPro
     fs::write(out_path, serialized).map_err(|e| e.to_string())
 }
 
-// A held drawing only needs to be rendered once. Be conservative for projects
-// with motion/shape tweens or nested animated symbols: render each frame.
-fn export_frame_runs(project: &AniProject) -> Vec<(usize, usize)> {
-    let total = project.total_frames.max(1);
-    let dynamic = project.library_symbols.values().any(|s| !s.nested_keyframes.is_empty() || s.strokes.iter().any(crate::wiggle::active))
-        || project.layers.iter().filter(|l| l.visible && !l.is_guide).any(|l| {
-            l.keyframes.values().any(|f| f.motion_tween || f.tween_mode != crate::project::TweenMode::None || f.strokes.iter().any(crate::wiggle::active))
-        });
-    if dynamic {
-        return (1..=total).map(|frame| (frame, 1)).collect();
-    }
-    let mut starts = std::collections::BTreeSet::new();
-    starts.insert(1);
-    for layer in project.layers.iter().filter(|l| l.visible && !l.is_guide) {
-        starts.extend(layer.keyframes.keys().copied().filter(|&f| f >= 1 && f <= total));
-    }
-    let starts: Vec<usize> = starts.into_iter().collect();
-    starts.iter().enumerate().map(|(i, &start)| {
-        let end = starts.get(i + 1).copied().unwrap_or(total.saturating_add(1));
-        (start, end.saturating_sub(start).max(1))
-    }).collect()
-}
+// The timeline yields one render per held interval and one per moving frame.
+use crate::timeline_render::runs as export_frame_runs;
 
 // Keep parallel rendering bounded by memory rather than retaining an entire
 // animation in RAM. Budget includes the frame plus temporary compositing space.
@@ -1367,7 +1347,13 @@ mod layer_opacity_tests {
         project.layers[0].keyframes.insert(5, crate::project::FrameData::default());
         assert_eq!(export_frame_runs(&project), vec![(1, 4), (5, 8)]);
         project.layers[0].keyframes.get_mut(&1).unwrap().motion_tween = true;
-        assert_eq!(export_frame_runs(&project), (1..=12).map(|f| (f, 1)).collect::<Vec<_>>());
+        assert_eq!(export_frame_runs(&project), vec![(1,1),(2,1),(3,1),(4,1),(5,8)]);
+        for (start,count) in export_frame_runs(&project) {
+            let rendered=render_frame_pixmap(&project,start,true,[0;4]);
+            for n in start..start+count {
+                assert_eq!(rendered.data(),render_frame_pixmap(&project,n,true,[0;4]).data());
+            }
+        }
     }
 
     #[test]
