@@ -1,21 +1,14 @@
 //! One-based navigation and viewport math for the animation dock.
 use std::ops::Range;
 
-/// Find both neighbors in one pass over the active layer's unordered keys.
-/// Blank keys count. Held exposures and the uncommitted ruler tail do not.
-pub fn neighbors(
-    keys: impl IntoIterator<Item = usize>,
-    current: usize,
-    length: usize,
-) -> (Option<usize>, Option<usize>) {
-    let mut prev = None;
-    let mut next = None;
-    for f in keys {
-        if f == 0 || f > length { continue; }
-        if f < current && prev.is_none_or(|p| f > p) { prev = Some(f); }
-        if f > current && next.is_none_or(|n| f < n) { next = Some(f); }
-    }
-    (prev, next)
+/// Ordered seek skips holds and blank ruler space in logarithmic time.
+pub fn neighbors<T>(
+    keys:&std::collections::BTreeMap<usize,T>, current:usize, length:usize,
+)->(Option<usize>,Option<usize>){
+    let end=length.min(current.saturating_sub(1));
+    let prev=if end>0 {keys.range(1..=end).next_back().map(|(&k,_)|k)}else{None};
+    let next=if length>current {keys.range(current+1..=length).next().map(|(&k,_)|k)}else{None};
+    (prev,next)
 }
 
 pub fn centered_offset(frame: usize, columns: usize, cell: f32, gutter: f32, viewport: f32) -> f32 {
@@ -43,12 +36,12 @@ mod tests {
 
     #[test]
     fn unordered_keys_skip_holds_current_and_invalid_keys() {
-        let keys = [17, 0, 12, 6, 9, 1, 95];
-        assert_eq!(neighbors(keys, 9, 20), (Some(6), Some(12)));
-        assert_eq!(neighbors(keys, 10, 20), (Some(9), Some(12)));
-        assert_eq!(neighbors(keys, 1, 20), (None, Some(6)));
-        assert_eq!(neighbors(keys, 28, 20), (Some(17), None));
-        assert_eq!(neighbors([], 3, 20), (None, None));
+        let keys = [17, 0, 12, 6, 9, 1, 95].into_iter().map(|n|(n,())).collect();
+        assert_eq!(neighbors(&keys, 9, 20), (Some(6), Some(12)));
+        assert_eq!(neighbors(&keys, 10, 20), (Some(9), Some(12)));
+        assert_eq!(neighbors(&keys, 1, 20), (None, Some(6)));
+        assert_eq!(neighbors(&keys, 28, 20), (Some(17), None));
+        assert_eq!(neighbors::<()>(&Default::default(), 3, 20), (None, None));
     }
 
     #[test]

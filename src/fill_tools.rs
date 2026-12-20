@@ -160,8 +160,8 @@ pub fn contour_contains(stroke: &Stroke, x: f32, y: f32) -> bool {
     let close_dx = first.x - last.x;
     let close_dy = first.y - last.y;
     // Painter strokes often finish near, but not precisely on, their start.
-/// Permit gaps proportionate to the pen width without treating every open
-/// line as a fillable polygon.
+    // Permit gaps proportionate to the pen width without treating every open
+    // line as a fillable polygon.
     let close_tolerance = (stroke.base_width.abs() * 2.5).clamp(10.0, 30.0);
     if close_dx * close_dx + close_dy * close_dy > close_tolerance * close_tolerance {
         return false;
@@ -230,7 +230,7 @@ pub fn linked_closed_contour(strokes: &[Stroke], x: f32, y: f32) -> Option<Vec<S
                 if count >= 2 && dist_sq(&end, &origin) <= tolerance*tolerance {
                     let mut closed = assembled.clone();
                     closed.push(origin.clone());
-                    let trial = Stroke {
+                    let trial = Stroke { ink_id: 0,
                         points: closed.clone(),
                         color: [0,0,0,0],
                         fill_color: None,
@@ -290,7 +290,7 @@ pub fn apply_contour_fill(strokes: &mut Vec<Stroke>, x: f32, y: f32, color: [u8;
     if apply_shape_fill(strokes, x, y, color) { return true; }
     if let Some(points) = linked_closed_contour(strokes, x, y) {
         // Insert underneath linework so the original contours stay visible.
-        strokes.insert(0, Stroke {
+        strokes.insert(0, Stroke { ink_id: 0,
             points,
             color: [0,0,0,0],
             fill_color: Some(color),
@@ -471,7 +471,7 @@ fn solve_flood_fill(
     let right = ((cw / cell).ceil() as usize + 2).min(w.saturating_sub(2));
     let bottom = ((ch / cell).ceil() as usize + 2).min(h.saturating_sub(2));
     let mut used_canvas_edge_closure = false;
-    let mut bracket = |contacts: &mut Vec<f32>, seed_coord: f32| -> Option<(f32,f32)> {
+    let bracket = |contacts: &mut Vec<f32>, seed_coord: f32| -> Option<(f32,f32)> {
         contacts.sort_by(f32::total_cmp);
         let merge = (cell * 3.0 + gap.clamp(0.0,14.0) + 3.0).max(5.0);
         contacts.dedup_by(|a,b| (*a-*b).abs() <= merge);
@@ -681,7 +681,7 @@ fn solve_flood_fill(
 }
 
 pub fn polygon_fill_stroke(points: Vec<StrokePoint>, color: [u8;4]) -> Stroke {
-    Stroke {
+    Stroke { ink_id: 0,
         points, color: [0,0,0,0], fill_color: Some(color),
         base_width: 1.0, is_vector: true,
         brush_preset: KritaBrushPreset::GPenInk, opacity: 1.0,
@@ -695,7 +695,7 @@ mod tests {
     use crate::project::KritaBrushPreset;
 
     fn shape(points: &[(f32, f32)]) -> Stroke {
-        Stroke {
+        Stroke { ink_id: 0,
             points: points.iter().map(|&(x,y)| StrokePoint { x, y, pressure: 1.0 }).collect(),
             color: [0, 0, 0, 255],
             fill_color: None,
@@ -889,7 +889,7 @@ mod tests {
                 let a=i as f32*std::f32::consts::TAU/96.0;
                 StrokePoint{x:100.+r*a.cos(),y:100.+r*a.sin(),pressure:1.0}
             }).collect();
-            Stroke {
+            Stroke { ink_id: 0,
                 points,color:[0,0,0,255],fill_color:None,base_width:width,is_vector:true,
                 brush_preset:KritaBrushPreset::GPenInk,opacity:1.0,
                 brush_texture_id:None,tip_shape:crate::project::BrushTipShape::Round,
@@ -960,7 +960,7 @@ mod tests {
                 let a=i as f32*std::f32::consts::TAU/64.0;
                 StrokePoint{x:cx+r*a.cos(),y:cy+r*a.sin(),pressure:1.0}
             }).collect();
-            Stroke {
+            Stroke { ink_id: 0,
                 points,color:[0,0,0,255],fill_color:None,base_width:4.0,is_vector:true,
                 brush_preset:KritaBrushPreset::GPenInk,opacity:1.0,
                 brush_texture_id:None,tip_shape:crate::project::BrushTipShape::Round,

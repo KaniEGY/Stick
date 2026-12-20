@@ -7,6 +7,48 @@ impl StickApp {
         matches!(*self.export_task_state.lock().unwrap_or_else(|e|e.into_inner()),ExportTaskState::Running(_))
     }
 
+    pub(crate) fn export_indicator(&mut self,ctx:&egui::Context,lang:AppLang) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let state=self.export_task_state.lock().unwrap_or_else(|e|e.into_inner()).clone();
+        if matches!(state,ExportTaskState::Idle){return;}
+        let mut close=false;
+        egui::Window::new("stick_export_status").title_bar(false).resizable(false)
+            .anchor(egui::Align2::RIGHT_BOTTOM,[-14.,-16.]).default_width(265.).show(ctx,|ui|{
+            match state {
+                ExportTaskState::Running(total)=>{
+                    let done=self.export_progress.frames.load(Relaxed).min(total);
+                    let value=(done as f32/total.max(1) as f32).min(0.99);
+                    ui.horizontal(|ui|{
+                        let text=if self.export_progress.cancel.load(Relaxed){tr(lang,"Cancelling…","جاري الإلغاء")}
+                            else{format!("{}   {:.0}%",tr(lang,"Export","تصدير"),value*100.)};
+                        ui.add(egui::ProgressBar::new(value).text(text).desired_width(196.).fill(egui::Color32::from_rgb(147,85,36)))
+                            .on_hover_text(format!("{done} / {total}"));
+                        if ui.button(tr(lang,"Cancel","إلغاء")).clicked(){self.export_progress.cancel.store(true,Relaxed);}
+                    });
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+                ExportTaskState::Done(msg,path)=>{
+                    ui.colored_label(studio_ui::MINT,crate::fix_ar(&msg));
+                    ui.horizontal(|ui|{
+                        if ui.button(tr(lang,"Open folder","فتح المجلد")).clicked(){
+                            if let Err(e)=crate::open_export_folder(&path){self.status_message=e;}
+                        }
+                        close=ui.button(tr(lang,"Done","تم")).clicked();
+                    });
+                }
+                ExportTaskState::Failed(err)=>{
+                    ui.colored_label(studio_ui::ROSE,crate::fix_ar(&err));
+                    close=ui.button(tr(lang,"Close","إغلاق")).clicked();
+                }
+                ExportTaskState::Idle=>{}
+            }
+        });
+        if close {
+            if let Some(handle)=self.export_worker.take(){let _=handle.join();}
+            *self.export_task_state.lock().unwrap_or_else(|e|e.into_inner())=ExportTaskState::Idle;
+        }
+    }
+
     pub(crate) fn stop_playback(&mut self) {
         self.is_playing=false;
         self.stop_audio_playback();
@@ -48,6 +90,7 @@ impl StickApp {
 
     // Layer, cel and media indexes become invalid on replacement, undo or remote reordering.
     pub(crate) fn reset_edit_targets(&mut self) {
+        self.erasing_cel=None;
         self.clear_cel_selection();
         self.timeline_delete_focus=false;
         self.advanced_selected_cels.clear();
@@ -104,6 +147,12 @@ impl StickApp {
 
     pub(crate) fn periodic_recovery(&mut self,ctx:&egui::Context,now:f64) {
         use std::sync::mpsc::{channel,TryRecvError};
+        if now>=self.next_recovery_check {
+            self.next_recovery_check=now+60.;
+            self.recovery_cache=None;
+            persistence::atomic_save::cleanup_recovery();
+        }
+        ctx.request_repaint_after(Duration::from_secs_f64((self.next_recovery_check-now).clamp(0.,60.)));
         if let Some(job)=self.recovery_job.as_ref() {
             let result=match job.try_recv(){
                 Ok(result)=>result,
@@ -157,8 +206,8 @@ impl StickApp {
         egui::Window::new(tr(lang,"Recover a project","استرجاع مشروع"))
             .open(&mut open).collapsible(false).default_width(480.)
             .anchor(egui::Align2::CENTER_CENTER,[0.,0.]).show(ctx,|ui|{
-                room_ui::paragraph(ui,lang,"Open a separate copy. Your original file stays unchanged.",
-                    "الاسترجاع بيفتح نسخة مستقلة. الملف الأصلي بيفضل زي ما هو.",studio_ui::MINT);
+                room_ui::paragraph(ui,lang,"Independent copies expire after 10 hours. Save restored work as a project.",
+                    "نسخ الاسترجاع بتتحذف بعد ١٠ ساعات. احفظ النسخة اللي رجّعتها كمشروع مستقل.",studio_ui::MINT);
                 if entries.is_empty(){ui.label(tr(lang,"No recovery copies yet.","لسه مفيش نسخ استرجاع."));}
                 egui::ScrollArea::vertical().max_height(310.).show(ui,|ui|{
                     for entry in entries.iter(){
@@ -208,7 +257,7 @@ impl StickApp {
         if ctx.input(|i|i.viewport().close_requested()) {
             if self.export_running() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.show_export_studio=true;
+
                 self.project_notice_title="Stick".into();
                 self.project_notice_body="Finish or cancel the export before exiting.\nاستنى التصدير يخلص أو الغيه قبل الخروج.".into();
                 self.show_project_notice=true;

@@ -36,16 +36,16 @@ pub fn draw_action_marker(
     let (fill,stroke)=match frame_visual_state(marker,has_content) {
         FrameVisualState::EmptyBase => (
             egui::Color32::from_rgb(232,67,67),
-            egui::Stroke::new(1.2,egui::Color32::from_rgb(92,22,22))),
+            egui::Stroke::new(1.2_f32,egui::Color32::from_rgb(92,22,22))),
         FrameVisualState::Copied => (
             egui::Color32::from_rgb(55,205,105),
-            egui::Stroke::new(1.2,egui::Color32::from_rgb(18,76,43))),
+            egui::Stroke::new(1.2_f32,egui::Color32::from_rgb(18,76,43))),
         FrameVisualState::NewBlank => (
             egui::Color32::from_rgb(247,194,66),
-            egui::Stroke::new(1.2,egui::Color32::from_rgb(104,74,12))),
+            egui::Stroke::new(1.2_f32,egui::Color32::from_rgb(104,74,12))),
         FrameVisualState::Authored => (
             egui::Color32::WHITE,
-            egui::Stroke::new(1.4,egui::Color32::BLACK)),
+            egui::Stroke::new(1.4_f32,egui::Color32::BLACK)),
     };
     painter.circle_filled(center,radius,fill);
     painter.circle_stroke(center,radius,stroke);
@@ -80,7 +80,7 @@ pub fn draw_header(
     painter.line_segment(
         [egui::pos2(rect.center().x, rect.bottom() - if major { 6.0 } else { 3.0 }),
          egui::pos2(rect.center().x, rect.bottom())],
-        egui::Stroke::new(1.2, if current { egui::Color32::WHITE } else { muted }),
+        egui::Stroke::new(1.2_f32, if current { egui::Color32::WHITE } else { muted }),
     );
     if major || current {
         let caption = if timecodes && rect.width() >= 60.0 {
@@ -133,7 +133,7 @@ pub fn draw_cell(
     painter.line_segment(
         [egui::pos2(rect.right(), rect.top() + 1.0),
          egui::pos2(rect.right(), rect.bottom() - 1.0)],
-        egui::Stroke::new(0.7, egui::Color32::from_rgb(52, 64, 76)),
+        egui::Stroke::new(0.7_f32, egui::Color32::from_rgb(52, 64, 76)),
     );
     if is_keyframe {
         let center=rect.center();
@@ -144,7 +144,7 @@ pub fn draw_cell(
             painter.add(egui::Shape::convex_polygon(
                 vec![center + egui::vec2(0.0,-radius), center + egui::vec2(radius,0.0),
                      center + egui::vec2(0.0,radius), center + egui::vec2(-radius,0.0)],
-                color, egui::Stroke::new(0.6,egui::Color32::from_rgb(23,30,37)),
+                color, egui::Stroke::new(0.6_f32,egui::Color32::from_rgb(23,30,37)),
             ));
         }
     } else if has_content {
@@ -156,7 +156,7 @@ pub fn draw_cell(
         let x=rect.left() + rect.width()*0.5;
         painter.line_segment(
             [egui::pos2(x,rect.top()),egui::pos2(x,rect.bottom())],
-            egui::Stroke::new(2.2, egui::Color32::from_rgb(249, 189, 63)),
+            egui::Stroke::new(2.2_f32, egui::Color32::from_rgb(249, 189, 63)),
         );
     }
 }
@@ -283,7 +283,7 @@ pub fn draw_clip_cell(
     painter.rect_filled(body,3.0,
         if locked {egui::Color32::from_rgb(45,45,48)}
         else {egui::Color32::from_rgb(238,239,241)});
-    painter.rect_stroke(body,3.0,egui::Stroke::new(if selected{2.2}else{1.0},border));
+    painter.rect_stroke(body,3.0,egui::Stroke::new(if selected{2.2}else{1.0_f32},border));
     let Some(frame)=frame else{return};
     let preview=body.shrink2(egui::vec2(4.0,4.0));
 
@@ -326,11 +326,11 @@ pub fn draw_clip_cell(
             painter.add(egui::Shape::convex_polygon(
                 points.clone(),
                 egui::Color32::from_rgba_unmultiplied(110,125,145,55),
-                egui::Stroke::new(0.7,egui::Color32::from_rgb(85,100,120))));
+                egui::Stroke::new(0.7_f32,egui::Color32::from_rgb(85,100,120))));
             painter.line_segment([points[0],points[2]],
-                egui::Stroke::new(0.6,egui::Color32::from_rgb(100,112,130)));
+                egui::Stroke::new(0.6_f32,egui::Color32::from_rgb(100,112,130)));
             painter.line_segment([points[1],points[3]],
-                egui::Stroke::new(0.6,egui::Color32::from_rgb(100,112,130)));
+                egui::Stroke::new(0.6_f32,egui::Color32::from_rgb(100,112,130)));
         }
     }
 

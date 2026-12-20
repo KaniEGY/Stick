@@ -1,10 +1,13 @@
 [package]
 name = "Stick"
-version = "4.4.1"
+authors = ["Hady (هادي)"]
+repository = "https://github.com/KaniEGY/Stick"
+version = "4.5.0"
 edition = "2021"
 build = "build.rs"
 
 [dependencies]
+nostr-sdk = { version = "0.44", default-features = false }
 # brushkit-preview pins plist ~1.8. Newer netdev versions require plist 1.10.
 netwatch = "=0.19.1"
 iroh = { version = "=1.0.3", default-features = false, features = ["tls-ring"] }

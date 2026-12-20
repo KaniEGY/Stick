@@ -33,7 +33,7 @@ const MENU_SIZE: f32 = 236.0;
 const RING_RADIUS: f32 = 78.0;
 
 fn draw_shape_icon(painter:&egui::Painter, center:egui::Pos2, index:usize, color:egui::Color32) {
-    let stroke=egui::Stroke::new(2.0,color);
+    let stroke=egui::Stroke::new(2.0_f32,color);
     match index {
         0 => { painter.line_segment(
             [center+egui::vec2(-9.0,7.0),center+egui::vec2(9.0,-7.0)],stroke); }
@@ -96,11 +96,11 @@ pub fn show(
             ui.painter().circle_stroke(
                 center,31.0,
                 egui::Stroke::new(
-                    if center_response.hovered(){2.2}else{1.4},
+                    if center_response.hovered(){2.2}else{1.4_f32},
                     egui::Color32::from_rgb(66,205,242)));
             ui.painter().circle_stroke(
                 center,104.0,
-                egui::Stroke::new(1.0,egui::Color32::from_rgba_unmultiplied(66,205,242,72)));
+                egui::Stroke::new(1.0_f32,egui::Color32::from_rgba_unmultiplied(66,205,242,72)));
 
             match state.kind {
                 QuickMenuKind::Shapes => {
@@ -133,7 +133,7 @@ pub fn show(
                             p,
                             20.0,
                             egui::Stroke::new(
-                                if active { 2.0 } else { 1.1 },
+                                if active { 2.0 } else { 1.1_f32 },
                                 if active {
                                     egui::Color32::from_rgb(255, 205, 63)
                                 } else {
@@ -162,7 +162,7 @@ pub fn show(
                         ui.painter().add(egui::Shape::convex_polygon(lower,
                             egui::Color32::from_rgb(30,51,65),egui::Stroke::NONE));
                         ui.painter().line_segment([center+egui::vec2(-30.,0.),center+egui::vec2(30.,0.)],
-                            egui::Stroke::new(1.,egui::Color32::from_rgb(66,205,242)));
+                            egui::Stroke::new(1_f32,egui::Color32::from_rgb(66,205,242)));
                         ui.painter().text(center+egui::vec2(0.,-13.),egui::Align2::CENTER_CENTER,
                             custom_label,egui::FontId::proportional(10.),label_color);
                         ui.painter().text(center+egui::vec2(0.,13.),egui::Align2::CENTER_CENTER,
@@ -199,7 +199,7 @@ pub fn show(
                             p,
                             if color == selected_color { 16.0 } else { 14.0 },
                             egui::Stroke::new(
-                                if color == selected_color { 2.2 } else { 1.2 },
+                                if color == selected_color { 2.2 } else { 1.2_f32 },
                                 if color == selected_color {
                                     egui::Color32::from_rgb(255, 205, 63)
                                 } else {
@@ -247,7 +247,7 @@ pub fn show_mode_menu(
                 if center_response.hovered(){egui::Color32::from_rgb(48,58,70)}
                 else{egui::Color32::from_rgba_unmultiplied(18,24,33,246)});
             ui.painter().circle_stroke(center,27.0,egui::Stroke::new(
-                if center_response.hovered(){2.0}else{1.4},
+                if center_response.hovered(){2.0}else{1.4_f32},
                 egui::Color32::from_rgb(66,205,242)));
             ui.painter().text(center,egui::Align2::CENTER_CENTER,"×",
                 egui::FontId::proportional(18.0),egui::Color32::from_rgb(220,228,236));
@@ -265,7 +265,7 @@ pub fn show_mode_menu(
                     else{egui::Color32::from_rgb(28,34,43)};
                 ui.painter().circle_filled(p,28.0,fill);
                 ui.painter().circle_stroke(p,28.0,egui::Stroke::new(
-                    if active{2.2}else{1.2},
+                    if active{2.2}else{1.2_f32},
                     if active{egui::Color32::from_rgb(255,205,63)}
                     else{egui::Color32::from_rgb(66,205,242)}));
                 ui.painter().text(p+egui::vec2(0.0,-5.0),egui::Align2::CENTER_CENTER,*icon,
@@ -283,6 +283,22 @@ pub fn show_mode_menu(
     action
 }
 
+fn feedback_text(painter:&egui::Painter,center:egui::Pos2,offset:f32,text:String){
+    let font=egui::FontId::proportional(13.);
+    let size=painter.layout_no_wrap(text.clone(),font.clone(),egui::Color32::WHITE).size();
+    let clip=painter.clip_rect();
+    let min_x=clip.left()+size.x*0.5+2.;
+    let max_x=clip.right()-size.x*0.5-2.;
+    let x=center.x.clamp(min_x,max_x.max(min_x));
+    let below=center.y+offset;
+    let y=if below+size.y+2.>clip.bottom(){(center.y-offset-size.y).max(clip.top()+2.)}else{below};
+    // A fine outline is legible on both black and white paper.
+    for (dx,dy) in [(-1.,0.),(0.,-1.),(1.,0.),(0.,1.)]{
+        painter.text(egui::pos2(x+dx,y+dy),egui::Align2::CENTER_TOP,&text,font.clone(),egui::Color32::BLACK);
+    }
+    painter.text(egui::pos2(x,y),egui::Align2::CENTER_TOP,text,font,egui::Color32::WHITE);
+}
+
 pub fn draw_size_feedback(
     painter: &egui::Painter,
     center: egui::Pos2,
@@ -293,16 +309,10 @@ pub fn draw_size_feedback(
     label: &str,
 ) {
     let r = radius_px.clamp(3.0, 220.0);
-    painter.circle_stroke(center, r + 2.0, egui::Stroke::new(2.4, egui::Color32::BLACK));
-    painter.circle_stroke(center, r + 1.0, egui::Stroke::new(1.2, egui::Color32::WHITE));
-    painter.circle_stroke(center, r, egui::Stroke::new(1.7, color));
-    painter.text(
-        center + egui::vec2(0.0, r + 9.0),
-        egui::Align2::CENTER_TOP,
-        format!("{} {:.0}px • {:.0}%", label, value, percent.clamp(0.0,100.0)),
-        egui::FontId::monospace(11.0),
-        egui::Color32::WHITE,
-    );
+    painter.circle_stroke(center, r + 2.0, egui::Stroke::new(2.4_f32, egui::Color32::BLACK));
+    painter.circle_stroke(center, r + 1.0, egui::Stroke::new(1.2_f32, egui::Color32::WHITE));
+    painter.circle_stroke(center, r, egui::Stroke::new(1.7_f32, color));
+    feedback_text(painter,center,r+9.,format!("{}  {:.1} px   {:.0}%",label,value,percent.clamp(0.,100.)));
 }
 
 pub fn draw_opacity_feedback(
@@ -314,15 +324,9 @@ pub fn draw_opacity_feedback(
     let alpha = ((color[3] as f32) * opacity.clamp(0.0, 1.0)).round() as u8;
     let fill = egui::Color32::from_rgba_unmultiplied(color[0], color[1], color[2], alpha);
     painter.circle_filled(center, 10.0, fill);
-    painter.circle_stroke(center, 11.5, egui::Stroke::new(1.3, egui::Color32::WHITE));
-    painter.circle_stroke(center, 13.0, egui::Stroke::new(1.0, egui::Color32::BLACK));
-    painter.text(
-        center + egui::vec2(0.0, 18.0),
-        egui::Align2::CENTER_TOP,
-        format!("{}%", (opacity.clamp(0.0, 1.0) * 100.0).round() as u32),
-        egui::FontId::monospace(11.0),
-        egui::Color32::WHITE,
-    );
+    painter.circle_stroke(center, 11.5, egui::Stroke::new(1.3_f32, egui::Color32::WHITE));
+    painter.circle_stroke(center, 13.0, egui::Stroke::new(1.0_f32, egui::Color32::BLACK));
+    feedback_text(painter,center,18.,format!("{:.0}%",opacity.clamp(0.,1.)*100.));
 }
 
 #[cfg(test)]

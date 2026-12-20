@@ -310,7 +310,7 @@ mod tests {
     }
 
     fn dab() -> Stroke {
-        Stroke {
+        Stroke { ink_id: 0,
             points: vec![StrokePoint {
                 x: 15.0,
                 y: 20.0,

@@ -102,7 +102,7 @@ pub fn decode_and_migrate(sniffed: SniffResult) -> Result<(AniProject, Migration
         DetectedFormat::EnvelopeZstd { schema_version } | DetectedFormat::EnvelopeJson { schema_version } => {
             let env: EnvelopePayload = serde_json::from_slice(&sniffed.payload_bytes)
                 .map_err(|e| format!("فشل قراءة بيانات مغلف المشروع: {}", e))?;
-            if env.magic != "STICK_STUDIO_PROJECT" {
+            if env.magic != "STICK_STUDIO_PROJECT" || env.schema_version != schema_version {
                 return Err("توقيع المشروع غير متطابق.".to_string());
             }
             let before_inv = ProjectInventory::from_project(&env.project);
@@ -189,7 +189,7 @@ fn convert_legacy_v1(leg: LegacyProjectV1, label: &str) -> Result<(AniProject, M
     let mut max_len = 1usize;
 
     for l in leg.layers {
-        let mut kf_map = HashMap::new();
+        let mut kf_map = std::collections::BTreeMap::new();
         for (idx, fd) in l.frames.into_iter().enumerate() {
             kf_map.insert(idx + 1, fd);
         }
@@ -256,7 +256,7 @@ fn migrate_step_by_step(mut proj: AniProject, from_schema: u32) -> Result<AniPro
             1 => {
                 // v1 -> v2: ضمان وجود طبقة واحدة على الأقل وفريم 1
                 if proj.layers.is_empty() {
-                    let mut kf = HashMap::new();
+                    let mut kf = std::collections::BTreeMap::new();
                     kf.insert(1, FrameData::default());
                     proj.layers.push(Layer {
                         name: "Layer 1".to_string(),
@@ -327,6 +327,10 @@ fn validate_no_data_loss(before: &ProjectInventory, after: &AniProject) -> Resul
     }
     if before.stroke_count > 0 && now.stroke_count < before.stroke_count {
         return Err("تم إيقاف التحويل: فقدان غير متوقع في الرسومات.".to_string());
+    }
+    if now.keyframe_count<before.keyframe_count || now.media_count<before.media_count
+        || now.audio_count<before.audio_count || now.symbol_count<before.symbol_count {
+        return Err("تم إيقاف التحويل لتجنب فقدان فريمات أو ملفات وسائط أو رموز.".to_string());
     }
     if before.total_points > 0 && now.total_points < before.total_points {
         return Err("تم إيقاف التحويل: فقدان غير متوقع في نقاط الفرش.".to_string());

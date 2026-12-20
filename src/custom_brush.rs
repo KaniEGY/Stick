@@ -2227,7 +2227,7 @@ mod tests {
 
     #[test]
     fn custom_id_prefix_is_project_safe() {
-        let stroke=Stroke{
+        let stroke=Stroke{ ink_id: 0,
             points:vec![],color:[0,0,0,255],fill_color:None,base_width:10.0,is_vector:false,
             brush_preset:crate::project::KritaBrushPreset::GPenInk,opacity:1.0,
             brush_texture_id:Some("custom:abc123".into()),tip_shape:crate::project::BrushTipShape::Round,
@@ -2327,7 +2327,7 @@ mod tests {
             compatibility_note:String::new(),
         };
         let brush=RuntimeBrush{meta,tips:vec![round_tip(64,0.9)],icon:None};
-        let stroke=Stroke{
+        let stroke=Stroke{ ink_id: 0,
             points:vec![
                 crate::project::StrokePoint{x:0.0,y:0.0,pressure:1.0},
                 crate::project::StrokePoint{x:100.0,y:0.0,pressure:1.0},
@@ -2385,7 +2385,7 @@ mod tests {
             compatibility_note:String::new(),
         };
         let brush=RuntimeBrush{meta,tips:vec![round_tip(64,0.9)],icon:None};
-        let stroke=Stroke{
+        let stroke=Stroke{ ink_id: 0,
             points:vec![
                 crate::project::StrokePoint{x:0.0,y:0.0,pressure:1.0},
                 crate::project::StrokePoint{x:200.0,y:0.0,pressure:1.0},

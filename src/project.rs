@@ -26,6 +26,9 @@ pub enum KritaBrushPreset {
     GraphitePencil,
     /// Broad natural sketching brush. Appended to preserve old serialized presets.
     SketchBrush,
+    Velvet,
+    Mist,
+    SoftShade,
 }
 
 impl Default for KritaBrushPreset {
@@ -35,7 +38,7 @@ impl Default for KritaBrushPreset {
 }
 
 impl KritaBrushPreset {
-    pub const MENU: [(Self, &'static str, &'static str); 16] = [
+    pub const MENU: [(Self, &'static str, &'static str); 19] = [
         (Self::GPenInk, "2D Pen", "قلم عادي"),
         (Self::Watercolor, "Watercolor", "مائية"),
         (Self::ChiselMarker, "Marker", "ماركر"),
@@ -52,6 +55,9 @@ impl KritaBrushPreset {
         (Self::SoftSketchPencil, "Soft Sketch", "سكتش ناعم"),
         (Self::GraphitePencil, "Graphite Pencil", "قلم رصاص"),
         (Self::SketchBrush, "Sketch Brush", "فرشة الاسكتش"),
+        (Self::Velvet, "Velvet Ink", "حبر مخملي"),
+        (Self::Mist, "Mist", "ضباب ناعم"),
+        (Self::SoftShade, "Soft Shade", "تظليل ناعم"),
     ];
 
     pub fn label(&self) -> &'static str {
@@ -71,6 +77,9 @@ impl KritaBrushPreset {
             Self::Calligraphy => "Calligraphy (سن مائل بعرض واتجاه ثابتين)",
             Self::SoftSketchPencil => "Soft Sketch Pencil (رصاص محبّب وناعم)",
             Self::GraphitePencil => "Graphite Pencil (قلم رصاص بجرافيت حقيقي وشفافية حسب الضغط)",
+            Self::Velvet => "Velvet Ink • حبر بحافة ناعمة",
+            Self::Mist => "Mist • رذاذ خفيف واسع",
+            Self::SoftShade => "Soft Shade • تظليل متدرج بالضغط",
             Self::SketchBrush => "Sketch Brush (فرشة اسكتش طبيعية عريضة بخامة ورق خفيفة)",
         }
     }
@@ -93,6 +102,9 @@ impl KritaBrushPreset {
             Self::SoftSketchPencil => 0.55,
             Self::GraphitePencil => 0.62,
             Self::SketchBrush => 0.72,
+            Self::Velvet => 0.9,
+            Self::Mist => 0.35,
+            Self::SoftShade => 0.6,
         }
     }
 }
@@ -153,14 +165,7 @@ impl EasingCurve {
         }
     }
 
-    pub fn label(&self) -> &'static str {
-        match self {
-            EasingCurve::Linear => "Linear (ثابت)",
-            EasingCurve::EaseIn => "Ease In (تسارع تدريجي)",
-            EasingCurve::EaseOut => "Ease Out (تباطؤ ناعم)",
-            EasingCurve::EaseInOut => "Ease In-Out (سينمائي)",
-        }
-    }
+
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -205,6 +210,9 @@ pub struct Stroke {
     pub brush_texture_id: Option<String>,
     #[serde(default)]
     pub tip_shape: BrushTipShape,
+    /// Lamport order + random tie-breaker for concurrent ink. Zero for legacy artwork.
+    #[serde(default)]
+    pub ink_id: u64,
 }
 
 fn default_black() -> [u8; 4] {
@@ -216,43 +224,6 @@ fn default_width() -> f32 {
 }
 
 impl Stroke {
-    pub fn fit_cubic_bezier_spline(&mut self, subdivisions: usize) {
-        if self.points.len() < 3 {
-            return;
-        }
-        let mut dense = Vec::with_capacity(self.points.len() * subdivisions);
-        let n = self.points.len();
-        dense.push(self.points[0].clone());
-
-        for i in 0..(n - 1) {
-            let p0 = &self.points[i.saturating_sub(1)];
-            let p1 = &self.points[i];
-            let p2 = &self.points[(i + 1).min(n - 1)];
-            let p3 = &self.points[(i + 2).min(n - 1)];
-
-            for step in 1..=subdivisions {
-                let t = step as f32 / subdivisions as f32;
-                let t2 = t * t;
-                let t3 = t2 * t;
-
-                let x = 0.5
-                    * ((2.0 * p1.x)
-                        + (-p0.x + p2.x) * t
-                        + (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2
-                        + (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * t3);
-                let y = 0.5
-                    * ((2.0 * p1.y)
-                        + (-p0.y + p2.y) * t
-                        + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2
-                        + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
-                let pressure = p1.pressure + (p2.pressure - p1.pressure) * t;
-
-                dense.push(StrokePoint { x, y, pressure });
-            }
-        }
-        self.points = dense;
-    }
-
     pub fn simplify_vector_nodes(&mut self, tolerance: f32) {
         if self.points.len() <= 3 {
             return;
@@ -544,7 +515,7 @@ pub struct Layer {
     #[serde(default)]
     pub effect: LayerEffectPreset,
     #[serde(default)]
-    pub keyframes: HashMap<usize, FrameData>,
+    pub keyframes: std::collections::BTreeMap<usize, FrameData>,
     /// Optional flat color behind this layer's artwork; None is transparent.
     #[serde(default)]
     pub background: Option<[u8; 4]>,
@@ -685,7 +656,7 @@ fn default_fps() -> u32 { 24 }
 
 impl Default for AniProject {
     fn default() -> Self {
-        let mut keyframes = HashMap::new();
+        let mut keyframes = std::collections::BTreeMap::new();
         keyframes.insert(1, FrameData::default());
         Self {
             schema_version: PROJECT_SCHEMA_VERSION,
@@ -725,7 +696,7 @@ impl AniProject {
     /// interpolated tween needs an owned, freshly evaluated drawing.
     pub fn layer_frame_view<'a>(&self, layer: &'a Layer, frame: usize) -> std::borrow::Cow<'a, FrameData> {
         use std::borrow::Cow;
-        let prev_k = match layer.keyframes.keys().filter(|&&k| k <= frame).max().copied() {
+        let prev_k = match layer.keyframes.range(..=frame).next_back().map(|(&k,_)|k) {
             Some(k) => k,
             None => return Cow::Owned(FrameData::default()),
         };
@@ -746,7 +717,7 @@ impl AniProject {
             return Cow::Borrowed(prev_fd);
         }
 
-        if let Some(&next_k) = layer.keyframes.keys().filter(|&&k| k > prev_k).min() {
+        if let Some((&next_k,_)) = layer.keyframes.range((std::ops::Bound::Excluded(prev_k),std::ops::Bound::Unbounded)).next() {
             if frame <= next_k {
                 if let Some(next_fd) = layer.keyframes.get(&next_k) {
                     let raw_t = (frame - prev_k) as f32 / (next_k - prev_k).max(1) as f32;
@@ -801,7 +772,7 @@ impl AniProject {
                                     (s0.color[2] as f32 + (s1.color[2] as f32 - s0.color[2] as f32) * t) as u8,
                                     (s0.color[3] as f32 + (s1.color[3] as f32 - s0.color[3] as f32) * t) as u8,
                                 ];
-                                morphed_strokes.push(Stroke {
+                                morphed_strokes.push(Stroke { ink_id: 0,
                                     points: blended,
                                     color: c,
                                     fill_color: s0.fill_color.or(s1.fill_color),
@@ -839,13 +810,7 @@ impl AniProject {
         &sym.strokes
     }
 
-    pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
-        crate::persistence::save_project_safe(self, path)
-    }
 
-    pub fn load_from_file(path: &Path) -> Result<Self, String> {
-        crate::persistence::open_project_safe(path).map(|o| o.project)
-    }
 }
 
 pub fn parse_svg_to_strokes(svg_path: &Path) -> Result<Vec<Stroke>, String> {
@@ -865,7 +830,7 @@ pub fn parse_svg_to_strokes(svg_path: &Path) -> Result<Vec<Stroke>, String> {
                     .unwrap_or(4.0);
                 let pts = parse_svg_path_d(d);
                 if pts.len() >= 2 {
-                    result.push(Stroke {
+                    result.push(Stroke { ink_id: 0,
                         points: pts,
                         color: stroke_col,
                         fill_color: fill_col,
@@ -934,8 +899,6 @@ fn parse_svg_path_d(d: &str) -> Vec<StrokePoint> {
 
     let mut idx = 0;
     let mut cmd = 'M';
-    let mut cur_x = 0.0f32;
-    let mut cur_y = 0.0f32;
     let mut start_x = 0.0f32;
     let mut start_y = 0.0f32;
 
@@ -947,8 +910,6 @@ fn parse_svg_path_d(d: &str) -> Vec<StrokePoint> {
             idx += 1;
             if cmd == 'Z' || cmd == 'z' {
                 pts.push(StrokePoint { x: start_x, y: start_y, pressure: 1.0 });
-                cur_x = start_x;
-                cur_y = start_y;
                 continue;
             }
         }
@@ -960,11 +921,9 @@ fn parse_svg_path_d(d: &str) -> Vec<StrokePoint> {
         match cmd {
             'M' => {
                 if let (Some(x), Some(y)) = (read_f(&mut idx), read_f(&mut idx)) {
-                    cur_x = x;
-                    cur_y = y;
                     start_x = x;
                     start_y = y;
-                    pts.push(StrokePoint { x: cur_x, y: cur_y, pressure: 1.0 });
+                    pts.push(StrokePoint { x, y, pressure: 1.0 });
                     cmd = 'L';
                 } else {
                     idx += 1;
@@ -972,9 +931,7 @@ fn parse_svg_path_d(d: &str) -> Vec<StrokePoint> {
             }
             'L' => {
                 if let (Some(x), Some(y)) = (read_f(&mut idx), read_f(&mut idx)) {
-                    cur_x = x;
-                    cur_y = y;
-                    pts.push(StrokePoint { x: cur_x, y: cur_y, pressure: 1.0 });
+                    pts.push(StrokePoint { x, y, pressure: 1.0 });
                 } else {
                     idx += 1;
                 }
@@ -1031,7 +988,7 @@ pub fn import_adobe_animate_project(path: &Path) -> Result<AniProject, String> {
     for node in doc.descendants() {
         if node.tag_name().name() == "DOMLayer" {
             let l_name = node.attribute("name").unwrap_or("Animate_Layer").to_string();
-            let mut kf_map = HashMap::new();
+            let mut kf_map = std::collections::BTreeMap::new();
             for frame_node in node.descendants().filter(|n| n.tag_name().name() == "DOMFrame") {
                 let idx = frame_node.attribute("index").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) + 1;
                 let mut fd = FrameData::default();
@@ -1039,7 +996,7 @@ pub fn import_adobe_animate_project(path: &Path) -> Result<AniProject, String> {
                     if let Some(edges_str) = edge.attribute("edges") {
                         let pts = parse_animate_edges(edges_str);
                         if pts.len() >= 2 {
-                            fd.strokes.push(Stroke {
+                            fd.strokes.push(Stroke { ink_id: 0,
                                 points: pts,
                                 color: [0, 0, 0, 255],
                                 fill_color: None,
@@ -1154,7 +1111,9 @@ mod brush_tip_compat_tests {
         let json=serde_json::to_string(&KritaBrushPreset::GraphitePencil).unwrap();
         let restored:KritaBrushPreset=serde_json::from_str(&json).unwrap();
         assert_eq!(restored,KritaBrushPreset::GraphitePencil);
-        assert_eq!(KritaBrushPreset::MENU.len(),16);
+        assert_eq!(KritaBrushPreset::MENU.len(),19);
+        assert_eq!(KritaBrushPreset::MENU[15].0,KritaBrushPreset::SketchBrush);
+        assert_eq!(KritaBrushPreset::Velvet as u8,16);
         assert!(KritaBrushPreset::MENU.iter().any(|(preset,_,ar)|
             *preset==KritaBrushPreset::GraphitePencil && *ar=="قلم رصاص"));
         assert!(KritaBrushPreset::MENU.iter().any(|(preset,en,ar)|

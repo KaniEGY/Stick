@@ -8,6 +8,15 @@ pub struct RoomView {
     tab:u8,
     pub avatars:std::collections::HashMap<u64,egui::TextureHandle>,
     hide_avatar:bool,
+    listed:bool,
+    cover:String,
+    covers:std::collections::HashMap<String,egui::TextureHandle>,
+    query:String,
+    selected:String,
+    last_scan:Option<std::time::Instant>,
+    public:Vec<collab::RoomListing>,
+    search:Option<std::sync::mpsc::Receiver<Result<Vec<collab::RoomListing>,String>>>,
+    directory_failed:bool,
 }
 
 fn wrap(logical:&str,width:f32,measure:impl Fn(&str)->f32)->Vec<String>{
@@ -66,7 +75,87 @@ pub fn avatar(ui:&mut Ui,member:&Participant,textures:&std::collections::HashMap
     }
 }
 
+impl RoomView {
+    fn thumbnail(&mut self,ui:&mut Ui,cover:&str) {
+        if !self.covers.contains_key(cover){
+            if let Some(bytes)=collab::avatar_bytes(cover){
+                let n=collab::AVATAR_SIZE;
+                let image=egui::ColorImage::from_rgba_unmultiplied([n,n],&bytes);
+                self.covers.insert(cover.to_string(),ui.ctx().load_texture("room cover",image,egui::TextureOptions::LINEAR));
+            }
+        }
+        if let Some(tex)=self.covers.get(cover){
+            ui.add(egui::Image::new((tex.id(),vec2(34.,34.))).rounding(7.));
+        } else {
+            let (r,_)=ui.allocate_exact_size(vec2(34.,34.),egui::Sense::hover());
+            studio_ui::icon(ui.painter(),r.center(),23.,Icon::Online,SKY);
+        }
+    }
+    fn scan(&mut self) {
+        if self.search.is_some(){return;}
+        let (tx,rx)=std::sync::mpsc::channel();
+        self.covers.clear();
+        self.last_scan=Some(std::time::Instant::now());
+        self.search=Some(rx);
+        std::thread::spawn(move||{let _=tx.send(crate::room_directory::discover());});
+    }
+}
+
 impl StickApp {
+    fn browse_rooms(&mut self,ui:&mut Ui,lang:AppLang){
+        use std::time::Duration;
+        let label=|en:&str,ar:&str|tr(lang,en,ar);
+        if let Some(rx)=&self.room_view.search{
+            match rx.try_recv(){
+                Err(std::sync::mpsc::TryRecvError::Empty)=>{ui.ctx().request_repaint_after(Duration::from_millis(200));}
+                result=>{
+                    self.room_view.directory_failed=!matches!(result,Ok(Ok(_)));
+                    self.room_view.public=result.ok().and_then(Result::ok).unwrap_or_default();
+                    self.room_view.search=None;
+                }
+            }
+        }
+        let due=self.room_view.last_scan.is_none_or(|t|t.elapsed()>=Duration::from_secs(30));
+        ui.horizontal_wrapped(|ui|{
+            ui.add(egui::TextEdit::singleline(&mut self.room_view.query).hint_text(label("Room name or ID","اسم الغرفة أو رقمها")).char_limit(48));
+            let busy=self.online_discovery.is_some() || self.room_view.search.is_some();
+            if ui.add_enabled(!busy,egui::Button::new(label("Refresh","تحديث"))).clicked() || due {
+                self.refresh_online_rooms();
+                self.room_view.scan();
+            }
+            if busy{ui.spinner();}
+        });
+        ui.ctx().request_repaint_after(Duration::from_secs(2));
+        if self.room_view.directory_failed{
+            ui.colored_label(ROSE,label("Public search unavailable. Try LAN or an invitation.","البحث العام غير متاح. جرّب الشبكة المحلية أو الدعوة."));
+        }
+        let rooms:Vec<_>=self.online_rooms.iter().chain(&self.room_view.public)
+            .filter(|r|r.matches(&self.room_view.query)).cloned().collect();
+        if !rooms.iter().any(|r|r.address==self.room_view.selected && r.room_code==self.online_code_input){
+            self.room_view.selected.clear();
+            self.online_password.clear();
+        }
+        egui::ScrollArea::vertical().id_salt("rooms").max_height(198.).show(ui,|ui|{
+            if rooms.is_empty() && self.online_discovery.is_none() && self.room_view.search.is_none(){
+                ui.label(label("No matching rooms","مفيش غرف مطابقة دلوقتي"));
+            }
+            for room in rooms {
+                ui.horizontal(|ui|{
+                    self.room_view.thumbnail(ui,&room.cover);
+                    let kind=if room.address.starts_with("iroh-"){"Internet"}else{"LAN"};
+                    let access=if room.members>=room.limit {label("Full","كاملة")}else if room.locked{label("Locked","مقفولة")}else{label("Open","مفتوحة")};
+                    let caption=format!("{}   #{}    {}/{}   {}   {}",fix_ar(&room.title),room.room_code,room.members,room.limit,access,kind);
+                    let selected=self.room_view.selected==room.address;
+                    if ui.add_enabled(room.members<room.limit,egui::SelectableLabel::new(selected,caption)).clicked(){
+                        self.room_view.selected=room.address;
+                        self.online_code_input=room.room_code;
+                        self.online_password.clear();
+                    }
+                });
+            }
+        });
+    }
+
     pub(crate) fn room_artist(&self)->(String,u32){
         let name=self.user_profile.username.trim();
         (if name.is_empty(){"Artist".into()}else{name.chars().take(40).collect()},self.user_profile.get_level_progress().0)
@@ -108,14 +197,16 @@ impl StickApp {
         if creating {
             let title=self.online_room_name.trim().to_owned();
             if title.is_empty()||title.chars().count()>48{return Err(tr(lang,"Use a room name of 1–48 characters.","اكتب اسم غرفة من حرف واحد لحد ٤٨ حرف."));}
-            if (self.online_internet||!pass.is_empty())&&pass.trim().chars().count()<4 {
+            if !pass.is_empty() && pass.trim().chars().count()<4 {
                 return Err(tr(lang,"Enter at least four characters.","اكتب ٤ حروف أو أرقام على الأقل."));
             }
             let mut project=self.project.clone();
             project.total_frames=self.timeline_length.max(1);
             let start=if self.online_internet {OnlineSession::host_internet}else{OnlineSession::host_room};
             let session=start(title,pass,self.online_capacity,self.online_mode,project,name,level)?;
-            if !self.online_internet {self.refresh_online_rooms();}
+            session.configure_listing(self.room_view.cover.clone(),self.room_view.listed);
+            self.room_view.listed=false;
+            self.room_view.cover.clear();
             self.online_code_input=session.room_code.clone();
             self.online_members=1;
             self.online_session=Some(session);
@@ -131,14 +222,16 @@ impl StickApp {
                     invite.address
                 }
                 1=>{
-                    let room=collab::find_room_by_code(&self.online_rooms,&self.online_code_input)
-                        .ok_or_else(||tr(lang,"Refresh and choose a local room first.","حدّث القائمة واختار غرفة محلية الأول."))?;
+                    let room=self.online_rooms.iter().chain(&self.room_view.public)
+                        .find(|r|r.address==self.room_view.selected && r.room_code==self.online_code_input)
+                        .ok_or_else(||tr(lang,"Select a room first.","اختار غرفة الأول."))?;
+                    if room.locked && pass.trim().chars().count()<4 {return Err(tr(lang,"Enter the room password","اكتب كلمة سر الغرفة"));}
                     self.online_mode=room.mode;
                     room.address.clone()
                 }
                 _=>self.online_address.trim().to_owned()
             };
-            if address.starts_with("iroh-") && pass.trim().chars().count()<4 {
+            if !pass.is_empty() && pass.trim().chars().count()<4 {
                 return Err(tr(lang,"Enter the room password.","اكتب كلمة سر الغرفة، ٤ حروف أو أرقام على الأقل."));
             }
             self.online_session=Some(OnlineSession::join_room(address,pass,name,level,self.online_mode)?);
@@ -164,7 +257,7 @@ impl StickApp {
                 self.show_online_guide=true;
             }
         });
-        if matches!(self.online_page,ChooseMode|ChooseAction) {
+        if matches!(self.online_page,ChooseMode) {
             self.online_page=CreateRoom;
             self.room_view.tab=0;
             self.online_password.clear();
@@ -179,7 +272,20 @@ impl StickApp {
         let previous=self.online_page;
         ui.horizontal_wrapped(|ui|{
             ui.selectable_value(&mut self.online_page,CreateRoom,RichText::new(label("Create room","إنشاء غرفة")).size(18.).strong());
-            ui.selectable_value(&mut self.online_page,JoinRoom,RichText::new(label("Join room","انضمام لغرفة")).size(18.).strong());
+            if ui.selectable_label(self.online_page==JoinRoom && self.room_view.tab!=1,RichText::new(label("Join room","انضمام لغرفة")).size(18.).strong()).clicked(){
+                self.online_page=JoinRoom;
+                self.room_view.tab=0;
+                self.online_password.clear();
+            }
+            if ui.selectable_label(self.online_page==JoinRoom && self.room_view.tab==1,RichText::new(label("Available rooms","الغرف الموجودة")).size(18.).strong()).clicked(){
+                self.online_page=JoinRoom;
+                self.room_view.tab=1;
+                self.room_view.last_scan=None;
+                self.room_view.public.clear();
+                self.online_rooms.clear();
+                self.room_view.selected.clear();
+                self.online_password.clear();
+            }
         });
         if previous!=self.online_page {self.online_password.clear();self.online_message.clear();}
         ui.separator();
@@ -195,10 +301,33 @@ impl StickApp {
             });
             paragraph(ui,lang,"Room name","اسم الغرفة",SKY);
             ui.add(egui::TextEdit::singleline(&mut self.online_room_name).char_limit(48).desired_width(f32::INFINITY));
+            ui.horizontal(|ui|{
+                use base64::Engine;
+                self.room_view.thumbnail(ui,&self.room_view.cover.clone());
+                if ui.button(label("Room picture","صورة الغرفة")).clicked(){
+                    if let Some(path)=rfd::FileDialog::new().add_filter("Image",&["png","webp","jpg","jpeg"]).pick_file(){
+                        if let Some(img)=path.to_str().and_then(crate::decode_bounded_avatar){
+                            let n=collab::AVATAR_SIZE as u32;
+                            let bytes=img.resize_to_fill(n,n,image::imageops::FilterType::Triangle).to_rgba8();
+                            self.room_view.cover=base64::engine::general_purpose::STANDARD.encode(bytes.as_raw());
+                        }else{self.online_message=label("Invalid image","الصورة غير صالحة");}
+                    }
+                }
+                if !self.room_view.cover.is_empty() && ui.button(label("Remove","إزالة")).clicked(){self.room_view.cover.clear();}
+            });
+            if self.online_internet{
+                ui.checkbox(&mut self.room_view.listed,label("List in available rooms","إظهار في الغرف الموجودة"));
+                if self.room_view.listed {
+                    paragraph(ui,lang,"Public Nostr relays can retain the room name, picture, invite and occupancy. Anyone can find it. Set a password to limit entry.",
+                        "الاسم والصورة والدعوة وعدد المشاركين هيظهروا للكل، وخوادم نوستر العامة ممكن تحتفظ بيهم. حط كلمة سر لو عايز تقيّد الدخول.",ROSE);
+                }
+            }
+        }else if self.room_view.tab==1{
+            self.browse_rooms(ui,lang);
         }else{
             heading(ui,lang,Icon::Open,"How do you want to join?","هتدخل الغرفة إزاي؟",SKY);
             ui.horizontal_wrapped(|ui|{
-                for (tab,en,ar) in [(0,"Invitation","رابط دعوة"),(1,"Local rooms","الشبكة المحلية"),(2,"Direct address","عنوان مباشر")]{
+                for (tab,en,ar) in [(0,"Invitation","رابط دعوة"),(2,"Direct address","عنوان مباشر")]{
                     route_changed|=ui.selectable_value(&mut self.room_view.tab,tab,label(en,ar)).changed();
                 }
             });
@@ -207,17 +336,6 @@ impl StickApp {
                     paragraph(ui,lang,"Paste the invitation from your host. The drawing mode is selected automatically.",
                         "الصق الدعوة اللي بعتها صاحب الغرفة. وضع الرسم أو الأنيميشن هيتحدد تلقائي.",muted);
                     ui.add(egui::TextEdit::singleline(&mut self.online_invite_input).hint_text("stick://join?…").char_limit(512).desired_width(f32::INFINITY));
-                }
-                1=>{
-                    if ui.button(label("Find LAN / Tailscale rooms","ابحث عن الغرف المحلية")).clicked(){self.refresh_online_rooms();}
-                    if self.online_discovery.is_some(){ui.spinner();}
-                    egui::ScrollArea::vertical().id_salt("nearby").max_height(130.).show(ui,|ui|{
-                        for room in &self.online_rooms {
-                            let caption=format!("{}   {}/{}   #{}",fix_ar(&room.title),room.members,room.limit,room.room_code);
-                            ui.selectable_value(&mut self.online_code_input,room.room_code.clone(),caption);
-                        }
-                    });
-                    ui.add(egui::TextEdit::singleline(&mut self.online_code_input).hint_text(label("8-digit local code","كود محلي من ٨ أرقام")).char_limit(8));
                 }
                 _=>{ui.add(egui::TextEdit::singleline(&mut self.online_address).hint_text("192.168.1.4:47554").char_limit(253).desired_width(f32::INFINITY));}
             }
@@ -234,11 +352,14 @@ impl StickApp {
         if creating {
             ui.add(egui::Slider::new(&mut self.online_capacity,2..=12).integer().text(label("People including you","العدد معاك")));
         }
-        let online=if creating {self.online_internet}else{self.room_view.tab==0 &&
+        let selected=self.online_rooms.iter().chain(&self.room_view.public).find(|r|r.address==self.room_view.selected);
+        let online=if creating {self.online_internet}else if self.room_view.tab==1{selected.is_some_and(|r|r.address.starts_with("iroh-"))}else{self.room_view.tab==0 &&
             online_invite::parse_invite(&self.online_invite_input).map_or(true,|v|v.address.starts_with("iroh-"))};
-        paragraph(ui,lang,if online {"Password · 4 or more characters"}else{"Password · optional on LAN"},
-            if online {"كلمة السر • ٤ حروف أو أرقام على الأقل"}else{"كلمة السر • اختيارية على الشبكة المحلية"},SKY);
-        ui.add(egui::TextEdit::singleline(&mut self.online_password).password(true).char_limit(128).desired_width(f32::INFINITY));
+        if creating || self.room_view.tab!=1 || selected.is_some_and(|r|r.locked) {
+            paragraph(ui,lang,"Password · leave blank for open rooms, otherwise 4+ characters",
+                "كلمة السر اختيارية • سيبها فاضية للغرفة المفتوحة، أو اكتب ٤ حروف أو أرقام على الأقل",SKY);
+            ui.add(egui::TextEdit::singleline(&mut self.online_password).password(true).char_limit(128).desired_width(f32::INFINITY));
+        }
         if online {
             paragraph(ui,lang,"Encrypted Iroh connection via n0 relays. Peers may see your IP. Use a unique password and send it separately.",
                 "الاتصال مشفّر عبر خوادم ربط خارجية. المشاركين ممكن يشوفوا عنوان جهازك. اختار كلمة سر خاصة بالغرفة وابعتها لوحدها.",muted);
@@ -268,7 +389,7 @@ impl StickApp {
 
     pub(crate) fn render_online_lobby(&mut self,ctx:&egui::Context){
         let lang=self.config.lang;
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(C::from_rgb(15,19,29))).show(ctx,|ui|{
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(C::from_rgb(27,23,25))).show(ctx,|ui|{
             egui::ScrollArea::vertical().id_salt("room_wizard").auto_shrink([false,false]).show(ui,|ui|{
                 let width=(ui.available_width()-60.).clamp(225.,540.);
                 ui.add_space(18.);
@@ -278,8 +399,8 @@ impl StickApp {
                 ui.add_space(12.);
                 ui.horizontal_top(|ui|{
                     ui.add_space(((ui.available_width()-width-46.)*0.5).max(0.));
-                    egui::Frame::none().inner_margin(19.).rounding(15.).fill(C::from_rgb(26,33,47))
-                        .stroke(egui::Stroke::new(1.,C::from_rgb(57,70,94))).show(ui,|ui|{
+                    egui::Frame::none().inner_margin(19.).rounding(15.).fill(C::from_rgb(45,37,36))
+                        .stroke(egui::Stroke::new(1_f32,C::from_rgb(92,70,54))).show(ui,|ui|{
                         ui.vertical(|ui|{ui.set_width(width);self.room_form(ui,lang);});
                     });
                 });
@@ -317,12 +438,12 @@ impl StickApp {
 }
 type Step=(Icon,&'static str,&'static str,&'static str,&'static str);
 const ROOM_STEPS:[Step;6]=[
-    (Icon::Online,"01   Host","١   إنشاء غرفة","Update both devices. Choose drawing or animation and enter a name and a unique password of at least four characters.",
-    "حدّث البرنامج على الجهازين. اختار إنشاء غرفة وحدّد رسم أو أنيميشن. اكتب اسم الغرفة وكلمة سر خاصة بيها من ٤ حروف أو أرقام على الأقل."),
+    (Icon::Online,"01   Host","١   إنشاء غرفة","Update both devices. Choose drawing or animation and enter a name. An optional password needs at least four characters.",
+    "حدّث البرنامج على الجهازين. اختار إنشاء غرفة وحدّد رسم أو أنيميشن. اكتب اسم الغرفة. كلمة السر اختيارية، ٤ حروف أو أرقام على الأقل."),
     (Icon::Open,"02   Invite","٢   إرسال الدعوة","Copy the invitation above the canvas. Send the password separately to trusted people. External files stay local. Project messages are limited to 8 MiB.",
     "انسخ الدعوة من فوق اللوحة وابعت كلمة السر لوحدها لناس بتثق فيهم. ملفات الميديا والفرش الخارجية مش بتتنقل. الحد للرسالة الواحدة ٨ ميبيبايت."),
-    (Icon::Arrow,"03   Join","٣   دخول الغرفة","Save your work. Choose Join room, paste the entire link and enter the password. Internet connections use Iroh and n0 relays. Peers may see your IP.",
-    "احفظ شغلك. اختار انضمام لغرفة والصق الرابط كامل واكتب كلمة السر. اتصال الإنترنت بيستخدم خوادم ربط خارجية، والمشاركين ممكن يشوفوا عنوان جهازك."),
+    (Icon::Arrow,"03   Join","٣   دخول الغرفة","Save your work. Choose Join room, paste the entire link and enter a password if required. Internet connections use Iroh and n0 relays. Peers may see your IP.",
+    "احفظ شغلك. اختار انضمام لغرفة والصق الرابط كامل واكتب كلمة السر لو الغرفة مقفولة. اتصال الإنترنت بيستخدم خوادم ربط خارجية، والمشاركين ممكن يشوفوا عنوان جهازك."),
     (Icon::Settings,"04   Permissions","٤   صلاحيات الأعضاء","In Host controls change room names, switch guests to view only, change colors or remove a guest. Photos are small profile thumbnails.",
     "افتح إدارة الغرفة لتغيير اسم العضو في الجلسة أو منعه من الرسم. كليك يمين لتغيير اللون أو الطرد. تقدر تخفي صورة الفنان قبل الدخول."),
     (Icon::Loop,"05   Leave","٥   نقل الاستضافة","Your device hosts the project. Use Leave room to pass hosting to the earliest remaining guest. Copy a new invite after a transfer. Sudden power or network loss can interrupt the room.",

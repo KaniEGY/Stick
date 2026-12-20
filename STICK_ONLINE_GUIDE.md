@@ -1,6 +1,6 @@
 # Stick Online — friends over the Internet and LAN
 
-Stick is **hosted on the creator's own computer**. In LAN mode it listens on TCP 47554 for collaborators and uses UDP 47553 to discover rooms. Protocol v6 carries document edits and live canvas pointers through the host.
+Stick is **hosted on the creator's own computer**. In LAN mode it listens on TCP 47554 for collaborators and uses UDP 47553 to discover rooms. Protocol v7 carries document edits and live canvas pointers through the host.
 
 While viewing the same frame, you see each artist's name and roster color beside their pointer. Each viewer can zoom, pan, rotate or flip the canvas independently. The pointer hides when the artist leaves the stage, switches frames or disconnects. Stick also hides a pointer after six seconds without a fresh position. Pointers exist only during the session.
 
@@ -8,18 +8,26 @@ While viewing the same frame, you see each artist's name and roster color beside
 
 ١. احفظ شغلك وحدّث البرنامج على كل الأجهزة. افتح «أونلاين» واختار «إنشاء غرفة». جهازك هو السيرفر، والمشروع الحالي هيتشارك مع الضيوف.
 
-٢. اختار رسم أو أنيميشن واكتب اسم الغرفة. دعوة الإنترنت محتاجة كلمة سر من ٤ حروف أو أرقام على الأقل. يفضّل تختار كلمة أطول. ابعت الدعوة وكلمة السر بشكل منفصل لأشخاص موثوقين.
+٢. اختار رسم أو أنيميشن واكتب اسم الغرفة. ممكن تختار صورة. كلمة السر اختيارية، لو حطيتها لازم تكون ٤ حروف أو أرقام على الأقل. يفضّل تختار كلمة أطول. ابعت الدعوة وكلمة السر بشكل منفصل لأشخاص موثوقين.
 
-٣. للدخول اختار «انضمام لغرفة» والصق رابط الدعوة كامل. تقدر تخفي صورة حسابك قبل الدخول. لو على نفس الشبكة اختار البحث المحلي. كود الغرفة المكوّن من ٨ أرقام مختلف عن كلمة السر.
+٣. للدخول اختار «انضمام لغرفة» والصق رابط الدعوة كامل. تقدر تخفي صورة حسابك قبل الدخول. تقدر كمان تفتح «الغرف الموجودة» وتبحث بالاسم أو رقم الغرفة. عشان غرفة الإنترنت تظهر في البحث، المضيف بيفعّل الاختيار عند الإنشاء. الاسم والصورة والدعوة وحالة الغرفة هيتنشروا على خوادم نوستر العامة وممكن يفضلوا محفوظين عندها. كود الغرفة المكوّن من ٨ أرقام مختلف عن كلمة السر.
 
 ٤. من قائمة المضيف تقدر تغيّر اسم الضيف في الغرفة وتوقف أو تسمح بالرسم. لما تخرج من زر «مغادرة الغرفة» أقدم ضيف لسه متصل بيستلم الاستضافة. الضيوف الجدد هيحتاجوا دعوة جديدة.
 
 ٥. دعوات الإنترنت بتستخدم خوادم ربط خارجية، وممكن المشاركين يشوفوا عنوان جهازك. الاتصال المحلي المباشر غير مشفّر. لو الجهاز فصل فجأة مفيش ضمان لنقل الاستضافة، فاحفظ نسخة من شغلك.
 
-## Internet invitation (Stick 4.4)
+## Available rooms (4.5)
 
-1. Both people save their work and update Stick. The host chooses **Online → Create room → Internet invitation**. Set a name, capacity and a unique password of at least four characters (a longer password is recommended). Choose **Create and Start**.
-2. Wait for **Copy internet invite** above the canvas. Send that text privately to trusted friends and send the password separately. Choose **Join Room**, paste the entire invite and enter the password. A room code alone cannot locate a remote host.
+Search by name or the eight-digit ID. LAN / Tailscale hosts answer local discovery requests. Public Internet listings are optional. A host must enable listing when creating the room. The browser queries public Nostr relays and refreshes every 30 seconds while open. Listings can lag occupancy changes or remain visible for up to 105 seconds after exit. After host transfer use the new invitation. The new host does not automatically consent to publication.
+
+The public announcement includes the Iroh invitation, title, ID, mode, optional 32×32 thumbnail, lock status, occupancy and capacity. Public relays can retain announcements. The listing contains no password, project, artist roster or local file paths. Names and IDs are discovery hints. For a private room leave public listing off and share the full invitation and password separately. Relay access is best effort. A stale or missing listing does not prevent direct invitations.
+
+Visible pen and line previews use up to 96 sample points and refresh up to 25 times a second. They are transient. The final stroke syncs on release. Selections and symbol editing send only the committed edit. Stable mark IDs keep successive personal undo and redo across peers' ink edits. History stops at incompatible structural edits or a full host resync.
+
+## Internet invitation (Stick 4.5)
+
+1. Both people save their work and update Stick. The host chooses **Online → Create room → Internet invitation**. Set a name, capacity and an optional password (at least four characters when set). Choose **Create and Start**.
+2. Wait for **Copy internet invite** above the canvas. Send that text privately to trusted friends and send the password separately. Choose **Join Room**, paste the entire invite and enter the password if required. An unlisted Internet room needs an invitation.
 3. This option uses encrypted Iroh connections and n0 relays. Network providers and relays may see connection metadata and peers may see each other's IP addresses. Only invite people you trust with the shared project and editing access. Use a new invitation if the host restarts. On a normal exit, the oldest connected guest takes ownership using their own Iroh endpoint. Use the next host’s new invitation for future guests. A crash or network outage can still end the room.
 4. External media and brush files stay local. Use built-in brushes or install the same brushes on each PC. Keep snapshots below 8 MiB of serialized room data. If relays are unavailable, try again later or use the LAN / Tailscale option below.
 
@@ -29,7 +37,7 @@ While viewing the same frame, you see each artist's name and roster color beside
 2. The host can **share only their computer** with a friend's Tailscale account, or invite that friend to the same tailnet. Do not share passwords or accounts. Review access policies before inviting people to a wider network. [Official sharing instructions](https://tailscale.com/docs/features/sharing).
 3. In Stick, choose **Online → Create room**. The creator's PC stays the host. Keep Stick and Tailscale running.
 4. The host can copy the **Friends 100.x.y.z:47554** button at the top of the editor and send the address to their invited friend. This is a private Tailscale IP, **not** the router's public IP.
-5. The friend chooses **Online → Join Room**, clicks **Find LAN / Tailscale rooms**, and selects the room if it is discovered. If no room appears, paste the host's **100.x.y.z:47554** into the Host IP field and press Join. Use the room password if required.
+5. The friend chooses **Online → Available rooms** and selects the room if it is discovered. If no room appears, paste the host's **100.x.y.z:47554** into the Host IP field and press Join. Use the room password if required.
 6. Tailscale establishes a private encrypted path and can use its own DERP relay when direct NAT traversal fails. In this mode Stick still uses TCP and does **not** implement additional application-level encrypted transport. You do **not** need port forwarding for the Tailscale route.
 
 **Important:** An eight-digit Stick room code resolves only among rooms **actually discovered** on the LAN or accessible tailnet peers. It is not a worldwide invite service. Use the host's Tailscale address when discovery fails.
@@ -63,7 +71,7 @@ Stick is provider-neutral here. If an external service gives the host a reachabl
 - TCP **47554** carries all edits and the joining snapshot.
 - UDP **47553** advertises rooms using LAN broadcast or unicast to visible Tailscale peers.
 - Two instances on the same PC can test `127.0.0.1:47554`.
-- Everyone in the room needs a protocol v6 build. Update together when moving from earlier builds.
+- Everyone in the room needs a protocol v7 build. Update together when moving from earlier builds.
 
 ## Troubleshooting
 

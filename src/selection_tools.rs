@@ -87,13 +87,19 @@ fn segments_intersect(a: egui::Pos2, b: egui::Pos2, c: egui::Pos2, d: egui::Pos2
     (cd_b.abs() < 1e-4 && on_segment(c,d,b))
 }
 
-pub fn stroke_inside_lasso(stroke: &Stroke, polygon: &[egui::Pos2]) -> bool {
-    if polygon.len() < 3 || stroke.points.is_empty() ||
-        stroke.points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) { return false; }
+#[cfg(test)]
+fn stroke_inside_lasso(stroke: &Stroke, polygon: &[egui::Pos2]) -> bool {
+    stroke_inside_lasso_bounds(stroke,polygon,egui::Rect::from_points(polygon))
+}
+
+/// Reject distant strokes before testing points and segment pairs.
+pub fn stroke_inside_lasso_bounds(stroke:&Stroke,polygon:&[egui::Pos2],bounds:egui::Rect)->bool {
+    if polygon.len()<3 || !stroke_intersects_marquee(stroke,bounds) {return false;}
     if stroke.points.iter().any(|p| point_in_polygon(egui::pos2(p.x, p.y), polygon)) { return true; }
     for segment in stroke.points.windows(2) {
         let (a, b) = (egui::pos2(segment[0].x, segment[0].y),
                       egui::pos2(segment[1].x, segment[1].y));
+        if !egui::Rect::from_two_pos(a,b).expand(1e-4).intersects(bounds){continue;}
         for i in 0..polygon.len() {
             if segments_intersect(a, b, polygon[i], polygon[(i+1)%polygon.len()]) { return true; }
         }
@@ -229,7 +235,7 @@ mod tests {
     use super::*;
     use crate::project::{KritaBrushPreset, StrokePoint};
     fn stroke(x1: f32, y1: f32, x2: f32, y2: f32) -> Stroke {
-        Stroke {
+        Stroke { ink_id: 0,
             points: vec![
                 StrokePoint { x: x1, y: y1, pressure: 1.0 },
                 StrokePoint { x: x2, y: y2, pressure: 1.0 }

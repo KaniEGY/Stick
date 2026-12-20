@@ -184,7 +184,7 @@ pub fn render_ruler_cell(
     painter.line_segment(
         [egui::pos2(rect.center().x,rect.bottom()-if major {6.} else {3.}),
          egui::pos2(rect.center().x,rect.bottom())],
-        egui::Stroke::new(1.,egui::Color32::from_gray(if major {205} else {96})));
+        egui::Stroke::new(1_f32,egui::Color32::from_gray(if major {205} else {96})));
     if major || current {
         let index=frame.saturating_sub(1);
         let caption=if show_timecodes && rect.width()>=54.0 {
@@ -198,7 +198,7 @@ pub fn render_ruler_cell(
     }
     if current {
         painter.line_segment([rect.left_bottom(),rect.right_bottom()],
-            egui::Stroke::new(3.,egui::Color32::from_rgb(251,196,62)));
+            egui::Stroke::new(3_f32,egui::Color32::from_rgb(251,196,62)));
     }
 }
 
@@ -216,7 +216,7 @@ pub fn render_exposure_cell(
         painter.line_segment(
             [egui::pos2(body.left(),body.bottom()-1.),
              egui::pos2(body.right(),body.bottom()-1.)],
-             egui::Stroke::new(1.0,egui::Color32::from_rgb(87,178,188)));
+             egui::Stroke::new(1.0_f32,egui::Color32::from_rgb(87,178,188)));
     }
     if keyframe {
         let x=rect.center().x;
@@ -236,10 +236,10 @@ pub fn render_exposure_cell(
     }
     if selected {
         painter.rect_stroke(rect.shrink(1.0),2.0,
-            egui::Stroke::new(2.0,egui::Color32::from_rgb(255,205,77)));
+            egui::Stroke::new(2.0_f32,egui::Color32::from_rgb(255,205,77)));
     } else if current {
         painter.line_segment([rect.left_top(),rect.left_bottom()],
-            egui::Stroke::new(2.0,egui::Color32::from_rgb(255,192,71)));
+            egui::Stroke::new(2.0_f32,egui::Color32::from_rgb(255,192,71)));
     }
 }
 

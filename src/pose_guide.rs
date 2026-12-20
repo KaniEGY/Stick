@@ -268,13 +268,6 @@ fn layout(guide:&PoseGuide,canvas:(f32,f32))->PoseLayout{
         ls,rs,lh,rh,le,re,lw,rw,lk,rk,la,ra}
 }
 
-pub fn draw(
-    painter:&egui::Painter,guide:&PoseGuide,canvas:(f32,f32),
-    to_screen:impl Fn(egui::Pos2)->egui::Pos2
-){
-    draw_active(painter,guide,canvas,to_screen,None);
-}
-
 pub fn draw_active(
     painter:&egui::Painter,guide:&PoseGuide,canvas:(f32,f32),
     to_screen:impl Fn(egui::Pos2)->egui::Pos2,
@@ -286,7 +279,7 @@ pub fn draw_active(
     let color=egui::Color32::from_rgba_unmultiplied(
         guide.color[0],guide.color[1],guide.color[2],alpha);
     let active_color=egui::Color32::from_rgba_unmultiplied(255,201,64,alpha.max(150));
-    let stroke=egui::Stroke::new(2.0,color);
+    let stroke=egui::Stroke::new(2.0_f32,color);
     let line=|a:egui::Pos2,b:egui::Pos2| {
         let delta=b-a;
         let half=match guide.shape {
@@ -320,7 +313,7 @@ pub fn draw_active(
     let head_screen=to_screen(g.head);
     let head_edge=to_screen(g.head+egui::vec2(g.head_radius,0.0));
     let head_radius_px=head_screen.distance(head_edge).max(1.0);
-    let head_stroke=egui::Stroke::new(if active==Some(PoseJoint::Head){2.8}else{2.0},
+    let head_stroke=egui::Stroke::new(if active==Some(PoseJoint::Head){2.8}else{2.0_f32},
             if active==Some(PoseJoint::Head){active_color}else{color});
     match guide.shape {
         RigShape::Box | RigShape::Rectangle => {
@@ -341,7 +334,7 @@ pub fn draw_active(
         painter.circle_filled(p,if is_active{5.0}else{3.4},
             if is_active{active_color}else{color});
         if is_active {
-            painter.circle_stroke(p,8.0,egui::Stroke::new(1.3,egui::Color32::WHITE));
+            painter.circle_stroke(p,8.0,egui::Stroke::new(1.3_f32,egui::Color32::WHITE));
         }
     }
 }

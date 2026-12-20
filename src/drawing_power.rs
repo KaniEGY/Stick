@@ -221,7 +221,7 @@ fn segment_intersection(a:(f32,f32),b:(f32,f32),c:(f32,f32),d:(f32,f32))
         Some((a.0+r.0*t,a.1+r.1*t,t,u))
     } else {None}
 }
-fn nearest_segment(stroke:&Stroke,pos:(f32,f32),radius:f32)->Option<(usize,f32,f32)>{
+pub(crate) fn nearest_segment(stroke:&Stroke,pos:(f32,f32),radius:f32)->Option<(usize,f32,f32)>{
     let mut best=None;
     for (i,pair) in stroke.points.windows(2).enumerate(){
         let a=(pair[0].x,pair[0].y); let b=(pair[1].x,pair[1].y);
@@ -318,6 +318,7 @@ pub fn vector_erase_at(strokes:&mut Vec<Stroke>,pos:(f32,f32),radius:f32,mode:Ve
     for points in [before,after] {
         if points.len()>=2 {
             let mut part=stroke.clone();
+            part.ink_id=0;
             part.points=points;
             part.fill_color=None;
             strokes.insert(insert,part);
@@ -370,7 +371,7 @@ pub fn selection_fill_stroke(points:&[(f32,f32)],color:[u8;4])->Option<Stroke>{
     if out.first().zip(out.last()).is_none_or(|(a,b)|(a.x-b.x).hypot(a.y-b.y)>0.001){
         out.push(out[0].clone());
     }
-    Some(Stroke{
+    Some(Stroke{ ink_id: 0,
         points:out,color:[0,0,0,0],fill_color:Some(color),base_width:1.0,
         is_vector:true,brush_preset:KritaBrushPreset::GPenInk,opacity:1.0,
         brush_texture_id:None,tip_shape:BrushTipShape::Round,
@@ -381,7 +382,7 @@ pub fn selection_fill_stroke(points:&[(f32,f32)],color:[u8;4])->Option<Stroke>{
 mod tests {
     use super::*;
     fn p(x:f32,y:f32)->StrokePoint{StrokePoint{x,y,pressure:1.0}}
-    fn stroke(points:Vec<StrokePoint>)->Stroke{Stroke{
+    fn stroke(points:Vec<StrokePoint>)->Stroke{Stroke{ ink_id: 0,
         points,color:[0,0,0,255],fill_color:None,base_width:4.0,is_vector:true,
         brush_preset:KritaBrushPreset::SmoothInk,opacity:1.0,brush_texture_id:None,
         tip_shape:BrushTipShape::Round,
