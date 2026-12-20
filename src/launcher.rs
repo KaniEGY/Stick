@@ -49,6 +49,15 @@ impl StickApp {
                                 }
                             }
                         });
+                        ui.horizontal_wrapped(|ui|{
+                            ui.spacing_mut().item_spacing.x=7.;
+                            ui.label(RichText::new(tr(lang,"Created by Hady","من صنع هادي"))
+                                .size(13.).color(C::from_rgb(244,211,165)));
+                            ui.label(RichText::new("•").color(C::from_rgb(172,138,102)));
+                            ui.visuals_mut().hyperlink_color=SKY;
+                            ui.hyperlink_to(RichText::new(tr(lang,"Ablikash Animation on YouTube",
+                                "ابلكاش انميشن على يوتيوب")).size(13.),crate::creator::CHANNEL_URL);
+                        });
                         ui.separator();
                         ui.add_space(5.);
                         ui.label(RichText::new(tr(lang,"What are you here to do?","انت داخل تعمل ايه ؟"))
@@ -158,3 +167,7 @@ impl StickApp {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "creator_tests.rs"]
+mod creator_tests;

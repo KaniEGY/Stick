@@ -1,8 +1,11 @@
 #[path = "src/app_mark.rs"]
 mod app_mark;
+#[path = "src/creator.rs"]
+mod creator;
 
 fn main() {
     println!("cargo:rerun-if-changed=src/app_mark.rs");
+    println!("cargo:rerun-if-changed=src/creator.rs");
     println!("cargo:rerun-if-changed=assets/stick.webp");
     if std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() == "windows" {
         use image::codecs::ico::{IcoEncoder, IcoFrame};
@@ -14,7 +17,11 @@ fn main() {
         let mut res = winres::WindowsResource::new();
         res.set_icon(path.to_str().unwrap());
         res.set("ProductName", "Stick");
-        res.set("FileDescription", "Stick 2D Animation & Drawing Studio");
+        res.set("FileDescription", "Stick 2D Animation & Drawing Studio by Hady");
+        res.set("CompanyName", env!("CARGO_PKG_AUTHORS"));
+        res.set("LegalCopyright", "© Hady (هادي) | ابلكاش انميشن");
+        res.set("Comments", creator::SIGNATURE);
+        res.set("URL", creator::CHANNEL_URL);
         res.compile().expect("embed Stick Windows icon");
     }
 }

@@ -1,4 +1,8 @@
+//! Stick — من صنع هادي | Created by Hady
+//! ابلكاش انميشن • https://www.youtube.com/@ابلكاش-انميشن
 #![windows_subsystem = "windows"]
+
+mod creator;
 
 mod brushes;
 mod brush_engine;
@@ -81,7 +85,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use unicode_bidi::BidiInfo;
 
-const YOUTUBE_CHANNEL_URL: &str = "https://www.youtube.com/@%D8%A7%D8%A8%D9%84%D9%83%D8%A7%D8%B4-%D8%A7%D9%86%D9%85%D9%8A%D8%B4%D9%86";
 const INSTAGRAM_URL: &str = "https://www.instagram.com/ablikash?exln=NmFtNWZidnBvb3k1";
 
 #[derive(Clone, Copy, PartialEq)]
@@ -7542,10 +7545,14 @@ impl eframe::App for StickApp {
             egui::Window::new(tr(lang, "About Stick's Creator", "عن صاحب Stick"))
                 .collapsible(false).resizable(false).default_width(340.0)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.heading(tr(lang, "Stick Studio — made by Hady", "Stick Studio — من تطوير هادي"));
+                ui.heading(tr(lang, "Stick Studio — Created by Hady", "Stick Studio — من صنع هادي"));
                 ui.separator();
-                ui.hyperlink_to(tr(lang, "YouTube Channel", "قناة يوتيوب"), YOUTUBE_CHANNEL_URL);
+                ui.hyperlink_to(tr(lang, "Ablikash Animation on YouTube", "ابلكاش انميشن على يوتيوب"), creator::CHANNEL_URL);
                 ui.hyperlink_to(tr(lang, "Instagram", "إنستجرام"), INSTAGRAM_URL);
+                if ui.button(tr(lang, "Copy creator credit and link", "نسخ اسم المطوّر ورابط القناة")).clicked() {
+                    ui.output_mut(|out| out.copied_text = creator::SIGNATURE.to_owned());
+                }
+                ui.separator();
                 if ui.button(tr(lang, "Close", "إغلاق")).clicked() { self.show_credits_dialog = false; }
             });
         }
