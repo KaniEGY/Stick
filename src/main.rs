@@ -823,6 +823,8 @@ struct AppConfig {
     #[serde(default = "default_timeline_height")]
     timeline_dock_height: f32,
     #[serde(default)]
+    mark_colors: frame_tags::Palette,
+    #[serde(default)]
     timeline_style: u8,
     #[serde(default = "default_new_timeline_cell_width")]
     timeline_new_cell_width: f32,
@@ -1067,6 +1069,7 @@ impl Default for AppConfig {
             perspective_snap_enabled: false,
             smart_shape_enabled: false,
             timeline_dock_height: default_timeline_height(),
+            mark_colors: Default::default(),
             timeline_style: 0,
             timeline_new_cell_width: default_new_timeline_cell_width(),
             timeline_new_row_height: default_new_timeline_row_height(),
@@ -6242,6 +6245,9 @@ impl eframe::App for StickApp {
         let lang = self.config.lang;
         if self.workspace_mode!=WorkspaceMode::InstallerSetup { self.startup_check(ctx); }
         self.poll_online_events(ctx);
+        if self.workspace_mode != WorkspaceMode::AnimationStudio || !self.config.show_timeline_dock {
+            self.extras.tags = None;
+        }
         self.poll_cloud_job(ctx);
         let now_time = ctx.input(|i| i.time);
         self.maybe_sync_artist_profile(now_time);
@@ -6582,7 +6588,7 @@ impl eframe::App for StickApp {
             || self.show_settings_dialog || self.show_credits_dialog
             || self.show_support_dialog || self.show_online_guide
             || self.show_features_guide || self.layer_rename_index.is_some()
-            || self.show_timeline_settings || self.show_project_notice
+            || self.show_timeline_settings || self.extras.tags.is_some() || self.show_project_notice
             || self.show_recovery_dialog || self.show_project_details
             || self.show_feedback_dialog || self.show_quick_custom_color
             || self.show_assets_library
@@ -8854,6 +8860,7 @@ impl eframe::App for StickApp {
         let mut timeline_seek = None;
         let mut timeline_cell_clicked = false;
         let mut deselect_timeline = false;
+        let mut edit_marks = false;
         if !pointer_down {
             self.audio_drag_origin=None;
             self.audio_drag_pointer_x=None;
@@ -9005,7 +9012,9 @@ impl eframe::App for StickApp {
                     {
                         self.has_unsaved_changes = true;
                     }
-                    self.tags_menu(ui,lang);
+                    if ui.button(tr(lang,"Frame marks","علامات الفريمات")).clicked() {
+                        edit_marks = true;
+                    }
                     ui.separator();
                     ui.group(|ui|{
                         ui.horizontal(|ui|{
@@ -9399,6 +9408,16 @@ impl eframe::App for StickApp {
                                         ui.separator();
                                         if selected_key && ui.button(tr(lang,"Deselect frames","إلغاء التحديد")).clicked() {
                                              deselect_timeline = true;
+                                             ui.close_menu();
+                                         }
+                                         if ui.add_enabled(!is_locked, egui::Button::new(
+                                             tr(lang,"Edit frame marks","تعديل علامات الفريمات"))).clicked() {
+                                             if !selected_key {
+                                                 self.advanced_selected_cels = vec![address];
+                                             }
+                                             timeline_seek = Some((l_idx, f));
+                                             timeline_cell_clicked = true;
+                                             edit_marks = true;
                                              ui.close_menu();
                                          }
                                          ui.small(tr(lang, "Clipboard", "نسخ ولصق"));
@@ -10067,6 +10086,10 @@ impl eframe::App for StickApp {
             }
         }
 
+        if edit_marks {
+            self.open_mark_editor();
+        }
+        self.show_mark_editor(ctx, lang);
         self.preload_frame_textures(ctx);
 
         // مساحة العمل والكانفا

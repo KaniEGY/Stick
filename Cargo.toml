@@ -2,7 +2,7 @@
 name = "Stick"
 authors = ["Hady (هادي)"]
 repository = "https://github.com/KaniEGY/Stick"
-version = "4.7.0"
+version = "4.7.1"
 edition = "2021"
 build = "build.rs"
 

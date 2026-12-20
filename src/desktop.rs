@@ -15,7 +15,7 @@ pub struct Extras {
     pub smudge: blend::Smudge,
     pub chat: room_chat::Chat,
     pub fit:bool,
-    pub tags:frame_tags::Editor,
+    pub tags: Option<frame_tags::Editor>,
     pub clip:Option<FrameData>,
     pub joined:bool,
     pub next_sync:Option<std::time::Instant>,
