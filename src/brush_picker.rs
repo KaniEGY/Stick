@@ -392,14 +392,18 @@ impl StickApp {
                     .show(ui, |ui| {
                         ui.set_width(width);
                         ui.spacing_mut().item_spacing = egui::vec2(6., 6.);
+                        // Area remembers its previous minimum size. Grow the viewport
+                        // explicitly or it can get stuck at the first animation frame.
+                        let height = ((ctx.screen_rect().bottom() - r.bottom() - 40.)
+                            .clamp(90., 690.)
+                            * open)
+                            .max(1.);
+                        ui.set_max_height(height);
                         egui::ScrollArea::vertical()
                             .id_salt("brush_popup")
-                            .max_height(
-                                ((ctx.screen_rect().bottom() - r.bottom() - 40.).clamp(90., 680.)
-                                    * open)
-                                    .max(1.),
-                            )
-                            .min_scrolled_height(1.)
+                            .max_height(height)
+                            .min_scrolled_height(height)
+                            .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 self.brush_picker(ui, lang);
@@ -1069,5 +1073,69 @@ mod tests {
                 "{reopened:?}"
             );
         }
+    }
+}
+#[test]
+fn responsive_popup_grows_beyond_first_frame_and_stays_centered() {
+    let ctx = egui::Context::default();
+    let mut app = StickApp::new(&ctx);
+    let mut time = 0.;
+    for width in [1920., 1366., 820., 600.] {
+        let mut render = |app: &mut StickApp| {
+            time += 0.04;
+            ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 690.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    apply_user_theme(ctx, &app.config);
+                    egui::TopBottomPanel::top("qa_top").show(ctx, |ui| {
+                        egui::menu::bar(ui, |ui| {
+                            ui.allocate_exact_size(egui::vec2(332., 24.), egui::Sense::hover());
+                            app.centered_brush(ui, AppLang::English);
+                        });
+                    });
+                },
+            )
+        };
+        app.extras.picker_open = false;
+        for _ in 0..8 {
+            render(&mut app);
+        }
+        let button = render(&mut app);
+        let (center, clip) = button
+            .shapes
+            .iter()
+            .find_map(|s| {
+                if let egui::Shape::Text(t) = &s.shape {
+                    if !t.galley.text().contains("px") {
+                        Some((t.pos + t.galley.size() / 2., s.clip_rect))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert!(
+            (center.x - width * 0.5).abs() < 45. && clip.contains(center),
+            "{center:?} clip {clip:?} width {width}"
+        );
+        app.extras.picker_open = true;
+        let mut sizes = vec![];
+        for _ in 0..12 {
+            render(&mut app);
+            if let Some(r) = ctx.memory(|m| m.area_rect(egui::Id::new("brush_library_dropdown"))) {
+                sizes.push(r.height().round() as i32);
+            }
+        }
+        assert!(sizes.iter().any(|h| *h > 20 && *h < 400));
+        assert!(sizes.last().unwrap() > &400);
     }
 }

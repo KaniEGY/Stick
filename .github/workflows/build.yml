@@ -11,6 +11,31 @@ permissions:
   contents: write
 
 jobs:
+  # A second push can arrive while the previous Windows binary is compiling.
+  # Do not let the superseded build reach the public "latest" updater channel.
+  # No checkout or repository code runs with workflow cancellation access.
+  supersede:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    timeout-minutes: 2
+    steps:
+      - name: Retire the previous push if it is still building
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          [[ "$PREVIOUS" =~ ^[0-9a-f]{40}$ ]] || exit 0
+          url="repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?branch=main&event=push&head_sha=$PREVIOUS"
+          previous_runs=$(gh api "$url" --jq ".workflow_runs[] | select(.run_number < $GITHUB_RUN_NUMBER and (.status == \"in_progress\" or .status == \"queued\")) | .id")
+          for run in $previous_runs; do
+            [[ "$run" =~ ^[0-9]+$ ]] || exit 1
+            gh api --method POST "repos/$GITHUB_REPOSITORY/actions/runs/$run/cancel"
+          done
+
   build:
     runs-on: windows-latest
 
