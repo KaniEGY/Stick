@@ -1,4 +1,4 @@
-//! Sidebar swatches use the same renderer, custom texture and pressure data as canvas strokes.
+//! Studio swatches use the same renderer, custom texture and pressure data as canvas strokes.
 use crate::project::{BrushTipShape, KritaBrushPreset as Preset, Stroke, StrokePoint};
 use egui::{Color32,Ui};
 
@@ -14,7 +14,7 @@ fn group(preset:Preset)->usize {
     match preset {
         GPenInk | Fineliner | SmoothInk | TaperedPen | Calligraphy => 1,
         SketchPencil | GraphitePencil | SoftSketchPencil | SketchBrush => 2,
-        ChiselMarker | Watercolor | SoftAirbrush | DryBrush => 3,
+        ChiselMarker | Watercolor | SoftAirbrush | DryBrush | Velvet | Mist | SoftShade => 3,
         Chalk | Charcoal | SoftPastel => 4,
     }
 }
@@ -26,13 +26,30 @@ impl Library {
             && (q.is_empty() || en.to_lowercase().contains(&q) || ar.contains(&q))
     }
 
+    pub fn sample(&self,ui:&mut Ui,mut stroke:Stroke){
+        let (rect,_)=ui.allocate_exact_size(egui::vec2(ui.available_width(),58.),egui::Sense::hover());
+        let painter=ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+        let [r,g,b,_]=stroke.color;
+        let light=(r as usize+2*g as usize+b as usize)<490;
+        painter.rect_filled(rect,9.,if light{Color32::from_rgb(255,244,222)}else{Color32::from_rgb(42,34,33)});
+        let span=rect.width()-58.;
+        stroke.points=(0..=48).map(|n|{
+            let t=n as f32/48.;
+            StrokePoint{x:t*span,y:(t*std::f32::consts::TAU).sin()*8.,pressure:0.2+0.8*(t*std::f32::consts::PI).sin()}
+        }).collect();
+        self.engine.finish(&mut stroke.points,stroke.base_width);
+        let zoom=(27./stroke.base_width).min(1.);
+        let origin=rect.left_center()+egui::vec2(29.,0.);
+        crate::brushes::draw_stroke_pro(&painter,&stroke,None,1.,zoom,0.,0.,&|p|origin+p.to_vec2());
+    }
+
     pub fn swatch(&self, ui:&mut Ui, label:&str, preset:Preset, custom:Option<&str>,
                   selected:bool, unavailable:bool)->egui::Response {
         let (rect,response)=ui.allocate_exact_size(egui::vec2(ui.available_width(),55.0),egui::Sense::click());
         if !ui.is_rect_visible(rect) {return response;}
         let painter=ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
         let bg=if unavailable {Color32::from_rgb(85,45,53)}
-            else if selected {Color32::from_rgb(20,100,195)}
+            else if selected {Color32::from_rgb(142,81,39)}
             else if response.hovered(){Color32::from_rgb(55,61,72)}
             else {Color32::from_rgb(37,40,47)};
         painter.rect_filled(rect,7.0,bg);
@@ -48,7 +65,7 @@ impl Library {
         let span=(rect.width()-24.0).max(1.0);
         let width=match preset {
             Preset::Fineliner=>2.0,
-            Preset::Watercolor | Preset::SoftAirbrush | Preset::ChiselMarker=>12.0,
+            Preset::Watercolor | Preset::SoftAirbrush | Preset::ChiselMarker | Preset::Velvet | Preset::SoftShade | Preset::Mist=>12.0,
             Preset::GraphitePencil | Preset::SketchPencil=>4.0,
             _=>7.0,
         };
@@ -62,7 +79,7 @@ impl Library {
             points.push(point);
         }
         self.engine.finish(&mut points,width);
-        let stroke=Stroke{points,color:ink.to_array(),base_width:width,is_vector:false,
+        let stroke=Stroke{ ink_id: 0,points,color:ink.to_array(),base_width:width,is_vector:false,
             brush_preset:preset,fill_color:None,opacity:preset.default_opacity(),
             brush_texture_id:custom.map(|id|format!("custom:{id}")),tip_shape:BrushTipShape::Round};
         crate::brushes::draw_stroke_cached(&painter,&stroke,None,1.0,1.0,0.0,0.0,
@@ -90,7 +107,7 @@ mod tests {
     }
 
     #[test]
-    fn all_sixteen_swatches_render_on_a_narrow_panel() {
+    fn all_swatches_render_on_a_narrow_panel() {
         let lib=Library::default();
         let ctx=egui::Context::default();
         let output=ctx.run(egui::RawInput {

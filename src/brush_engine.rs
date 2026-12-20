@@ -623,7 +623,7 @@ mod tests {
 
     #[test]
     fn marker_renders_one_open_constant_width_path() {
-        let s=Stroke {
+        let s=Stroke { ink_id: 0,
             points:vec![point(0.,0.,0.2),point(20.,2.,1.0),point(40.,0.,0.4)],
             color:[0,0,0,255],fill_color:None,base_width:20.,is_vector:false,
             brush_preset:KritaBrushPreset::ChiselMarker,opacity:0.42,
@@ -643,7 +643,7 @@ mod tests {
             BrushTipShape::Square,BrushTipShape::Triangle,BrushTipShape::Pentagon,
             BrushTipShape::TallRectangle,BrushTipShape::WideRectangle,
         ] {
-            let s=Stroke {
+            let s=Stroke { ink_id: 0,
                 points:vec![point(0.,0.,1.),point(20.,4.,1.),point(40.,0.,1.)],
                 color:[0,0,0,255],fill_color:None,base_width:18.,is_vector:false,
                 brush_preset:KritaBrushPreset::ChiselMarker,opacity:0.42,
@@ -681,7 +681,7 @@ mod tests {
 
     #[test]
     fn fineliner_ignores_pressure_and_keeps_constant_width() {
-        let s=Stroke {
+        let s=Stroke { ink_id: 0,
             points:vec![point(0.,0.,0.2),point(30.,0.,1.0)],
             color:[0,0,0,255],fill_color:None,base_width:8.,is_vector:false,
             brush_preset:KritaBrushPreset::Fineliner,opacity:1.,brush_texture_id:None,
@@ -693,7 +693,7 @@ mod tests {
     }
     #[test]
     fn vector_ink_tap_matches_constant_width_line() {
-        let stroke = Stroke {
+        let stroke = Stroke { ink_id: 0,
             points: vec![point(10., 10., 0.1)], base_width: 8., is_vector: true,
             color: [0,0,0,255], fill_color: None, opacity: 1., brush_texture_id: None,
             brush_preset: KritaBrushPreset::SmoothInk, tip_shape: BrushTipShape::Round,
@@ -707,7 +707,7 @@ mod tests {
 
     #[test]
     fn variable_pressure_gpen_prefers_one_continuous_fitted_outline() {
-        let s=Stroke {
+        let s=Stroke { ink_id: 0,
             points:vec![point(0.,0.,0.25),point(20.,1.,0.8),point(40.,0.,1.0)],
             color:[0,0,0,255],fill_color:None,base_width:10.,is_vector:false,
             brush_preset:KritaBrushPreset::GPenInk,opacity:1.,brush_texture_id:None,
@@ -740,7 +740,7 @@ mod tests {
 
     #[test]
     fn ordinary_brush_hairpin_never_uses_folded_pressure_outline() {
-        let s=Stroke {
+        let s=Stroke { ink_id: 0,
             points:vec![point(0.,0.,0.3),point(20.,0.,1.0),point(1.,1.,0.5)],
             color:[0,0,0,255],fill_color:None,base_width:14.,is_vector:false,
             brush_preset:KritaBrushPreset::Watercolor,opacity:0.7,brush_texture_id:None,
@@ -759,7 +759,7 @@ mod tests {
 
     #[test]
     fn constant_pressure_gpen_uses_fast_line_not_filled_outline() {
-        let s=Stroke {
+        let s=Stroke { ink_id: 0,
             points:vec![point(0.,0.,1.0),point(10.,0.,1.0),point(10.,2.,1.0),
                 point(2.,2.,1.0),point(2.,4.,1.0)],
             color:[0,0,0,255],fill_color:None,base_width:7.,is_vector:false,
@@ -779,7 +779,7 @@ mod tests {
 
     #[test]
     fn meaningful_pressure_gpen_keeps_curve_as_single_coverage_region() {
-        let s=Stroke {
+        let s=Stroke { ink_id: 0,
             points:vec![point(0.,0.,0.25),point(20.,0.,0.7),point(40.,5.,1.0)],
             color:[0,0,0,255],fill_color:None,base_width:8.,is_vector:false,
             brush_preset:KritaBrushPreset::GPenInk,opacity:1.,brush_texture_id:None,
@@ -804,7 +804,7 @@ mod tests {
 
     #[test]
     fn tiny_pressure_noise_does_not_force_polygon_geometry() {
-        let s=Stroke {
+        let s=Stroke { ink_id: 0,
             points:vec![point(0.,0.,0.99),point(10.,0.,1.0),point(20.,0.,1.01)],
             color:[0,0,0,255],fill_color:None,base_width:8.,is_vector:false,
             brush_preset:KritaBrushPreset::GPenInk,opacity:1.,brush_texture_id:None,

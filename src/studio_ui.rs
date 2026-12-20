@@ -1,28 +1,28 @@
 //! Resolution-independent controls shared by the launcher and editor.
 use egui::{vec2, Align2, Color32 as C, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Ui};
 
-pub const SKY:C=C::from_rgb(106,202,255);
+pub const SKY:C=C::from_rgb(255,198,107);
 pub const MINT:C=C::from_rgb(91,223,183);
-pub const LILAC:C=C::from_rgb(177,156,255);
+pub const LILAC:C=C::from_rgb(242,165,134);
 pub const ROSE:C=C::from_rgb(255,139,151);
-const LIGHT:C=C::from_rgb(238,243,252);
-const MUTED:C=C::from_rgb(169,184,207);
+const LIGHT:C=C::from_rgb(255,242,216);
+const MUTED:C=C::from_rgb(213,189,167);
 
 pub fn chrome(style:&mut egui::Style) {
     let v=&mut style.visuals;
     v.window_rounding=12.0.into();
     v.menu_rounding=9.0.into();
-    v.window_stroke=Stroke::new(1.0,C::from_rgb(65,76,97));
-    v.extreme_bg_color=C::from_rgb(15,19,27);
+    v.window_stroke=Stroke::new(1.0,C::from_rgb(103,81,63));
+    v.extreme_bg_color=C::from_rgb(24,20,22);
     v.faint_bg_color=C::from_white_alpha(8);
     v.widgets.noninteractive.fg_stroke.color=C::from_rgb(199,210,229);
     v.widgets.noninteractive.bg_stroke=Stroke::new(1.0,C::from_white_alpha(29));
     let accent=v.selection.bg_fill;
     for (state,fill,edge) in [
-        (&mut v.widgets.inactive,C::from_rgb(45,52,68),C::from_white_alpha(16)),
-        (&mut v.widgets.hovered,C::from_rgb(56,71,93),SKY.gamma_multiply(0.65)),
-        (&mut v.widgets.active,C::from_rgb(41,75,106),SKY),
-        (&mut v.widgets.open,C::from_rgb(41,62,86),accent)
+        (&mut v.widgets.inactive,C::from_rgb(61,51,48),C::from_white_alpha(16)),
+        (&mut v.widgets.hovered,C::from_rgb(93,67,47),SKY.gamma_multiply(0.65)),
+        (&mut v.widgets.active,C::from_rgb(124,78,41),SKY),
+        (&mut v.widgets.open,C::from_rgb(93,66,43),accent)
     ] {
         state.rounding=6.0.into();
         state.bg_fill=fill;

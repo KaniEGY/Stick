@@ -189,7 +189,7 @@ fn convert_legacy_v1(leg: LegacyProjectV1, label: &str) -> Result<(AniProject, M
     let mut max_len = 1usize;
 
     for l in leg.layers {
-        let mut kf_map = HashMap::new();
+        let mut kf_map = std::collections::BTreeMap::new();
         for (idx, fd) in l.frames.into_iter().enumerate() {
             kf_map.insert(idx + 1, fd);
         }
@@ -256,7 +256,7 @@ fn migrate_step_by_step(mut proj: AniProject, from_schema: u32) -> Result<AniPro
             1 => {
                 // v1 -> v2: ضمان وجود طبقة واحدة على الأقل وفريم 1
                 if proj.layers.is_empty() {
-                    let mut kf = HashMap::new();
+                    let mut kf = std::collections::BTreeMap::new();
                     kf.insert(1, FrameData::default());
                     proj.layers.push(Layer {
                         name: "Layer 1".to_string(),

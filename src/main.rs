@@ -30,8 +30,10 @@ mod timeline_navigation;
 mod timeline_styles;
 mod advanced_timeline;
 mod profile;
+mod artist_card;
 mod project;
 mod room_ui;
+mod room_directory;
 mod wiggle;
 mod launcher;
 mod app_mark;
@@ -43,6 +45,8 @@ mod collab;
 mod cursor_sync;
 mod cloud_sync;
 mod project_sync;
+mod online_ink;
+mod live_ink;
 mod remote_access;
 mod online_invite;
 mod transform_handles;
@@ -61,22 +65,20 @@ use exporter::{ImageExportFormat, VideoExportFormat};
 use profile::UserProfile;
 use collab::{OnlineMode, OnlineEvent, OnlineSession, RoomListing, Participant};
 use project::{
-    AniProject, AudioSyncMode, AudioTrack, EasingCurve, FrameData, FrameMarkerKind, KritaBrushPreset, Layer, LayerEffectPreset, MediaItem, MediaType,
-    BrushTipShape, Stroke, StrokePoint, Symbol, SymbolInstance, TextItem, TweenMode, PROJECT_SCHEMA_VERSION,
+    AniProject, AudioSyncMode, AudioTrack, FrameData, FrameMarkerKind, KritaBrushPreset, Layer, LayerEffectPreset, MediaItem, MediaType,
+    BrushTipShape, Stroke, StrokePoint, Symbol, SymbolInstance, TextItem, TweenMode,
 };
 // Game UI sounds are generated as samples without shipping external audio assets.
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, Read, Write};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use unicode_bidi::BidiInfo;
 
-const FALLBACK_VERSION: &str = "4.1.0";
-const GITHUB_REPO: &str = "KaniEGY/Stick";
 const YOUTUBE_CHANNEL_URL: &str = "https://www.youtube.com/@%D8%A7%D8%A8%D9%84%D9%83%D8%A7%D8%B4-%D8%A7%D9%86%D9%85%D9%8A%D8%B4%D9%86";
 const INSTAGRAM_URL: &str = "https://www.instagram.com/ablikash?exln=NmFtNWZidnBvb3k1";
 
@@ -240,6 +242,8 @@ fn game_ui_samples(sfx: SfxType) -> Vec<f32> {
     let count = (duration * rate) as usize;
     let mut output = Vec::with_capacity(count);
     let mut seed = 0x9e37_79b9u32;
+    let mut paper=0.0;
+    let mut slow=0.0;
     for i in 0..count {
         let t = i as f32 / rate;
         let progress = (t / duration).clamp(0.0,1.0);
@@ -275,14 +279,19 @@ fn game_ui_samples(sfx: SfxType) -> Vec<f32> {
                 (base,base*1.21,0.095,0.05)
             }
         };
-        let f = f0+(f1-f0)*progress;
         // Chirp phase integral, with a short upper-octave sparkle.
         let phase = std::f32::consts::TAU*(f0*t + (f1-f0)*t*t/(2.0*duration));
         let mut tone = phase.sin()*0.73 + (2.02*phase).sin()*0.20;
         if matches!(sfx, SfxType::ExportSuccess | SfxType::LevelUpFanfare(_)) {
-            let note = (progress*4.0).floor() as usize;
-            let arpeggio = [1.0,1.25,1.5,2.0][note.min(3)];
-            tone = (phase*arpeggio).sin()*0.8 + (phase*arpeggio*2.0).sin()*0.18;
+            // Overlapping bell partials start at zero, avoiding clicks at note changes.
+            tone=0.;
+            for (k,ratio) in [1.,1.25,1.5,2.].iter().enumerate() {
+                let age=t-duration*0.16*k as f32;
+                if age>=0. {
+                    let phase=std::f32::consts::TAU*f0*ratio*age;
+                    tone+=(phase.sin()+0.16*(phase*2.01).sin())*(age*240.).min(1.)*(-10.*age).exp()*0.8;
+                }
+            }
         }
         match sfx {
             SfxType::SystemUiAppear => {
@@ -302,7 +311,15 @@ fn game_ui_samples(sfx: SfxType) -> Vec<f32> {
         seed ^= seed<<13;
         seed ^= seed>>17;
         seed ^= seed<<5;
-        let grit = ((seed&65535) as f32/32767.5-1.0)*noise;
+        let random=(seed&65535) as f32/32767.5-1.0;
+        let mut grit=random*noise;
+        if matches!(sfx,SfxType::BrushDraw(_)|SfxType::BrushScratch|SfxType::EraserRub|SfxType::VectorPenTick) {
+            // A moving band of paper noise instead of a repeated pitched beep.
+            paper+=(random-paper)*(f0/2000.).clamp(0.1,0.55);
+            slow+=(paper-slow)*0.055;
+            grit=(paper-slow)*(0.8+noise)*(1.+0.23*(t*135.).sin());
+            tone*=0.09;
+        }
         let attack = (t/0.007).min(1.0);
         let release = (1.0-progress).powf(2.4);
         output.push(((tone+grit)*loud*attack*release).clamp(-0.38,0.38));
@@ -338,14 +355,25 @@ fn sfx_key(sfx:SfxType)->String {
 fn custom_brush_sound_id(id:&str)->u32 {
     id.bytes().fold(2166136261u32,|hash,b| (hash^u32::from(b)).wrapping_mul(16777619)) | 0x8000_0000
 }
+struct SoundWorker {
+    tx: std::sync::mpsc::SyncSender<(SfxType,SoundOption)>,
+    handle:std::thread::JoinHandle<()>,
+}
+static SOUND_WORKER:Mutex<Option<SoundWorker>>=Mutex::new(None);
+fn stop_sfx(){
+    if let Some(worker)=SOUND_WORKER.lock().unwrap_or_else(|e|e.into_inner()).take(){
+        drop(worker.tx);
+        let _=worker.handle.join();
+    }
+}
 fn queue_sfx(sfx:SfxType, option:SoundOption) {
     if !option.enabled || !option.volume.is_finite() || option.volume<=0.0 {return;}
     // One bounded worker owns the output stream; rapid scribbling cannot spawn
     // hundreds of playback threads or leave seconds of sounds queued.
-    static QUEUE: std::sync::OnceLock<std::sync::mpsc::SyncSender<(SfxType,SoundOption)>>=std::sync::OnceLock::new();
-    let tx=QUEUE.get_or_init(|| {
+    let mut slot=SOUND_WORKER.lock().unwrap_or_else(|e|e.into_inner());
+    let worker=slot.get_or_insert_with(|| {
         let (tx,rx)=std::sync::mpsc::sync_channel::<(SfxType,SoundOption)>(3);
-        std::thread::spawn(move || {
+        let handle=std::thread::spawn(move || {
             let mut output=OutputStream::try_default().ok();
             let mut active_sinks:Vec<Sink>=Vec::new();
             while let Ok((sound,prefs))=rx.recv() {
@@ -376,9 +404,9 @@ fn queue_sfx(sfx:SfxType, option:SoundOption) {
                 active_sinks.push(sink);
             }
         });
-        tx
+        SoundWorker{tx,handle}
     });
-    let _=tx.try_send((sfx,option));
+    let _=worker.tx.try_send((sfx,option));
 }
 fn extract_audio_waveform(path: &str, max_bars: usize) -> Vec<f32> {
     if let Ok(file) = File::open(path) {
@@ -961,8 +989,8 @@ fn resolve_saved_google_client_id(saved: &str) -> String {
 fn default_tl_bg() -> [u8; 4] { [28, 29, 34, 255] }
 fn default_tl_cell() -> [u8; 4] { [40, 42, 48, 255] }
 fn default_tl_head() -> [u8; 4] { [225, 55, 55, 255] }
-fn default_ui_panel_color() -> [u8; 4] { [30, 31, 36, 255] }
-fn default_ui_accent_color() -> [u8; 4] { [0, 122, 204, 255] }
+fn default_ui_panel_color() -> [u8; 4] { [36, 31, 32, 255] }
+fn default_ui_accent_color() -> [u8; 4] { [145, 81, 35, 255] }
 fn default_lasso_key() -> String { "L".to_string() }
 fn default_free_tr_key() -> String { "Q".to_string() }
 fn default_vec_sel_key() -> String { "G".to_string() }
@@ -1098,6 +1126,10 @@ impl AppConfig {
         for path in local_setting_paths("stick_config.json") {
             if let Ok(data) = std::fs::read_to_string(path) {
                 if let Ok(mut parsed) = serde_json::from_str::<Self>(&data) {
+                    if parsed.ui_style_preset==0 && parsed.ui_panel_color==[30,31,36,255] && parsed.ui_accent_color==[0,122,204,255] {
+                        parsed.ui_panel_color=default_ui_panel_color();
+                        parsed.ui_accent_color=default_ui_accent_color();
+                    }
                     // Perspective and workspace choices are user preferences.
                     // Keep the saved mode so a user-defined workspace/profile
                     // actually returns exactly as it was on the next launch.
@@ -1286,21 +1318,9 @@ fn load_artist_avatar(ctx: &egui::Context, path: Option<&str>) -> Option<egui::T
 fn apply_interface_preset(config: &mut AppConfig, preset: u8) {
     config.ui_style_preset=if preset==7 {7} else {0};
     let (panel,accent,tl_bg,tl_cell,tl_head,icon_scale,right_split,timeline_style)=match config.ui_style_preset {
-        1 => ([26,38,58,255],[74,200,255,255],[20,31,50,255],[36,56,80,255],
-            [255,204,71,255],1.12,0.48,1), // Cartoon
-        2 => ([31,32,35,255],[148,155,165,255],[24,25,27,255],[43,45,49,255],
-            [210,74,74,255],0.94,0.42,0), // Serious / compact
-        3 => ([50,31,47,255],[244,118,190,255],[42,24,39,255],[72,43,66,255],
-            [255,167,214,255],1.15,0.50,1), // Cute pink
-        4 => ([42,42,45,255],[39,151,215,255],[31,31,34,255],[55,56,61,255],
-            [240,78,78,255],1.0,0.46,0), // Animate Style
-        5 => ([39,42,46,255],[66,151,218,255],[29,32,35,255],[52,56,61,255],
-            [232,84,84,255],0.98,0.43,1), // Krita Style
-        6 => ([34,37,42,255],[230,126,34,255],[27,29,33,255],[48,52,58,255],
-            [255,151,53,255],0.96,0.40,1), // Blender Style
         7 => ([5,18,31,255],[0,216,255,255],[3,13,26,255],[8,31,52,255],
             [255,205,63,255],1.04,0.44,2), // The System
-        _ => ([30,31,36,255],[0,122,204,255],[28,29,34,255],[40,42,48,255],
+        _ => (default_ui_panel_color(),default_ui_accent_color(),[32,27,29,255],[56,46,43,255],
             [225,55,55,255],1.0,0.45,0),
     };
     config.ui_panel_color=panel;
@@ -1361,10 +1381,10 @@ fn apply_user_theme(ctx: &egui::Context, config: &AppConfig) {
 fn apply_stick_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::dark();
-    style.visuals.panel_fill = egui::Color32::from_rgb(30, 31, 36);
+    style.visuals.panel_fill = egui::Color32::from_rgb(36, 31, 32);
     style.visuals.window_fill = egui::Color32::from_rgb(36, 37, 43);
     style.visuals.extreme_bg_color = egui::Color32::from_rgb(18, 18, 21);
-    style.visuals.selection.bg_fill = egui::Color32::from_rgb(0, 122, 204);
+    style.visuals.selection.bg_fill = egui::Color32::from_rgb(145, 81, 35);
     style.visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
     style.visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(46, 48, 55);
     style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(64, 66, 75);
@@ -1708,23 +1728,6 @@ fn draw_pose_rig_icon(painter:&egui::Painter,rect:egui::Rect,active:bool){
     }
 }
 
-fn draw_gear_icon(painter: &egui::Painter, rect: egui::Rect, scale: f32) {
-    let c = rect.center();
-    painter.rect_filled(rect.shrink(1.0), 6.0, egui::Color32::from_rgb(115, 75, 19));
-    painter.rect_stroke(rect.shrink(1.0), 6.0,
-        egui::Stroke::new(1.4, egui::Color32::from_rgb(255, 194, 73)));
-    let color = egui::Color32::from_rgb(255, 232, 165);
-    painter.circle_stroke(c, 5.5 * scale, egui::Stroke::new(1.8 * scale, color));
-    painter.circle_filled(c, 2.0 * scale, color);
-    for i in 0..8 {
-        let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
-        painter.line_segment(
-            [c + egui::vec2(angle.cos() * 5.5 * scale, angle.sin() * 5.5 * scale), c + egui::vec2(angle.cos() * 8.2 * scale, angle.sin() * 8.2 * scale)],
-            egui::Stroke::new(2.0 * scale, color),
-        );
-    }
-}
-
 fn draw_transparency_checkerboard<F, G>(
     painter: &egui::Painter,
     view: egui::Rect,
@@ -1773,48 +1776,6 @@ fn draw_transparency_checkerboard<F, G>(
         }
     }
 }
-
-fn draw_artist_system_icon(painter: &egui::Painter, rect: egui::Rect) {
-    let c = rect.center();
-    let cyan = egui::Color32::from_rgb(67, 220, 255);
-    let gold = egui::Color32::from_rgb(255, 213, 93);
-    painter.circle_stroke(c, rect.width().min(rect.height()) * 0.40, egui::Stroke::new(2.0, cyan));
-    let r = rect.width().min(rect.height()) * 0.46;
-    painter.add(egui::Shape::closed_line(vec![
-        c + egui::vec2(0.0,-r), c + egui::vec2(r,0.0),
-        c + egui::vec2(0.0,r), c + egui::vec2(-r,0.0)
-    ], egui::Stroke::new(1.4, gold)));
-    painter.add(egui::Shape::convex_polygon(vec![
-        c + egui::vec2(2.0,-11.0), c + egui::vec2(-6.0,1.0),
-        c + egui::vec2(-1.0,1.0), c + egui::vec2(-4.0,11.0),
-        c + egui::vec2(8.0,-3.0), c + egui::vec2(2.0,-3.0)
-    ], gold, egui::Stroke::new(0.8, cyan)));
-}
-
-fn draw_artist_lightning_fx(ctx: &egui::Context, rect: egui::Rect, time: f64) {
-    let painter = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Foreground, egui::Id::new("artist_system_lightning_fx")));
-    let pulse = (0.55 + 0.45 * (time as f32 * 8.0).sin().abs()).clamp(0.0,1.0);
-    let cyan = egui::Color32::from_rgba_unmultiplied(53, 221, 255, (150.0 + 90.0*pulse) as u8);
-    painter.rect_stroke(rect.expand(4.0), 9.0, egui::Stroke::new(1.5 + pulse, cyan));
-    painter.rect_stroke(rect.expand(9.0), 11.0, egui::Stroke::new(0.8,
-        egui::Color32::from_rgba_unmultiplied(46, 153, 255, (70.0*pulse) as u8)));
-    let jitter = (time as f32 * 17.0).sin() * 7.0;
-    let bolts = [
-        vec![rect.left_top()+egui::vec2(72.0,-7.0), rect.left_top()+egui::vec2(105.0+jitter,4.0),
-             rect.left_top()+egui::vec2(132.0,-11.0), rect.left_top()+egui::vec2(170.0+jitter*0.4,2.0)],
-        vec![rect.right_top()+egui::vec2(-178.0,2.0), rect.right_top()+egui::vec2(-145.0+jitter,-10.0),
-             rect.right_top()+egui::vec2(-110.0,4.0), rect.right_top()+egui::vec2(-76.0+jitter*0.3,-7.0)],
-        vec![rect.left_bottom()+egui::vec2(115.0,6.0), rect.left_bottom()+egui::vec2(148.0-jitter, -5.0),
-             rect.left_bottom()+egui::vec2(185.0,8.0), rect.left_bottom()+egui::vec2(224.0-jitter*0.5,-3.0)],
-        vec![rect.right_bottom()+egui::vec2(-210.0,-3.0), rect.right_bottom()+egui::vec2(-173.0+jitter,8.0),
-             rect.right_bottom()+egui::vec2(-135.0,-6.0), rect.right_bottom()+egui::vec2(-95.0+jitter*0.4,6.0)],
-    ];
-    for bolt in bolts {
-        painter.add(egui::Shape::line(bolt, egui::Stroke::new(1.8 + pulse*1.2, cyan)));
-    }
-}
-
 
 fn draw_stick_timeline_cell(painter: &egui::Painter, rect: egui::Rect, is_keyframe: bool, has_content: bool, tween_mode: TweenMode, marker: FrameMarkerKind) {
     let c = rect.center();
@@ -1898,7 +1859,7 @@ fn build_geometric_stroke(kind: GeometricShapeKind, p0: egui::Pos2, p1: egui::Po
             }
         }
     }
-    Stroke {
+    Stroke { ink_id: 0,
         points: pts,
         color,
         fill_color: None,
@@ -1989,10 +1950,13 @@ struct StickApp {
     show_project_notice: bool,
     project_notice_title: String,
     project_notice_body: String,
+    next_recovery_check:f64,
+    discard_pending:bool,
     recovery_job: Option<std::sync::mpsc::Receiver<Result<(),String>>>,
     recovery_cache: Option<Vec<persistence::atomic_save::RecoveryEntry>>,
     export_audio_enabled: bool,
     export_progress: Arc<exporter::ExportProgress>,
+    export_worker:Option<std::thread::JoinHandle<()>>,
     show_recovery_dialog: bool,
     show_project_details: bool,
     timeline_length: usize,
@@ -2113,7 +2077,6 @@ struct StickApp {
     is_playing: bool,
     last_frame_time: f64,
     last_xp_tick_time: f64,
-    frames_drawn_counter: u64,
     level_up_banner_timer: f64,
     level_up_custom_msg: String,
     artist_intro_timer: f64,
@@ -2231,10 +2194,13 @@ impl StickApp {
             show_project_notice: false,
             project_notice_title: String::new(),
             project_notice_body: String::new(),
+            next_recovery_check:0.,
+            discard_pending:false,
             recovery_job: None,
             recovery_cache: None,
             export_audio_enabled: true,
             export_progress: Default::default(),
+            export_worker:None,
             show_recovery_dialog: false,
             show_project_details: false,
             timeline_length: 1,
@@ -2355,7 +2321,6 @@ impl StickApp {
             is_playing: false,
             last_frame_time: 0.0,
             last_xp_tick_time: 0.0,
-            frames_drawn_counter: 0,
             level_up_banner_timer: 0.0,
             level_up_custom_msg: String::new(),
             artist_intro_timer: 0.0,
@@ -2428,6 +2393,7 @@ impl StickApp {
     }
 
     fn refresh_online_rooms(&mut self) {
+        if self.online_discovery.is_some(){return;}
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || { let _ = tx.send(collab::discover_rooms_with_remote()); });
         self.online_discovery = Some(rx);
@@ -2489,12 +2455,16 @@ impl StickApp {
                     };
                 }
                 OnlineEvent::Strokes { layer, frame, strokes } => {
-                    if collab::apply_strokes(&mut self.project, layer, frame, strokes) {
+                    if collab::apply_strokes(&mut self.project, layer, frame, strokes.clone()) {
                         self.timeline_length = self.timeline_length.max(self.project.total_frames);
                         self.has_unsaved_changes = true;
-                        // Undo snapshots from before a remote operation could erase another user's edits.
-                        self.undo_stack.clear();
-                        self.redo_stack.clear();
+                        for stack in [&mut self.undo_stack,&mut self.redo_stack] {
+                            stack.retain_mut(|snapshot| {
+                                let ok=collab::apply_strokes(&mut snapshot.project,layer,frame,strokes.clone());
+                                snapshot.timeline_length=snapshot.project.total_frames;
+                                ok
+                            });
+                        }
                     if let Some(session)=&self.online_session { session.set_baseline(&self.project); }
                     }
                 }
@@ -2505,9 +2475,11 @@ impl StickApp {
                         Some(Ok(())) => {
                             if project_sync::invalidates_targets(&edits) {self.reset_edit_targets();}
                             if self.is_playing && project_sync::affects_playback(&edits) {self.stop_playback();}
-                            self.refresh_online_timeline();
-                            self.undo_stack.clear();
-                            self.redo_stack.clear();
+                            online_ink::rebase(&mut self.undo_stack,&edits,&self.project);
+                            online_ink::rebase(&mut self.redo_stack,&edits,&self.project);
+                            if matches!(edits.as_slice(),[project_sync::ProjectEdit::Ink(_)]) {
+                                self.timeline_length=self.timeline_length.max(self.project.total_frames);
+                            } else {self.refresh_online_timeline();}
                             self.has_unsaved_changes = true;
                         }
                         Some(Err(err)) => {
@@ -2538,10 +2510,19 @@ impl StickApp {
                 OnlineEvent::Members(n) => self.online_members = n,
                 OnlineEvent::Roster(roster) => {
                     if let Some(session) = &mut self.online_session {
+                        session.sketches.retain(|id,_|roster.iter().any(|p|p.id==*id && p.can_draw));
                         session.cursors.retain_members(|id| roster.iter().any(|p| p.id == id));
                     }
                     self.room_roster(ctx,roster);
                     if self.view_only() { self.current_stroke=None; self.canvas_primary_capture=false; }
+                }
+                OnlineEvent::Sketch{id,preview}=>{
+                    if let Some(session)=&mut self.online_session {
+                        session.sketches.remove(&id);
+                        if let Some(p)=preview.filter(|_|self.online_participants.iter().any(|m|m.id==id && m.can_draw)){
+                            session.sketches.insert(id,(p,std::time::Instant::now()));
+                        }
+                    }
                 }
                 OnlineEvent::Cursor { id, position, received } => {
                     if self.online_participants.iter().any(|p| p.id == id) {
@@ -2755,31 +2736,32 @@ impl StickApp {
         self.status_message = "تم التسطيب وإنشاء اختصار Stick على سطح المكتب!".to_string();
     }
 
-    fn start_background_video_export(&mut self, output_path: PathBuf, ctx: egui::Context) {
-        self.project.total_frames = self.timeline_length;
+    fn start_export(&mut self, output_path: PathBuf, ctx: egui::Context,job:exporter::Job) {
+        if self.export_running(){return;}
+        self.show_export_studio=false;
         let mut proj_clone = self.project.clone();
+        proj_clone.total_frames=self.timeline_length.max(1);
         if !self.export_audio_enabled {proj_clone.audio_tracks.clear();}
         self.stop_playback();
         self.export_progress=Default::default();
         let progress=self.export_progress.clone();
         let english=self.config.lang==AppLang::English;
-        let fmt = self.selected_export_format;
-        let bg = self.project.background_color;
+        let ext=job.ext();
         let sfx_ok = self.config.sound_effects_enabled;
         let export_sound = self.config.sound_options.get(&sfx_key(SfxType::ExportSuccess)).cloned().unwrap_or_default();
         let state_arc = Arc::clone(&self.export_task_state);
-        *state_arc.lock().unwrap_or_else(|e|e.into_inner())=ExportTaskState::Running(proj_clone.total_frames);
+        *state_arc.lock().unwrap_or_else(|e|e.into_inner())=ExportTaskState::Running(job.units(&proj_clone));
 
         let result=std::thread::Builder::new().name("Stick export".into()).spawn(move || {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
-                exporter::export_video_multi_format(&proj_clone,&output_path,fmt,bg,&progress)
+                job.run(&proj_clone,&output_path,&progress)
             )).unwrap_or_else(|_|Err("The encoder stopped. The previous export was preserved.\nالتصدير اتوقف. الملف القديم محفوظ.".into()));
             let mut st = state_arc.lock().unwrap_or_else(|poison| poison.into_inner());
             match res {
                 Ok(_) => {
                     if sfx_ok {queue_sfx(SfxType::ExportSuccess, export_sound);}
                     *st = ExportTaskState::Done(
-                        if english {format!("Exported {}",fmt.ext().to_uppercase())}else{format!("تم التصدير بنجاح بصيغة .{}!", fmt.ext().to_uppercase())},
+                        if english {format!("Exported {}",ext.to_uppercase())}else{format!("تم التصدير بنجاح بصيغة .{}!", ext.to_uppercase())},
                         output_path.clone(),
                     );
                 }
@@ -2787,8 +2769,9 @@ impl StickApp {
             }
             ctx.request_repaint();
         });
-        if let Err(err)=result{
-            *self.export_task_state.lock().unwrap_or_else(|e|e.into_inner())=ExportTaskState::Failed(err.to_string());
+        match result {
+            Ok(worker)=>self.export_worker=Some(worker),
+            Err(err)=>*self.export_task_state.lock().unwrap_or_else(|e|e.into_inner())=ExportTaskState::Failed(err.to_string()),
         }
     }
 
@@ -3112,6 +3095,9 @@ impl StickApp {
 
     fn undo(&mut self) {
         if self.view_only() { return; }
+        while self.undo_stack.last().is_some_and(|entry|entry.project==self.project && entry.timeline_length==self.timeline_length) {
+            self.undo_stack.pop();
+        }
         if let Some(prev) = self.undo_stack.pop() {
             self.redo_stack.push(self.take_snapshot());
             self.restore_snapshot(prev);
@@ -3122,6 +3108,9 @@ impl StickApp {
 
     fn redo(&mut self) {
         if self.view_only() { return; }
+        while self.redo_stack.last().is_some_and(|entry|entry.project==self.project && entry.timeline_length==self.timeline_length) {
+            self.redo_stack.pop();
+        }
         if let Some(next) = self.redo_stack.pop() {
             self.undo_stack.push(self.take_snapshot());
             self.restore_snapshot(next);
@@ -3165,7 +3154,7 @@ impl StickApp {
             }
         } else if visible {
             self.save_undo_state();
-            let mut keyframes=HashMap::new();
+            let mut keyframes=std::collections::BTreeMap::new();
             keyframes.insert(1,FrameData::default());
             self.project.layers.push(Layer {
                 name:"Perspective Guide".into(),visible:true,locked:false,is_guide:true,
@@ -3674,7 +3663,7 @@ impl StickApp {
     }
 
     fn get_effective_keyframe_index(layer: &Layer, frame: usize) -> Option<usize> {
-        layer.keyframes.keys().filter(|&&k| k <= frame).max().copied()
+        layer.keyframes.range(..=frame).next_back().map(|(&k,_)|k)
     }
 
     fn get_effective_frame_data<'a>(layer: &'a Layer, frame: usize) -> Option<&'a FrameData> {
@@ -3891,7 +3880,7 @@ impl StickApp {
                     self.has_unsaved_changes = true;
                 }
             } else {
-                let mut keyframes = HashMap::new();
+                let mut keyframes = std::collections::BTreeMap::new();
                 keyframes.insert(1, FrameData::default());
                 let rig = Layer {
                     name: "Pose Rig".to_string(),
@@ -4038,7 +4027,7 @@ impl StickApp {
         }
         self.save_undo_state();
         let vector = self.active_tool_ui == ActiveToolUI::VectorPen;
-        self.current_stroke = Some(Stroke {
+        self.current_stroke = Some(Stroke { ink_id: 0,
             points: vec![point], color: self.brush_color, fill_color: None, is_vector: vector,
             base_width: if vector { self.vector_pen_size } else { self.brush_size },
             opacity: if vector { self.vector_pen_opacity } else { self.brush_opacity },
@@ -4110,7 +4099,9 @@ impl StickApp {
         }
         self.ensure_editable_keyframe();
         if let Some(layer) = self.project.layers.get_mut(self.active_layer_idx) {
-            layer.keyframes.entry(self.current_frame).or_default().strokes.extend(strokes_to_add);
+            let target=&mut layer.keyframes.entry(self.current_frame).or_default().strokes;
+            if self.online_session.is_some(){online_ink::identify(target,&mut strokes_to_add);}
+            target.extend(strokes_to_add);
             self.has_unsaved_changes = true;
             self.record_frame_drawn_activity(now_time);
             // Document-level sync at the end of update also covers new strokes.
@@ -4561,7 +4552,7 @@ impl StickApp {
         let next_start=requested_start.clamp(1,max_frames-duration);
         if next_start==start{return Some(end);}
         let delta=next_start as i64-start as i64;
-        let moved:HashMap<usize,FrameData>=std::mem::take(&mut layer.keyframes)
+        let moved:std::collections::BTreeMap<usize,FrameData>=std::mem::take(&mut layer.keyframes)
             .into_iter()
             .map(|(frame,data)|(((frame as i64)+delta).max(1) as usize,data))
             .collect();
@@ -4576,7 +4567,7 @@ impl StickApp {
         let next_start=requested_start.clamp(1,max_frames-duration);
         if next_start==start{return false;}
         let delta=next_start as i64-start as i64;
-        let moved:HashMap<usize,FrameData>=std::mem::take(&mut layer.keyframes).into_iter()
+        let moved:std::collections::BTreeMap<usize,FrameData>=std::mem::take(&mut layer.keyframes).into_iter()
             .map(|(frame,data)|(((frame as i64)+delta).max(1) as usize,data)).collect();
         layer.keyframes=moved;
         true
@@ -4829,6 +4820,7 @@ impl StickApp {
     }
 
     fn replace_document(&mut self, project: AniProject) {
+        self.discard_pending=false;
         self.reset_edit_targets();
         self.last_autosave_time=0.;
         self.loop_enabled=false;
@@ -4924,7 +4916,7 @@ impl StickApp {
         if let Some(path) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"]).pick_file() {
             self.save_undo_state();
             let img_name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-            let mut kf = HashMap::new();
+            let mut kf = std::collections::BTreeMap::new();
             let mut fd = FrameData::default();
             let (ow, oh) = image::image_dimensions(&path).unwrap_or((400,300));
             let ratio = (self.project.width as f32 * 0.8 / ow.max(1) as f32)
@@ -5003,7 +4995,7 @@ impl StickApp {
                     self.timeline_length = needed_len;
                     self.project.total_frames = needed_len;
                 }
-                let mut kf = HashMap::new();
+                let mut kf = std::collections::BTreeMap::new();
                 for (i, f_path) in frames.iter().enumerate() {
                     let mut fd = FrameData::default();
                     fd.media_items.push(MediaItem { path: f_path.to_string_lossy().to_string(), media_type: MediaType::VideoFrame, x: 0.0, y: 0.0, width: self.project.width as f32, height: self.project.height as f32, rotation_deg: 0.0, flip_h: false, flip_v: false });
@@ -5669,6 +5661,337 @@ impl StickApp {
         }
     }
 
+    fn brush_controls(&mut self,ui:&mut egui::Ui,lang:AppLang){
+        ui.spacing_mut().slider_width=ui.available_width()*0.54;
+        ui.add(egui::Slider::new(&mut self.brush_size,1.0..=120.).logarithmic(true)
+            .suffix(" px").text(tr(lang,"Size","الحجم")));
+        let mut pct=self.brush_opacity*100.;
+        if ui.add(egui::Slider::new(&mut pct,0.0..=100.).suffix(" %").text(tr(lang,"Opacity","الشفافية"))).changed(){
+            self.brush_opacity=pct*0.01;
+        }
+        let stroke=Stroke { ink_id:0, points:vec![],color:self.brush_color,fill_color:None,
+            base_width:self.brush_size,is_vector:false,brush_preset:self.active_krita_brush,
+            opacity:self.brush_opacity,tip_shape:self.brush_tip_shape,
+            brush_texture_id:self.active_custom_brush.as_ref().map(|id|format!("custom:{id}")) };
+        self.brush_library.sample(ui,stroke);
+    }
+
+    fn brush_dropdown(&mut self,ui:&mut egui::Ui,lang:AppLang){
+        let name=if self.motion.active {tr(lang,"Wiggle","متحرّكة")}
+            else if let Some(meta)=self.custom_brushes.iter().find(|b|Some(&b.id)==self.active_custom_brush.as_ref()){
+                fix_ar(&meta.name.chars().take(18).collect::<String>())
+            }else{KritaBrushPreset::MENU.iter().find(|(p,_,_)|*p==self.active_krita_brush)
+                .map(|(_,en,ar)|tr(lang,en,ar)).unwrap_or_default()};
+        ui.menu_button(egui::RichText::new(name).color(studio_ui::SKY).strong(),|ui|{
+            ui.set_width((ui.ctx().screen_rect().width()-42.).clamp(218.,365.));
+            ui.spacing_mut().item_spacing=egui::vec2(6.,6.);
+            egui::ScrollArea::vertical().id_salt("brush_popup")
+                .max_height((ui.ctx().screen_rect().height()-85.).max(170.)).show(ui,|ui|{
+                ui.set_min_width(ui.available_width());
+                self.brush_picker(ui,lang);
+            });
+        }).response.on_hover_text(tr(lang,"Brush library","مكتبة الفرش"));
+        ui.add(egui::DragValue::new(&mut self.brush_size).range(1.0..=120.).speed(0.25).suffix(" px"));
+    }
+
+    fn brush_picker(&mut self,ui:&mut egui::Ui,lang:AppLang){
+                let mut add_brush_requested=false;
+                let mut delete_custom_brush:Option<String>=None;
+                let mut delete_selected_custom_brushes=false;
+                ui.horizontal(|ui| {
+                    ui.strong(tr(lang,"Brush library","مكتبة الفرش"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                        add_brush_requested=ui.button(tr(lang,"+ Import","+ استيراد")).clicked();
+                    });
+                });
+                self.brush_controls(ui,lang);
+                if self.motion.active {
+                    egui::Frame::none().fill(egui::Color32::from_rgb(29,43,54)).rounding(8.).inner_margin(8.).show(ui,|ui|{
+                        ui.colored_label(studio_ui::MINT,tr(lang,"Wiggle • raster","متحرّكة • راستر"));
+                        ui.add(egui::Slider::new(&mut self.motion.rate,0.1..=5.).step_by(0.1).fixed_decimals(1)
+                            .suffix(" Hz").text(tr(lang,"Speed","السرعة")));
+                        ui.add(egui::Slider::new(&mut self.motion.percent,1..=10).suffix(" %").text(tr(lang,"Range","مدى الحركة")));
+                        ui.small(tr(lang,"Applies to new strokes only","الإعدادات للخطوط الجديدة بس"));
+                        if self.timeline_length==1 && self.workspace_mode==WorkspaceMode::AnimationStudio && !self.view_only()
+                            && ui.button(tr(lang,"Extend to 2 seconds","مدّ المشهد لثانيتين")).clicked() {
+                            self.save_undo_state();
+                            self.commit_timeline_duration((self.project.fps.clamp(1,240)*2) as usize);
+                            self.loop_end_frame=self.timeline_length;
+                            self.has_unsaved_changes=true;
+                        }
+                    });
+                }
+                if self.motion.active || self.motion.paused {
+                    ui.checkbox(&mut self.motion.paused,tr(lang,"Freeze canvas preview","تثبيت الحركة أثناء الرسم"));
+                }
+                ui.add(egui::TextEdit::singleline(&mut self.brush_library.query)
+                    .desired_width(ui.available_width()).hint_text(tr(lang,"Search brushes","بحث عن فرشة")));
+                egui::Frame::none().fill(egui::Color32::from_rgb(37,31,32)).rounding(9.0)
+                    .inner_margin(6.0).show(ui,|ui|{
+                    ui.visuals_mut().override_text_color=Some(egui::Color32::from_rgb(226,230,240));
+                    ui.visuals_mut().selection.bg_fill=egui::Color32::from_rgb(149,80,34);
+                    ui.horizontal_top(|ui|{
+                        ui.vertical(|ui|{
+                            ui.set_width(75.0);
+                            ui.spacing_mut().button_padding=egui::vec2(5.0,7.0);
+                            for (idx,(en,ar)) in [("All","الكل"),("Inking","حبر"),("Sketch","اسكتش"),
+                                ("Painting","تلوين"),("Texture","خامات"),("Imported","مستوردة")].iter().enumerate() {
+                                ui.selectable_value(&mut self.brush_library.category,idx,tr(lang,en,ar));
+                            }
+                        });
+                        let width=ui.available_width().max(106.0);
+                        ui.vertical(|ui|{
+                        ui.set_width(width);
+                        egui::ScrollArea::vertical().id_salt(("brushes",self.brush_library.category,&self.brush_library.query))
+                            .max_height((ui.ctx().screen_rect().height()-360.).clamp(120.,310.)).auto_shrink([false,false]).show(ui,|ui|{
+                        let mut found=false;
+                        if self.brush_library.matches(Some(KritaBrushPreset::GPenInk),"Wiggle animated","متحركة متحرّكة"){
+                            found=true;
+                            if self.motion.swatch(ui,&tr(lang,"Wiggle","متحرّكة")).clicked(){
+                                self.activate_wiggle();
+                                self.play_sfx(SfxType::UiClick);
+                                self.active_tool_ui=ActiveToolUI::Brush;
+                                ui.close_menu();
+                            }
+                        }
+                        for (preset,en,ar) in KritaBrushPreset::MENU {
+                            if !self.brush_library.matches(Some(preset),en,ar) {continue;}
+                            found=true;
+                        let short_name = tr(lang, en, ar);
+                        let is_sel = !self.motion.active && self.active_custom_brush.is_none() && self.active_krita_brush == preset;
+                        let resp=self.brush_library.swatch(ui,&short_name,preset,None,is_sel,false);
+                        if resp.on_hover_text(fix_ar(preset.label())).clicked() {
+                            self.motion.active=false;
+                            self.active_custom_brush = None;
+                            self.active_krita_brush = preset;
+                            self.brush_opacity = preset.default_opacity();
+                            self.play_sfx(SfxType::UiClick);
+                                self.active_tool_ui=ActiveToolUI::Brush;
+                                ui.close_menu();
+                        }
+                    }
+
+                    for meta in &self.custom_brushes {
+                        if !self.brush_library.matches(None,&meta.name,&meta.name) {continue;}
+                        found=true;
+                        let disabled=!meta.disabled_reason.is_empty();
+                        let bulk_selected=self.custom_brush_delete_selection.iter()
+                            .any(|id|id==&meta.id);
+                        let is_sel=!disabled && !self.custom_brush_multi_delete_mode
+                            && self.active_custom_brush.as_deref()==Some(meta.id.as_str());
+                        let label=if bulk_selected {format!("✓ {}",fix_ar(&meta.name))} else {fix_ar(&meta.name)};
+                        let resp=self.brush_library.swatch(ui,&label,KritaBrushPreset::GPenInk,
+                            Some(&meta.id),is_sel || bulk_selected,disabled);
+                        let hover=if disabled {
+                            format!("{}\n{}\n{}",meta.name,meta.source_format,meta.disabled_reason)
+                        } else {
+                            format!("{}\n{}",meta.name,meta.source_format)
+                        };
+                        if resp.clone().on_hover_text(hover).clicked() {
+                            if self.custom_brush_multi_delete_mode {
+                                if let Some(pos)=self.custom_brush_delete_selection.iter()
+                                    .position(|id|id==&meta.id) {
+                                    self.custom_brush_delete_selection.remove(pos);
+                                } else {
+                                    self.custom_brush_delete_selection.push(meta.id.clone());
+                                }
+                            } else if disabled {
+                                self.brush_import_message=meta.disabled_reason.clone();
+                            } else {
+                                self.motion.active=false;
+                                self.active_custom_brush=Some(meta.id.clone());
+                                self.active_krita_brush=KritaBrushPreset::GPenInk;
+                                self.brush_size=meta.default_size.clamp(1.0,120.0);
+                                self.brush_opacity=meta.opacity;
+                                self.play_sfx(SfxType::UiClick);
+                                self.active_tool_ui=ActiveToolUI::Brush;
+                                ui.close_menu();
+                            }
+                        }
+                        resp.context_menu(|ui| {
+                            ui.strong(&meta.name);
+                            ui.small(&meta.source_format);
+                            if disabled {
+                                ui.colored_label(egui::Color32::from_rgb(255,120,110),
+                                    &meta.disabled_reason);
+                            }
+                            if ui.button(tr(lang,"Delete brush","حذف الفرشة")).clicked() {
+                                delete_custom_brush=Some(meta.id.clone());
+                                ui.close_menu();
+                            }
+                            if ui.button(tr(lang,
+                                "Select multiple to delete","تحديد حذف متعدد")).clicked() {
+                                self.custom_brush_multi_delete_mode=true;
+                                if !self.custom_brush_delete_selection.iter()
+                                    .any(|id|id==&meta.id) {
+                                    self.custom_brush_delete_selection.push(meta.id.clone());
+                                }
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                        if !found {
+                            ui.label(tr(lang,"No matching brushes","مفيش فرش مطابقة"));
+                            if ui.button(tr(lang,"Show all","عرض الكل")).clicked(){
+                                self.brush_library.query.clear();
+                                self.brush_library.category=0;
+                            }
+                        }
+                        });
+                        });
+                    });
+                });
+
+                if self.custom_brush_multi_delete_mode {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("{} {}",
+                            tr(lang,"Selected:","المحدد:"),
+                            self.custom_brush_delete_selection.len()));
+                        if ui.add_enabled(!self.custom_brush_delete_selection.is_empty(),
+                            egui::Button::new(tr(lang,
+                                "Delete selected","حذف المحدد"))).clicked() {
+                            delete_selected_custom_brushes=true;
+                        }
+                        if ui.button(tr(lang,"Cancel selection","إلغاء التحديد")).clicked() {
+                            self.custom_brush_multi_delete_mode=false;
+                            self.custom_brush_delete_selection.clear();
+                        }
+                    });
+                }
+
+                if let Some(id)=delete_custom_brush {
+                    custom_brush::delete_brush(&id);
+                    self.custom_brushes.retain(|b|b.id!=id);
+                    if self.active_custom_brush.as_deref()==Some(id.as_str()) {
+                        self.motion.active=false;
+                        self.active_custom_brush=None;
+                        self.active_krita_brush=KritaBrushPreset::GPenInk;
+                        self.brush_opacity=KritaBrushPreset::GPenInk.default_opacity();
+                    }
+                    if let Err(err)=custom_brush::save_library(&self.custom_brushes) {
+                        self.brush_import_message=err;
+                    }
+                }
+
+                if delete_selected_custom_brushes {
+                    let selected=self.custom_brush_delete_selection.clone();
+                    for id in &selected { custom_brush::delete_brush(id); }
+                    self.custom_brushes.retain(|b|!selected.iter().any(|id|id==&b.id));
+                    if self.active_custom_brush.as_ref()
+                        .is_some_and(|id|selected.iter().any(|selected_id|selected_id==id)) {
+                        self.motion.active=false;
+                        self.active_custom_brush=None;
+                        self.active_krita_brush=KritaBrushPreset::GPenInk;
+                        self.brush_opacity=KritaBrushPreset::GPenInk.default_opacity();
+                    }
+                    self.custom_brush_delete_selection.clear();
+                    self.custom_brush_multi_delete_mode=false;
+                    if let Err(err)=custom_brush::save_library(&self.custom_brushes) {
+                        self.brush_import_message=err;
+                    }
+                }
+
+                if add_brush_requested {
+                    if let Some(paths)=rfd::FileDialog::new()
+                        .add_filter("Brush files",custom_brush::accepted_extensions())
+                        .add_filter("All files",&["*"])
+                        .pick_files()
+                    {
+                        let mut imported=Vec::new();
+                        let mut failures=Vec::new();
+                        for path in &paths {
+                            match custom_brush::import_file(path) {
+                                Ok(mut drafts) if !drafts.is_empty()=>imported.append(&mut drafts),
+                                Ok(_)=>failures.push(format!(
+                                    "{}: {}",
+                                    path.file_name().and_then(|s|s.to_str()).unwrap_or("?"),
+                                    tr(lang,"no usable brushes found","ملقيناش فرش قابلة للاستخدام"))),
+                                Err(err)=>failures.push(format!(
+                                    "{}: {err}",
+                                    path.file_name().and_then(|s|s.to_str()).unwrap_or("?"))),
+                            }
+                        }
+
+                        if !imported.is_empty() {
+                            self.pending_brush_imports=imported;
+                            self.pending_brush_name=self.pending_brush_imports[0].suggested_name.clone();
+                            self.pending_brush_icon_path=None;
+                            self.brush_import_message=if failures.is_empty() {
+                                format!("{} {}",
+                                    tr(lang,"Imported brush candidates:","تم العثور على فرش:"),
+                                    self.pending_brush_imports.len())
+                            } else {
+                                format!("{} {} • {} {}",
+                                    tr(lang,"Imported brush candidates:","تم العثور على فرش:"),
+                                    self.pending_brush_imports.len(),
+                                    tr(lang,"Files skipped:","ملفات لم تُستورد:"),
+                                    failures.len())
+                            };
+                        } else if paths.len()==1 {
+                            let path=&paths[0];
+                            let err=failures.first().cloned().unwrap_or_else(||tr(lang,
+                                "Brush import failed","فشل استيراد الفرشة").to_owned());
+                            if let Some(required)=custom_brush::required_krita_resource(path) {
+                                let selected=rfd::FileDialog::new()
+                                    .set_title(tr(lang,
+                                        "Choose the required Krita brush tip",
+                                        "اختار ملف سن فرشة Krita المطلوب"))
+                                    .set_file_name(&required)
+                                    .add_filter("Krita brush tip",&["gih","gbr","png","jpg","jpeg","webp","bmp",
+                                        "tif","tiff","tga","gif","pbm","pgm","ppm","pnm","pam"])
+                                    .add_filter("All files",&["*"])
+                                    .pick_file();
+                                if let Some(resource)=selected {
+                                    match custom_brush::import_file_with_resource(path,&resource) {
+                                        Ok(drafts) if !drafts.is_empty()=>{
+                                            self.pending_brush_imports=drafts;
+                                            self.pending_brush_name=self.pending_brush_imports[0].suggested_name.clone();
+                                            self.pending_brush_icon_path=None;
+                                            self.brush_import_message=format!("{} {}",
+                                                tr(lang,"Loaded required resource:","تم تحميل ملف السن المطلوب:"),
+                                                required);
+                                        }
+                                        Ok(_)=>self.brush_import_message=tr(lang,
+                                            "The selected resource did not create a usable brush.",
+                                            "ملف السن المحدد لم ينتج فرشة قابلة للاستخدام.").to_owned(),
+                                        Err(resource_err)=>self.brush_import_message=format!(
+                                            "{}: {resource_err}",
+                                            tr(lang,"Brush resource failed","فشل ملف سن الفرشة")),
+                                    }
+                                } else {
+                                    self.brush_import_message=format!(
+                                        "{err}\n{}: {required}",
+                                        tr(lang,"Required file","الملف المطلوب"));
+                                }
+                            } else {
+                                self.brush_import_message=err;
+                            }
+                        } else {
+                            self.brush_import_message=format!(
+                                "{}\n{}",
+                                tr(lang,"No selected brush files could be imported.","تعذر استيراد ملفات الفرش المحددة."),
+                                failures.join("\n"));
+                        }
+                    }
+                }
+
+                if let Some(id)=self.active_custom_brush.as_deref() {
+                    if let Some(meta)=self.custom_brushes.iter().find(|b|b.id==id) {
+                        ui.small(format!("{} • {} • {:.0}px",meta.name,meta.source_format,meta.default_size));
+                        if !meta.disabled_reason.is_empty() {
+                            ui.colored_label(egui::Color32::from_rgb(255,120,110),
+                                &meta.disabled_reason);
+                        } else if !meta.compatibility_note.is_empty() {
+                            ui.small(egui::RichText::new(&meta.compatibility_note).weak());
+                        }
+                    }
+                }
+                if !self.brush_import_message.is_empty() {
+                    ui.small(egui::RichText::new(&self.brush_import_message).weak());
+                }
+
+    }
+
     fn render_tool_properties_ui(&mut self, ui: &mut egui::Ui, lang: AppLang) {
         if self.right_panel_tab == 2 {
             if let Some(index) = self.selected_media_idx {
@@ -5984,294 +6307,14 @@ impl StickApp {
                     "كلك يمين على قلم الفيكتور هتلاقي إعدادات متقدمة."));
             }
             ActiveToolUI::Brush => {
-                let mut add_brush_requested=false;
-                let mut delete_custom_brush:Option<String>=None;
-                let mut delete_selected_custom_brushes=false;
-                ui.horizontal(|ui| {
-                    ui.strong(tr(lang,"Brush library","مكتبة الفرش"));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                        add_brush_requested=ui.button(tr(lang,"＋ Import","＋ استيراد")).clicked();
-                    });
-                });
+                if !self.config.show_top_bar {self.brush_dropdown(ui,lang);}
                 if self.motion.active {
-                    egui::Frame::none().fill(egui::Color32::from_rgb(29,43,54)).rounding(8.).inner_margin(8.).show(ui,|ui|{
-                        ui.colored_label(studio_ui::MINT,tr(lang,"Wiggle • raster","متحرّكة • راستر"));
-                        ui.add(egui::Slider::new(&mut self.motion.rate,0.1..=5.).step_by(0.1).fixed_decimals(1)
-                            .suffix(" Hz").text(tr(lang,"Speed","السرعة")));
-                        ui.add(egui::Slider::new(&mut self.motion.percent,1..=10).suffix(" %").text(tr(lang,"Range","مدى الحركة")));
-                        ui.small(tr(lang,"Applies to new strokes only","الإعدادات للخطوط الجديدة بس"));
-                        if self.timeline_length==1 && self.workspace_mode==WorkspaceMode::AnimationStudio && !self.view_only()
-                            && ui.button(tr(lang,"Extend to 2 seconds","مدّ المشهد لثانيتين")).clicked() {
-                            self.save_undo_state();
-                            self.commit_timeline_duration((self.project.fps.clamp(1,240)*2) as usize);
-                            self.loop_end_frame=self.timeline_length;
-                            self.has_unsaved_changes=true;
-                        }
-                    });
+                    ui.colored_label(studio_ui::MINT,tr(lang,"Wiggle • new lines","حركة الخطوط الجديدة"));
+                    ui.add(egui::Slider::new(&mut self.motion.rate,0.1..=5.).suffix(" Hz").text(tr(lang,"Speed","السرعة")));
+                    ui.add(egui::Slider::new(&mut self.motion.percent,1..=10).suffix(" %").text(tr(lang,"Range","مدى الحركة")));
+                    ui.checkbox(&mut self.motion.paused,tr(lang,"Freeze preview","تثبيت المعاينة"));
                 }
-                if self.motion.active || self.motion.paused {
-                    ui.checkbox(&mut self.motion.paused,tr(lang,"Freeze canvas preview","تثبيت الحركة أثناء الرسم"));
-                }
-                ui.add(egui::TextEdit::singleline(&mut self.brush_library.query)
-                    .desired_width(ui.available_width()).hint_text(tr(lang,"Search brushes","بحث عن فرشة")));
-                egui::Frame::none().fill(egui::Color32::from_rgb(25,27,33)).rounding(9.0)
-                    .inner_margin(6.0).show(ui,|ui|{
-                    ui.visuals_mut().override_text_color=Some(egui::Color32::from_rgb(226,230,240));
-                    ui.visuals_mut().selection.bg_fill=egui::Color32::from_rgb(32,86,146);
-                    ui.horizontal_top(|ui|{
-                        ui.vertical(|ui|{
-                            ui.set_width(75.0);
-                            ui.spacing_mut().button_padding=egui::vec2(5.0,7.0);
-                            for (idx,(en,ar)) in [("All","الكل"),("Inking","حبر"),("Sketch","اسكتش"),
-                                ("Painting","تلوين"),("Texture","خامات"),("Imported","مستوردة")].iter().enumerate() {
-                                ui.selectable_value(&mut self.brush_library.category,idx,tr(lang,en,ar));
-                            }
-                        });
-                        let width=ui.available_width().max(106.0);
-                        ui.vertical(|ui|{
-                        ui.set_width(width);
-                        egui::ScrollArea::vertical().id_salt(("brushes",self.brush_library.category,&self.brush_library.query))
-                            .max_height(236.0).auto_shrink([false,false]).show(ui,|ui|{
-                        let mut found=false;
-                        if self.brush_library.matches(Some(KritaBrushPreset::GPenInk),"Wiggle animated","متحركة متحرّكة"){
-                            found=true;
-                            if self.motion.swatch(ui,&tr(lang,"Wiggle","متحرّكة")).clicked(){
-                                self.activate_wiggle();
-                                self.play_sfx(SfxType::UiClick);
-                            }
-                        }
-                        for (preset,en,ar) in KritaBrushPreset::MENU {
-                            if !self.brush_library.matches(Some(preset),en,ar) {continue;}
-                            found=true;
-                        let short_name = tr(lang, en, ar);
-                        let is_sel = !self.motion.active && self.active_custom_brush.is_none() && self.active_krita_brush == preset;
-                        let resp=self.brush_library.swatch(ui,&short_name,preset,None,is_sel,false);
-                        if resp.on_hover_text(fix_ar(preset.label())).clicked() {
-                            self.motion.active=false;
-                            self.active_custom_brush = None;
-                            self.active_krita_brush = preset;
-                            self.brush_opacity = preset.default_opacity();
-                            self.play_sfx(SfxType::UiClick);
-                        }
-                    }
-
-                    for meta in &self.custom_brushes {
-                        if !self.brush_library.matches(None,&meta.name,&meta.name) {continue;}
-                        found=true;
-                        let disabled=!meta.disabled_reason.is_empty();
-                        let bulk_selected=self.custom_brush_delete_selection.iter()
-                            .any(|id|id==&meta.id);
-                        let is_sel=!disabled && !self.custom_brush_multi_delete_mode
-                            && self.active_custom_brush.as_deref()==Some(meta.id.as_str());
-                        let label=if bulk_selected {format!("✓ {}",fix_ar(&meta.name))} else {fix_ar(&meta.name)};
-                        let resp=self.brush_library.swatch(ui,&label,KritaBrushPreset::GPenInk,
-                            Some(&meta.id),is_sel || bulk_selected,disabled);
-                        let hover=if disabled {
-                            format!("{}\n{}\n{}",meta.name,meta.source_format,meta.disabled_reason)
-                        } else {
-                            format!("{}\n{}",meta.name,meta.source_format)
-                        };
-                        if resp.clone().on_hover_text(hover).clicked() {
-                            if self.custom_brush_multi_delete_mode {
-                                if let Some(pos)=self.custom_brush_delete_selection.iter()
-                                    .position(|id|id==&meta.id) {
-                                    self.custom_brush_delete_selection.remove(pos);
-                                } else {
-                                    self.custom_brush_delete_selection.push(meta.id.clone());
-                                }
-                            } else if disabled {
-                                self.brush_import_message=meta.disabled_reason.clone();
-                            } else {
-                                self.motion.active=false;
-                                self.active_custom_brush=Some(meta.id.clone());
-                                self.active_krita_brush=KritaBrushPreset::GPenInk;
-                                self.brush_size=meta.default_size.clamp(1.0,120.0);
-                                self.brush_opacity=meta.opacity;
-                                self.play_sfx(SfxType::UiClick);
-                            }
-                        }
-                        resp.context_menu(|ui| {
-                            ui.strong(&meta.name);
-                            ui.small(&meta.source_format);
-                            if disabled {
-                                ui.colored_label(egui::Color32::from_rgb(255,120,110),
-                                    &meta.disabled_reason);
-                            }
-                            if ui.button(tr(lang,"Delete brush","حذف الفرشة")).clicked() {
-                                delete_custom_brush=Some(meta.id.clone());
-                                ui.close_menu();
-                            }
-                            if ui.button(tr(lang,
-                                "Select multiple to delete","تحديد حذف متعدد")).clicked() {
-                                self.custom_brush_multi_delete_mode=true;
-                                if !self.custom_brush_delete_selection.iter()
-                                    .any(|id|id==&meta.id) {
-                                    self.custom_brush_delete_selection.push(meta.id.clone());
-                                }
-                                ui.close_menu();
-                            }
-                        });
-                    }
-                        if !found {
-                            ui.label(tr(lang,"No matching brushes","مفيش فرش مطابقة"));
-                            if ui.button(tr(lang,"Show all","عرض الكل")).clicked(){
-                                self.brush_library.query.clear();
-                                self.brush_library.category=0;
-                            }
-                        }
-                        });
-                        });
-                    });
-                });
-
-                if self.custom_brush_multi_delete_mode {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(format!("{} {}",
-                            tr(lang,"Selected:","المحدد:"),
-                            self.custom_brush_delete_selection.len()));
-                        if ui.add_enabled(!self.custom_brush_delete_selection.is_empty(),
-                            egui::Button::new(tr(lang,
-                                "Delete selected","حذف المحدد"))).clicked() {
-                            delete_selected_custom_brushes=true;
-                        }
-                        if ui.button(tr(lang,"Cancel selection","إلغاء التحديد")).clicked() {
-                            self.custom_brush_multi_delete_mode=false;
-                            self.custom_brush_delete_selection.clear();
-                        }
-                    });
-                }
-
-                if let Some(id)=delete_custom_brush {
-                    custom_brush::delete_brush(&id);
-                    self.custom_brushes.retain(|b|b.id!=id);
-                    if self.active_custom_brush.as_deref()==Some(id.as_str()) {
-                        self.motion.active=false;
-                        self.active_custom_brush=None;
-                        self.active_krita_brush=KritaBrushPreset::GPenInk;
-                        self.brush_opacity=KritaBrushPreset::GPenInk.default_opacity();
-                    }
-                    if let Err(err)=custom_brush::save_library(&self.custom_brushes) {
-                        self.brush_import_message=err;
-                    }
-                }
-
-                if delete_selected_custom_brushes {
-                    let selected=self.custom_brush_delete_selection.clone();
-                    for id in &selected { custom_brush::delete_brush(id); }
-                    self.custom_brushes.retain(|b|!selected.iter().any(|id|id==&b.id));
-                    if self.active_custom_brush.as_ref()
-                        .is_some_and(|id|selected.iter().any(|selected_id|selected_id==id)) {
-                        self.motion.active=false;
-                        self.active_custom_brush=None;
-                        self.active_krita_brush=KritaBrushPreset::GPenInk;
-                        self.brush_opacity=KritaBrushPreset::GPenInk.default_opacity();
-                    }
-                    self.custom_brush_delete_selection.clear();
-                    self.custom_brush_multi_delete_mode=false;
-                    if let Err(err)=custom_brush::save_library(&self.custom_brushes) {
-                        self.brush_import_message=err;
-                    }
-                }
-
-                if add_brush_requested {
-                    if let Some(paths)=rfd::FileDialog::new()
-                        .add_filter("Brush files",custom_brush::accepted_extensions())
-                        .add_filter("All files",&["*"])
-                        .pick_files()
-                    {
-                        let mut imported=Vec::new();
-                        let mut failures=Vec::new();
-                        for path in &paths {
-                            match custom_brush::import_file(path) {
-                                Ok(mut drafts) if !drafts.is_empty()=>imported.append(&mut drafts),
-                                Ok(_)=>failures.push(format!(
-                                    "{}: {}",
-                                    path.file_name().and_then(|s|s.to_str()).unwrap_or("?"),
-                                    tr(lang,"no usable brushes found","ملقيناش فرش قابلة للاستخدام"))),
-                                Err(err)=>failures.push(format!(
-                                    "{}: {err}",
-                                    path.file_name().and_then(|s|s.to_str()).unwrap_or("?"))),
-                            }
-                        }
-
-                        if !imported.is_empty() {
-                            self.pending_brush_imports=imported;
-                            self.pending_brush_name=self.pending_brush_imports[0].suggested_name.clone();
-                            self.pending_brush_icon_path=None;
-                            self.brush_import_message=if failures.is_empty() {
-                                format!("{} {}",
-                                    tr(lang,"Imported brush candidates:","تم العثور على فرش:"),
-                                    self.pending_brush_imports.len())
-                            } else {
-                                format!("{} {} • {} {}",
-                                    tr(lang,"Imported brush candidates:","تم العثور على فرش:"),
-                                    self.pending_brush_imports.len(),
-                                    tr(lang,"Files skipped:","ملفات لم تُستورد:"),
-                                    failures.len())
-                            };
-                        } else if paths.len()==1 {
-                            let path=&paths[0];
-                            let err=failures.first().cloned().unwrap_or_else(||tr(lang,
-                                "Brush import failed","فشل استيراد الفرشة").to_owned());
-                            if let Some(required)=custom_brush::required_krita_resource(path) {
-                                let selected=rfd::FileDialog::new()
-                                    .set_title(tr(lang,
-                                        "Choose the required Krita brush tip",
-                                        "اختار ملف سن فرشة Krita المطلوب"))
-                                    .set_file_name(&required)
-                                    .add_filter("Krita brush tip",&["gih","gbr","png","jpg","jpeg","webp","bmp",
-                                        "tif","tiff","tga","gif","pbm","pgm","ppm","pnm","pam"])
-                                    .add_filter("All files",&["*"])
-                                    .pick_file();
-                                if let Some(resource)=selected {
-                                    match custom_brush::import_file_with_resource(path,&resource) {
-                                        Ok(drafts) if !drafts.is_empty()=>{
-                                            self.pending_brush_imports=drafts;
-                                            self.pending_brush_name=self.pending_brush_imports[0].suggested_name.clone();
-                                            self.pending_brush_icon_path=None;
-                                            self.brush_import_message=format!("{} {}",
-                                                tr(lang,"Loaded required resource:","تم تحميل ملف السن المطلوب:"),
-                                                required);
-                                        }
-                                        Ok(_)=>self.brush_import_message=tr(lang,
-                                            "The selected resource did not create a usable brush.",
-                                            "ملف السن المحدد لم ينتج فرشة قابلة للاستخدام.").to_owned(),
-                                        Err(resource_err)=>self.brush_import_message=format!(
-                                            "{}: {resource_err}",
-                                            tr(lang,"Brush resource failed","فشل ملف سن الفرشة")),
-                                    }
-                                } else {
-                                    self.brush_import_message=format!(
-                                        "{err}\n{}: {required}",
-                                        tr(lang,"Required file","الملف المطلوب"));
-                                }
-                            } else {
-                                self.brush_import_message=err;
-                            }
-                        } else {
-                            self.brush_import_message=format!(
-                                "{}\n{}",
-                                tr(lang,"No selected brush files could be imported.","تعذر استيراد ملفات الفرش المحددة."),
-                                failures.join("\n"));
-                        }
-                    }
-                }
-
-                if let Some(id)=self.active_custom_brush.as_deref() {
-                    if let Some(meta)=self.custom_brushes.iter().find(|b|b.id==id) {
-                        ui.small(format!("{} • {} • {:.0}px",meta.name,meta.source_format,meta.default_size));
-                        if !meta.disabled_reason.is_empty() {
-                            ui.colored_label(egui::Color32::from_rgb(255,120,110),
-                                &meta.disabled_reason);
-                        } else if !meta.compatibility_note.is_empty() {
-                            ui.small(egui::RichText::new(&meta.compatibility_note).weak());
-                        }
-                    }
-                }
-                if !self.brush_import_message.is_empty() {
-                    ui.small(egui::RichText::new(&self.brush_import_message).weak());
-                }
-
+                if !self.brush_import_message.is_empty(){ui.small(&self.brush_import_message);}
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(tr(lang, "Size:", "الحجم:"));
@@ -6280,7 +6323,7 @@ impl StickApp {
                 ui.add(egui::Slider::new(&mut self.brush_size, 1.0..=120.0).show_value(false));
                 ui.horizontal(|ui| {
                     ui.label(tr(lang, "Opacity:", "الشفافية:"));
-                    ui.add(egui::Slider::new(&mut self.brush_opacity, 0.05..=1.0));
+                    ui.add(egui::Slider::new(&mut self.brush_opacity, 0.0..=1.0));
                 });
                 ui.horizontal(|ui| {
                     ui.label(tr(lang, "Stabilizer:", "مثبت اليد:"));
@@ -6447,6 +6490,15 @@ impl StickApp {
 }
 
 impl eframe::App for StickApp {
+    fn on_exit(&mut self){
+        self.stop_playback();
+        self.leave_online_session();
+        self.export_progress.cancel.store(true,std::sync::atomic::Ordering::Release);
+        if let Some(worker)=self.export_worker.take(){let _=worker.join();}
+        if let Some(job)=self.recovery_job.take(){let _=job.recv();}
+        stop_sfx();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let lang = self.config.lang;
         self.poll_online_events(ctx);
@@ -6463,6 +6515,7 @@ impl eframe::App for StickApp {
         }
 
         self.periodic_recovery(ctx,now_time);
+        self.export_indicator(ctx,lang);
         if self.workspace_mode!=WorkspaceMode::InstallerSetup {
             self.handle_close(ctx,lang);
             if self.allow_close {return;}
@@ -6472,6 +6525,7 @@ impl eframe::App for StickApp {
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(75.0);
+                    ui.image((launcher_app_icon_texture(ctx).id(),egui::vec2(86.,86.)));
                     ui.heading(egui::RichText::new("Stick Studio Setup").size(34.0).color(egui::Color32::from_rgb(255, 215, 25)));
                     ui.add_space(12.0);
                     ui.label(egui::RichText::new(fix_ar("مرحباً بك في برنامج Stick! حدد مكان تسطيب البرنامج:")).size(20.0).color(egui::Color32::WHITE));
@@ -6525,61 +6579,23 @@ impl eframe::App for StickApp {
             self.play_sfx(SfxType::SystemUiDismiss);
         }
         if artist_intro_visible {
-            let (lvl, cxp, rxp) = self.user_profile.get_level_progress();
-            let rank = self.user_profile.get_hunter_rank();
-            let progress = (cxp as f32 / rxp.max(1) as f32).clamp(0.0,1.0);
-            let fx_rect = egui::Rect::from_center_size(
-                ctx.screen_rect().center() + egui::vec2(0.0,-18.0), egui::vec2(650.0,330.0));
+            let width=(ctx.screen_rect().width()-66.).clamp(224.,484.);
             egui::Window::new("ARTIST_SYSTEM_PROJECT_INTRO")
                 .title_bar(false).collapsible(false).resizable(false).movable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0,-18.0])
-                .min_width(620.0)
-                .frame(egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(5, 22, 43))
-                    .stroke(egui::Stroke::new(2.4, egui::Color32::from_rgb(46, 219, 255)))
-                    .rounding(8.0).inner_margin(24.0))
+                .anchor(egui::Align2::CENTER_CENTER, [0.,-12.])
+                .frame(artist_card::frame())
                 .show(ctx, |ui| {
-                    ui.set_min_width(600.0);
-                    ui.horizontal(|ui| {
-                        let (ir,_) = ui.allocate_exact_size(egui::vec2(44.0,44.0),egui::Sense::hover());
-                        draw_artist_system_icon(ui.painter(),ir);
-                        ui.heading(egui::RichText::new(tr(lang,
-                            "[ ARTIST SYSTEM ]", "[ نظام الفنان • ARTIST SYSTEM ]"))
-                            .size(24.0).color(egui::Color32::from_rgb(104,232,255)));
-                    });
+                    ui.set_width(width);
+                    self.artist_card(ui,lang);
+                    let (en,ar)=SYSTEM_MESSAGES[self.artist_intro_message_index%SYSTEM_MESSAGES.len()];
                     ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(egui::RichText::new(format!("LEVEL {}  •  {}-Rank",lvl,rank))
-                                .size(29.0).strong().color(egui::Color32::from_rgb(255,215,91)));
-                            ui.label(egui::RichText::new(tr(lang,"Create. Practice. Evolve.","ارسم. اتدرّب. اتطوّر."))
-                                .size(17.0).color(egui::Color32::WHITE));
-                            ui.add_space(12.0);
-                            ui.label(egui::RichText::new(&self.user_profile.username)
-                                .size(18.0).strong().color(egui::Color32::from_rgb(190,227,255)));
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if let Some(avatar)=&self.artist_avatar {
-                                ui.image((avatar.id(),egui::vec2(108.0,108.0)));
-                            } else {
-                                let (ar,_) = ui.allocate_exact_size(egui::vec2(108.0,108.0),egui::Sense::hover());
-                                ui.painter().circle_filled(ar.center(),52.0,egui::Color32::from_rgb(12,45,74));
-                                draw_artist_system_icon(ui.painter(),ar.shrink(24.0));
-                            }
-                        });
-                    });
-                    ui.add_space(14.0);
-                    ui.add(egui::ProgressBar::new(progress).desired_width(590.0)
-                        .text(format!("{} / {} XP",cxp,rxp)));
-                    let (system_en,system_ar)=SYSTEM_MESSAGES[
-                        self.artist_intro_message_index % SYSTEM_MESSAGES.len()
-                    ];
-                    ui.label(egui::RichText::new(format!(
-                        "SYSTEM WORD • {}", tr(lang,system_en,system_ar)
-                    )).size(15.0).strong().color(egui::Color32::from_rgb(226,236,247)));
+                    room_ui::paragraph(ui,lang,en,ar,egui::Color32::from_rgb(254,226,188));
+                    if ui.button(tr(lang,"Start drawing","ابدأ الرسم")).clicked() || ui.input(|i|i.key_pressed(egui::Key::Escape)){
+                        self.artist_intro_timer=0.;
+                        ctx.request_repaint();
+                    }
                 });
-            draw_artist_lightning_fx(ctx, fx_rect, now_time);
-            ctx.request_repaint_after(Duration::from_millis(16));
+            ctx.request_repaint_after(Duration::from_secs_f64((self.artist_intro_timer-now_time).clamp(0.,4.)));
         }
         if now_time < self.level_up_banner_timer {
             let (lvl, _, _) = self.user_profile.get_level_progress();
@@ -6658,7 +6674,7 @@ impl eframe::App for StickApp {
         let mut typing_in_textbox = ctx.wants_keyboard_input();
         let (
             now, ctrl_z, ctrl_y, ctrl_s, ctrl_shift_s, ctrl_c, ctrl_v, ctrl_k, del_pressed, f10_pressed,
-            space_down, ctrl_down, alt_down, zoom_in_nav, zoom_out_nav, pan_right_nav, pan_left_nav,
+            space_down, _ctrl_down, _alt_down, zoom_in_nav, zoom_out_nav, pan_right_nav, pan_left_nav,
             scroll_y, pointer_down, pointer_pressed, pointer_released, pointer_pos, primary_press_pos,
             sc_select, sc_lasso, sc_free_tr, sc_vec_sel, sc_vec_eraser, sc_sculpt, sc_puppet,
             sc_pen, sc_brush, sc_eraser, sc_eraser_partial,
@@ -6752,15 +6768,7 @@ impl eframe::App for StickApp {
             ctx.input(|i| self.stylus_tracker.update(&i.events, pointer_pos, pointer_down));
         let pressure_available = self.stylus_tracker.pressure_is_available();
         let drawing_pressure = if self.config.tablet_pressure_enabled && pressure_available {
-            if raw_drawing_pressure <= 0.001 {
-                0.0
-            } else {
-                let minimum = self.config.tablet_min_pressure.clamp(0.0, 0.35);
-                let sensitivity = self.config.tablet_pressure_sensitivity.clamp(0.25, 3.0);
-                raw_drawing_pressure.max(minimum)
-                    .powf(1.0 / sensitivity)
-                    .clamp(0.02, 1.0)
-            }
+            stylus::response(raw_drawing_pressure,self.config.tablet_min_pressure,self.config.tablet_pressure_sensitivity)
         } else {
             1.0
         };
@@ -6964,7 +6972,6 @@ impl eframe::App for StickApp {
         }
 
         if self.show_export_studio {
-            let task_st = self.export_task_state.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
             egui::Window::new(tr(lang, "Stick Export Studio", "استوديو التصدير الاحترافي")).collapsible(false).resizable(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.export_studio_tab, 0, tr(lang, "🎬 Video & GIF", "🎬 فيديو و GIF"));
@@ -6973,45 +6980,6 @@ impl eframe::App for StickApp {
                     ui.selectable_value(&mut self.export_studio_tab, 3, tr(lang, "🌐 Lottie Web", "🌐 ويب Lottie"));
                 });
                 ui.separator();
-                match task_st {
-                    ExportTaskState::Running(total) => {
-                        use std::sync::atomic::Ordering::Relaxed;
-                        let done=self.export_progress.frames.load(Relaxed).min(total);
-                        let fraction=done as f32/total.max(1) as f32;
-                        ui.label(tr(lang,"Encoding frames","تصدير الفريمات"));
-                        ui.add(egui::ProgressBar::new(fraction).text(format!("{done} / {total}    {:.0}%",fraction*100.)));
-                        if self.export_progress.cancel.load(Relaxed) {
-                            ui.label(tr(lang,"Cancelling…","جاري الإلغاء…"));
-                        } else if done>=total {
-                            ui.label(tr(lang,"Finishing file…","جاري حفظ الملف…"));
-                        } else if ui.button(tr(lang,"Cancel export","إلغاء التصدير")).clicked(){
-                            self.export_progress.cancel.store(true,Relaxed);
-                        }
-                        ctx.request_repaint_after(Duration::from_millis(100));
-                    }
-                    ExportTaskState::Done(msg, output_path) => {
-                        ui.colored_label(egui::Color32::GREEN, fix_ar(&msg));
-                        ui.horizontal(|ui| {
-                            if ui.button(tr(lang, "Done", "تم")).clicked() {
-                                *self.export_task_state.lock().unwrap_or_else(|poison| poison.into_inner()) = ExportTaskState::Idle;
-                                self.show_export_studio = false;
-                            }
-                            if ui
-                                .add(egui::Button::new("📁").min_size(egui::vec2(32.0, 24.0)))
-                                .on_hover_text(tr(lang, "Open export folder", "فتح مجلد التصدير"))
-                                .clicked()
-                            {
-                                if let Err(err) = open_export_folder(&output_path) {
-                                    self.status_message = err;
-                                }
-                            }
-                        });
-                    }
-                    ExportTaskState::Failed(err) => {
-                        ui.colored_label(egui::Color32::LIGHT_RED, fix_ar(&err));
-                        if ui.button(tr(lang, "Close", "إغلاق")).clicked() { *self.export_task_state.lock().unwrap_or_else(|poison| poison.into_inner()) = ExportTaskState::Idle; self.show_export_studio = false; }
-                    }
-                    ExportTaskState::Idle => {
                         if self.export_studio_tab == 0 {
                             for fmt in [VideoExportFormat::GifInstant, VideoExportFormat::Mp4, VideoExportFormat::Mov, VideoExportFormat::Avi, VideoExportFormat::Mkv, VideoExportFormat::Webm] {
                                 ui.radio_value(&mut self.selected_export_format, fmt, fix_ar(fmt.label()));
@@ -7029,7 +6997,7 @@ impl eframe::App for StickApp {
                                     let ext = self.selected_export_format.ext();
                                     if let Some(mut p) = rfd::FileDialog::new().add_filter("Anim", &[ext]).set_file_name(&format!("Stick.{}", ext)).save_file() {
                                         if p.extension().is_none() { p.set_extension(ext); }
-                                        self.start_background_video_export(p, ctx.clone());
+                                        self.start_export(p,ctx.clone(),exporter::Job::Video(self.selected_export_format));
                                     }
                                 }
                                 if ui.button(tr(lang, "Cancel", "إلغاء")).clicked() { self.show_export_studio = false; }
@@ -7043,27 +7011,16 @@ impl eframe::App for StickApp {
                                     let ext = self.selected_image_format.ext();
                                     if let Some(mut p) = rfd::FileDialog::new().add_filter("Img", &[ext]).set_file_name(&format!("Stick.{}", ext)).save_file() {
                                         if p.extension().is_none() { p.set_extension(ext); }
-                                        let result = exporter::export_single_image_format(&self.project, self.current_frame, &p, self.selected_image_format, self.project.background_color);
-                                        if result.is_ok() { self.play_sfx(SfxType::ExportSuccess); }
-                                        *self.export_task_state.lock().unwrap_or_else(|poison| poison.into_inner()) =
-                                            match result {
-                                                Ok(()) => ExportTaskState::Done("تم حفظ الصورة!".to_string(), p.clone()),
-                                                Err(err) => ExportTaskState::Failed(err),
-                                            };
+                                    self.start_export(p,ctx.clone(),exporter::Job::Image(self.selected_image_format,self.current_frame));
                                     }
                                 }
                                 if ui.button(tr(lang, "Close", "إغلاق")).clicked() { self.show_export_studio = false; }
                             });
                         } else if self.export_studio_tab == 2 {
                             if ui.button(tr(lang, "🎮 Export Sprite Sheet...", "🎮 تصدير Sprite Sheet...")).clicked() {
-                                self.project.total_frames = self.timeline_length;
                                 if let Some(mut p) = rfd::FileDialog::new().add_filter("PNG", &["png"]).set_file_name("SpriteSheet.png").save_file() {
                                     if p.extension().is_none() { p.set_extension("png"); }
-                                    *self.export_task_state.lock().unwrap_or_else(|poison| poison.into_inner()) =
-                                        match exporter::export_sprite_sheet(&self.project, &p) {
-                                            Ok(_) => ExportTaskState::Done("تم تصدير Sprite Sheet!".to_string(), p.clone()),
-                                            Err(err) => ExportTaskState::Failed(err),
-                                        };
+                                    self.start_export(p,ctx.clone(),exporter::Job::Sheet);
                                 }
                             }
                             if ui.button(tr(lang, "Close", "إغلاق")).clicked() { self.show_export_studio = false; }
@@ -7071,20 +7028,13 @@ impl eframe::App for StickApp {
                             ui.small(tr(lang, "Basic first-frame vector export only; animation, media and full brush appearance are not supported.",
                                 "تصدير فيكتور مبسط للفريم الأول فقط؛ الحركة والوسائط ومظهر الفرش الكامل غير مدعومين."));
                             if ui.button(tr(lang, "🌐 Export Lottie JSON...", "🌐 تصدير Lottie JSON...")).clicked() {
-                                self.project.total_frames = self.timeline_length;
                                 if let Some(mut p) = rfd::FileDialog::new().add_filter("JSON", &["json"]).set_file_name("Lottie.json").save_file() {
                                     if p.extension().is_none() { p.set_extension("json"); }
-                                    *self.export_task_state.lock().unwrap_or_else(|poison| poison.into_inner()) =
-                                        match exporter::export_lottie_json(&self.project, &p) {
-                                            Ok(()) => ExportTaskState::Done("تم تصدير Lottie JSON!".to_string(), p.clone()),
-                                            Err(err) => ExportTaskState::Failed(err),
-                                        };
+                                    self.start_export(p,ctx.clone(),exporter::Job::Lottie);
                                 }
                             }
                             if ui.button(tr(lang, "Close", "إغلاق")).clicked() { self.show_export_studio = false; }
                         }
-                    }
-                }
             });
         }
 
@@ -7304,42 +7254,9 @@ impl eframe::App for StickApp {
                         });
                     }
                     1 => {
-                        let (lvl, cxp, rxp) = self.user_profile.get_level_progress();
-                        let rank = self.user_profile.get_hunter_rank();
-                        egui::Frame::none()
-                            .fill(egui::Color32::from_rgb(7, 24, 45))
-                            .stroke(egui::Stroke::new(2.0, egui::Color32::from_rgb(43, 216, 255)))
-                            .rounding(8.0)
-                            .inner_margin(18.0)
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(36.0,36.0), egui::Sense::hover());
-                                    draw_artist_system_icon(ui.painter(), icon_rect);
-                                    ui.label(egui::RichText::new(tr(lang, "[ ARTIST SYSTEM ]", "[ نظام الفنان • ARTIST SYSTEM ]"))
-                                        .size(18.0).strong().color(egui::Color32::from_rgb(91, 225, 255)));
-                                });
+                        artist_card::frame().show(ui,|ui|{
+                                self.artist_card(ui,lang);
                                 ui.separator();
-                                ui.horizontal(|ui| {
-                                    if let Some(avatar) = &self.artist_avatar {
-                                        ui.image((avatar.id(), egui::vec2(84.0, 84.0)));
-                                    } else {
-                                        let (rect, _) = ui.allocate_exact_size(egui::vec2(84.0,84.0), egui::Sense::hover());
-                                        ui.painter().circle_filled(rect.center(), 41.0,
-                                            egui::Color32::from_rgb(12, 45, 74));
-                                        draw_artist_system_icon(ui.painter(), rect.shrink(15.0));
-                                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "",
-                                            egui::FontId::proportional(37.0), egui::Color32::from_rgb(139, 204, 255));
-                                    }
-                                    ui.vertical(|ui| {
-                                        ui.label(egui::RichText::new(tr(lang, "ARTIST PROFILE", "ملف الفنان"))
-                                            .color(egui::Color32::from_rgb(119, 210, 255)).size(12.0));
-                                        ui.label(egui::RichText::new(format!("LEVEL {}  •  {}-Rank", lvl, rank))
-                                            .color(egui::Color32::from_rgb(255, 218, 102)).size(20.0).strong());
-                                        ui.label(egui::RichText::new(tr(lang, "Create. Practice. Evolve.", "ارسم. اتدرّب. اتطوّر."))
-                                            .color(egui::Color32::LIGHT_GRAY));
-                                    });
-                                });
-                                ui.add_space(10.0);
                                 ui.label(tr(lang, "Artist name", "اسم الفنان"));
                                 if ui.add(egui::TextEdit::singleline(&mut self.user_profile.username)
                                     .desired_width(f32::INFINITY).char_limit(48)).changed() {
@@ -7384,10 +7301,6 @@ impl eframe::App for StickApp {
                                     }
                                 });
                                 ui.add_space(12.0);
-                                ui.add(egui::ProgressBar::new((cxp as f32 / rxp.max(1) as f32)
-                                    .clamp(0.0, 1.0)).text(format!("{} / {} XP", cxp, rxp)));
-                                ui.label(tr(lang, "Every masterpiece begins with one frame.",
-                                    "كل لوحة عظيمة بتبدأ بخط واحد."));
                             });
                     }
                     2 => {
@@ -8234,6 +8147,8 @@ impl eframe::App for StickApp {
                     if studio_ui::control(ui,studio_ui::Icon::Redo,"",studio_ui::SKY,!self.redo_stack.is_empty(),false)
                         .on_hover_text(tr(lang,"Redo (Ctrl+Y)","إعادة (Ctrl+Y)")).clicked(){self.redo();}
 
+                    self.brush_dropdown(ui,lang);
+                    ui.separator();
                     ui.menu_button(egui::RichText::new(tr(lang,"Menu","القائمة")).strong(),|ui|{
                         ui.set_min_width(285.0);
                         ui.strong(tr(lang,"Stick commands","أوامر Stick"));
@@ -8296,7 +8211,7 @@ impl eframe::App for StickApp {
                                 if ui.button(tr(lang,"Audio...","صوت...")).clicked(){self.import_audio_dialog();ui.close_menu();}
                             }
                         });
-                        if ui.button(tr(lang,"Export Studio","استوديو التصدير")).clicked(){self.show_export_studio=true;ui.close_menu();}
+                        if ui.add_enabled(!self.export_running(),egui::Button::new(tr(lang,"Export Studio","استوديو التصدير"))).clicked(){self.show_export_studio=true;ui.close_menu();}
                         ui.separator();
                         if ui.button(tr(lang,"Keyboard shortcuts (F1)","الاختصارات (F1)")).clicked(){self.show_shortcuts_dialog=true;ui.close_menu();}
                         if ui.button(tr(lang,"Settings","الإعدادات")).clicked(){self.show_settings_dialog=true;ui.close_menu();}
@@ -8616,7 +8531,7 @@ impl eframe::App for StickApp {
             ui.horizontal(|ui| {
                 if ui.small_button(tr(lang, "+ New Layer", "+ لير جديد")).clicked() {
                     self.save_undo_state();
-                    let mut kf = HashMap::new();
+                    let mut kf = std::collections::BTreeMap::new();
                     kf.insert(1, Default::default());
                     self.advanced_selected_cels.clear();
                     self.project.layers.insert(0, Layer { name: format!("Layer_{}", self.project.layers.len() + 1), visible: true, locked: false, is_guide: false, is_pose_rig: false, background: None, is_reference: false, xp_first_paint_rewarded: false, opacity: 1.0, effect: LayerEffectPreset::None, keyframes: kf });
@@ -9310,7 +9225,7 @@ impl eframe::App for StickApp {
                     let (prev, next) = self.project.layers.get(self.active_layer_idx)
                         .filter(|l| !l.is_perspective_guide())
                         .map(|l| timeline_navigation::neighbors(
-                            l.keyframes.keys().copied(), self.current_frame, self.timeline_length))
+                            &l.keyframes, self.current_frame, self.timeline_length))
                         .unwrap_or_default();
                     ui.horizontal(|ui| {
                         if control(ui,Icon::PreviousKey,"",LILAC,prev.is_some(),false)
@@ -9596,9 +9511,7 @@ impl eframe::App for StickApp {
                             let (first_frame,last_frame)=timeline_visible_frame_range(
                                 ui.clip_rect(),frame_origin_x,cell_w,cols);
                             ui.allocate_space(egui::vec2(first_frame as f32*cell_w,row_h));
-                            let mut exposure = layer.keyframes.iter()
-                                .filter(|(frame,_)| **frame<=first_frame)
-                                .max_by_key(|(frame,_)| **frame)
+                            let mut exposure = layer.keyframes.range(..=first_frame).next_back()
                                 .map(|(_,data)|data);
                             for f in first_frame+1..=last_frame {
                                 let is_b = f > self.timeline_length;
@@ -11030,6 +10943,9 @@ impl eframe::App for StickApp {
                 let stabilization = (if pressure_available { strength } else { strength * 0.45 })
                     .clamp(0.0, if vector { 0.70 } else { 0.75 });
                 let pressure = if vector { 1.0 } else { drawing_pressure };
+                let forces=if !vector && self.config.tablet_pressure_enabled {
+                    ctx.input(|i|stylus::ContactForces::read(&i.events))
+                }else{Default::default()};
                 let mut captured = continued_contact;
                 let mut previous = self.last_pointer_pos.map(to_stage);
                 for contact in contacts {
@@ -11038,11 +10954,14 @@ impl eframe::App for StickApp {
                         previous = None;
                         self.stabilized_cursor = None;
                     }
-                    if enabled && captured && pressure > 0.001 {
+                    if enabled && captured {
                         for &pos in &contact.samples {
                             if on_canvas(pos) {
                                 let point = to_stage(pos);
-                                self.append_freehand_sample(point, previous, pressure, stabilization);
+                                let sample=forces.at(pos).map_or(pressure,|raw|stylus::response(raw,
+                                    self.config.tablet_min_pressure,self.config.tablet_pressure_sensitivity));
+                                if sample<=0.001{continue;}
+                                self.append_freehand_sample(point, previous, sample, stabilization);
                                 previous = Some(point);
                             }
                         }
@@ -11780,8 +11699,7 @@ impl eframe::App for StickApp {
                     let l_op = layer.opacity.clamp(0.0, 1.0);
                     if l_op == 0.0 { continue; }
                     let fd = self.project.layer_frame_view(layer, self.current_frame);
-                    let live=!self.is_playing && !self.motion.paused;
-                    let motion_time=if live {now_time} else {wiggle::frame_time(self.current_frame,self.project.fps)};
+                    let motion_time=wiggle::frame_time(self.current_frame,self.project.fps);
                     // Export applies layer opacity once after painting its artwork.
                     // Match that group-opacity behavior on the canvas too.
                     let mut group_preview = false;
@@ -11874,8 +11792,7 @@ impl eframe::App for StickApp {
                     }
                     if !group_preview {
                     for s in &fd.strokes {
-                        let animated=wiggle::at(s,motion_time);
-                        if animated.is_some() && live {ctx.request_repaint_after(Duration::from_millis(33));}
+                        let animated=if self.is_playing {wiggle::at(s,motion_time)}else{None};
                         let s=animated.as_ref().unwrap_or(s);
                         if layer.effect==LayerEffectPreset::None {
                             if animated.is_some() { draw_stroke_pro(&painter,s,None,l_op,scale,0.0,0.0,&to_screen); }
@@ -11916,9 +11833,8 @@ impl eframe::App for StickApp {
                                 to_screen(egui::pos2(x,y))
                             };
                             for stroke in self.project.evaluate_symbol_strokes(symbol,self.current_frame) {
-                                let animated=wiggle::at(stroke,motion_time);
-                                if animated.is_some() && live {ctx.request_repaint_after(Duration::from_millis(33));}
-                                let stroke=animated.as_ref().unwrap_or(stroke);
+                                let animated=if self.is_playing {wiggle::at(stroke,motion_time)}else{None};
+                                        let stroke=animated.as_ref().unwrap_or(stroke);
                                 if layer.effect==LayerEffectPreset::None {
                                     if animated.is_some() { draw_stroke_pro(&painter,stroke,None,l_op,scale*instance_scale,
                                         0.0,0.0,&symbol_to_screen); }
@@ -12093,7 +12009,23 @@ impl eframe::App for StickApp {
                     }
                 }
             }
+            if let Some(session)=&mut self.online_session {
+                let shape=self.shape_drag_start.zip(self.shape_drag_current).map(|(p,q)|{
+                    let mut s=build_geometric_stroke(self.selected_shape_kind,p,q,self.brush_color,self.shape_outline_size);
+                    s.opacity=self.shape_opacity;
+                    s
+                });
+                let live=self.current_stroke.as_ref().or(shape.as_ref())
+                    .filter(|_|self.pixel_selection.is_none() && self.editing_symbol_name.is_none());
+                session.update_ink(self.active_layer_idx,self.current_frame,live);
+                for (preview,_) in session.sketches.values(){
+                    preview.paint(&self.project,self.current_frame,&painter,scale,&to_screen);
+                }
+            }
             if let Some(stroke) = &self.current_stroke {
+                let moving=if self.motion.paused {None}else{wiggle::at(stroke,now_time)};
+                if moving.is_some(){ctx.request_repaint_after(Duration::from_millis(40));}
+                let stroke=moving.as_ref().unwrap_or(stroke);
                 for (slot,preview) in self.symmetry_strokes(stroke.clone()).into_iter().enumerate() {
                     if let Some(mask)=self.pixel_selection.as_ref() {
                         raster_patch::preview_clipped(&painter,&preview,self.project.width,self.project.height,mask,slot,&to_screen);
@@ -12640,7 +12572,7 @@ mod tool_discovery_tests {
 
     #[test]
     fn imported_video_layer_moves_as_one_timeline_clip() {
-        let mut keyframes=HashMap::new();
+        let mut keyframes=std::collections::BTreeMap::new();
         for frame in 5..=8 {
             let mut data=FrameData::default();
             data.media_items.push(MediaItem {
@@ -12666,7 +12598,7 @@ mod tool_discovery_tests {
             width:100.0,height:100.0,rotation_deg:0.0,flip_h:false,flip_v:false,
         });
         let mut layer=Layer{name:"Image".into(),visible:true,locked:false,is_guide:false,is_pose_rig: false, background: None,is_reference:false,
-            xp_first_paint_rewarded:false,opacity:1.0,effect:LayerEffectPreset::None,keyframes:HashMap::from([(3,data)])};
+            xp_first_paint_rewarded:false,opacity:1.0,effect:LayerEffectPreset::None,keyframes:std::collections::BTreeMap::from([(3,data)])};
         assert_eq!(StickApp::image_layer_range(&layer,30),Some((3,30)));
         assert!(StickApp::set_image_layer_end(&mut layer,12,30));
         assert_eq!(StickApp::image_layer_range(&layer,30),Some((3,12)));
@@ -12678,7 +12610,7 @@ mod tool_discovery_tests {
     fn cut_frame_copies_visible_pose_and_leaves_blank_key() {
         let mut app=StickApp::new(&egui::Context::default());
         app.config.sound_effects_enabled=false;
-        app.project.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(Stroke {
+        app.project.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(Stroke { ink_id: 0,
             points:vec![StrokePoint{x:10.,y:20.,pressure:1.}],
             color:[1,2,3,255],fill_color:None,base_width:5.,is_vector:false,
             brush_preset:KritaBrushPreset::GPenInk,opacity:1.0,
@@ -12699,7 +12631,7 @@ mod tool_discovery_tests {
             width:100.,height:100.,rotation_deg:0.,flip_h:false,flip_v:false});
         let mut layer=Layer{name:"Still".into(),visible:true,locked:false,is_guide:false,is_pose_rig: false, background: None,is_reference:false,
             xp_first_paint_rewarded:false,opacity:1.0,effect:LayerEffectPreset::None,
-            keyframes:HashMap::from([(3,data)])};
+            keyframes:std::collections::BTreeMap::from([(3,data)])};
         assert!(StickApp::set_image_layer_end(&mut layer,12,30));
         assert!(StickApp::set_image_layer_start(&mut layer,6,30));
         assert_eq!(StickApp::image_layer_range(&layer,30),Some((6,12)));
@@ -12717,7 +12649,7 @@ mod tool_discovery_tests {
             width:100.,height:100.,rotation_deg:0.,flip_h:false,flip_v:false});
         let mut layer=Layer{name:"Still".into(),visible:true,locked:false,is_guide:false,is_pose_rig: false, background: None,is_reference:false,
             xp_first_paint_rewarded:false,opacity:1.0,effect:LayerEffectPreset::None,
-            keyframes:HashMap::from([(3,data)])};
+            keyframes:std::collections::BTreeMap::from([(3,data)])};
         assert!(StickApp::set_image_layer_end(&mut layer,30,30));
         assert!(layer.keyframes.get(&31).is_some_and(|f|f.media_items.is_empty()));
         assert_eq!(StickApp::image_layer_range(&layer,50),Some((3,30)));

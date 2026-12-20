@@ -1,35 +1,39 @@
-# Stick 4.4.1 — Playback, recovery and video sound
+# Stick 4.5.0
 
 ## العربية (المصري)
 
 ### إيه الجديد؟
 
-- تصدير الفيديو بقى يشمل صوت التايم لاين تلقائيًا مع توقيت كل مسار ومستوى صوته والكتم. تقدر تلغي الصوت من شاشة التصدير. صيغة GIF بتفضل من غير صوت.
-- تابع عدد الفريمات ونسبة التصدير، أو الغِ العملية من نفس النافذة. الملف السابق بيفضل موجود لحد ما التصدير الجديد يكتمل.
-- افتح «استرجاع مشروع» من الرئيسية أو ارجع لشغلك اللي لسه ما اتحفظش. الاسترجاع بيفتح نسخة مستقلة تقدر تحفظها باسم جديد.
-- احفظ شغلك واختار «تحديث البرنامج» من الرئيسية أو من المحرّر.
+- من «أونلاين» افتح «الغرف الموجودة» وابحث بالاسم أو رقم الغرفة. تقدر تختار صورة. سيب كلمة السر فاضية للدخول المفتوح، أو اكتب ٤ حروف أو أرقام على الأقل.
+- لو عايز الناس تلاقي غرفة الإنترنت، فعّل ظهورها في القائمة العامة. الاسم والصورة والدعوة وحالة الغرفة هتتبعت لخوادم نوستر عامة. لو عايزها خاصة، سيب الاختيار مقفول وابعت الدعوة بنفسك.
+- شوف الخط وهو بيترسم في نفس الفريم. المعاينة خفيفة، وتفاصيل الفرشة النهائية بتظهر لما الرسام يرفع إيده.
+- اضغط اسم الفرشة فوق عشان تبحث أو تستورد فرش وتجرّب الحجم والشفافية. جرّب الحبر المخملي والضباب الناعم والتظليل الناعم.
+- تقدر تكمّل رسم أثناء تصدير الصور والفيديو وملفات الحركة. هتلاقي النسبة وزر الإلغاء تحت على اليمين.
+- أيقونة وألوان جديدة، وبطاقة الفنان بتعرض تقدّمك ووقت الرسم. زر «حذف» في الرئيسية بيتخلّص من التعديلات غير المحفوظة بعد التأكيد.
+- لازم كل المشاركين يعملوا تحديث لنفس إصدار بروتوكول الغرف ٧ قبل الدخول.
 
 ### المشاكل اللي اتصلحت
 
-- إشعار الحفظ قبل الخروج بيظهر كمان من الرئيسية وشاشة الغرف. قبل فتح مشروع تاني بنحفظ نسخة استرجاع لو عندك تعديلات، ولو الحفظ فشل المشروع الحالي بيفضل مفتوح.
-- ضغط وكتابة النسخ الدورية بيتمّوا في الخلفية. كل نسخة لها اسم مختلف، والتنظيف بيحتفظ بآخر ١٠ نسخ تلقائية جديدة وبيسيب الملفات اليدوية والنسخ القديمة.
-- التشغيل بيتابع الوقت الفعلي مع تأخر الواجهة. بداية التكرار والتنقل بين الفريمات متوافقين مع معاينة الصوت.
-- طبقة المنظور ما بتعطّلش تقصير مشروع بطبقة رسم واحدة. حذف زمن مسار صوت قصير بالكامل بيشيله من التايم لاين.
-- قلّلنا شغل المزامنة في الرسومات الكبيرة ومنعنا فتح مشروع مختلف أثناء الاتصال بالغرفة. غادر الغرفة قبل تبديل المشروع أو تثبيت التحديث.
+- تقدر تتراجع عن أكتر من خط وتعيده من غير ما تمسح خطوط زمايلك. تغيير ترتيب الطبقات أو إعادة مزامنة المشروع ممكن يصفّر السجل لحماية الرسمة.
+- الفرشة المتحرّكة بتتحرّك أثناء الاستخدام وتشغيل المشهد والتصدير. المعاينة بتقف وقت الخمول.
+- تعديل خط عرض المقاس مع Ctrl وعجلة الماوس، وتحسين استجابة ضغط القلم والتنقل بين الفريمات.
+- نسخ الاسترجاع التلقائية بتفضل ١٠ ساعات. البرنامج بينضّف النسخ المنتهية أثناء التشغيل وعند الفتح. احفظ شغلك المهم كمشروع مستقل.
 
 ## English (US)
 
 ### What's new
 
-- Video export includes timeline sound by default and honors clip timing, gain and mute. Disable audio in the export window for silent video. GIF remains silent.
-- Track encoding progress by frame or cancel. Video and GIF exports replace the previous file only after successful completion.
-- Recover a separate project copy or resume unsaved work directly from Home.
-- Save your project and use Check for updates from Home or the editor.
+- Search Available rooms by name or ID. Add a picture, leave a room open or set a password of at least four characters.
+- Internet listings are opt-in. Public Nostr relays receive the title, picture, invite and occupancy. Leave listing off for private invitations.
+- Follow live ink on the same frame. The exact brush appearance replaces the lightweight preview on release.
+- Open the brush name in the toolbar for import, search, size and opacity previews. Try Velvet Ink, Mist and Soft Shade.
+- Keep drawing during exports. Check progress or cancel in the lower right. All formats use a snapshot of the project.
+- New app icon, warm studio colors, artist statistics and a confirmed Discard action for unsaved edits.
+- Use Check for updates on every participating device. Rooms now require protocol 7.
 
 ### Bugs fixed
 
-- Closing Home or the room lobby now prompts for unsaved edits. Switching projects first preserves a recovery copy. Failed backups leave the current work open.
-- Periodic saves compress and write in the background. Snapshots have unique filenames. Cleanup retains ten new automatic copies and preserves manual files and older recovery formats.
-- Preview timing follows elapsed time at uneven display rates. Seeking stops audio and playback starts inside the selected loop.
-- A perspective guide no longer prevents shortening a single drawing track. Deleting a frame of time removes sound clips fully covered by that frame.
-- Large collaborative edits need fewer comparisons. Leave your room before switching projects or installing an update.
+- Undo and redo successive strokes while other artists draw. Incompatible structural edits and full resyncs can still reset history.
+- Wiggle preview stops when idle. Playback and export retain motion.
+- Improved tablet samples, Ctrl-wheel labels, keyframe lookup and sound effects.
+- Automatic recovery copies expire after ten hours. Stick clears expired copies while running and on the next launch. Save important work separately.

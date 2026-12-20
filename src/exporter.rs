@@ -544,15 +544,58 @@ fn pixmap_to_rgba_image(pixmap: &Pixmap) -> RgbaImage {
     RgbaImage::from_raw(w, h, raw_rgba).unwrap_or_else(|| RgbaImage::new(w, h))
 }
 
-pub fn export_single_image_format(
+#[derive(Clone,Copy)]
+pub enum Job {
+    Video(VideoExportFormat),
+    Image(ImageExportFormat,usize),
+    Sheet,
+    Lottie,
+}
+
+impl Job {
+    pub fn units(self,p:&AniProject)->usize {
+        match self{
+            Self::Video(_)=>p.total_frames.max(1),
+            Self::Sheet=>p.total_frames.max(1)+1,
+            Self::Image(..)=>2,
+            Self::Lottie=>p.layers.len()+1,
+        }
+    }
+    pub fn ext(self)->&'static str {
+        match self{
+            Self::Video(f)=>f.ext(),
+            Self::Image(f,_)=>f.ext(),
+            Self::Sheet=>"png",
+            Self::Lottie=>"json",
+        }
+    }
+    pub fn run(self,p:&AniProject,path:&Path,progress:&ExportProgress)->Result<(),String>{
+        crate::persistence::validate_project_bounds(p)?;
+        if let Self::Video(f)=self{return export_video_multi_format(p,path,f,p.background_color,progress);}
+        staged_output(path,self.ext(),|temp|{
+            progress.checkpoint(0)?;
+            match self {
+                Self::Image(f,frame)=>export_single_image_format(p,frame,temp,f,p.background_color,progress)?,
+                Self::Sheet=>{export_sprite_sheet(p,temp,progress)?;}
+                Self::Lottie=>export_lottie_json(p,temp,progress)?,
+                Self::Video(_)=>unreachable!(),
+            }
+            progress.checkpoint(self.units(p))
+        })
+    }
+}
+
+fn export_single_image_format(
     project: &AniProject,
     frame_idx: usize,
     out_path: &Path,
     format: ImageExportFormat,
     bg_rgba: [u8; 4],
+    progress:&ExportProgress,
 ) -> Result<(), String> {
     crate::persistence::validate_project_bounds(project)?;
     let pixmap = render_frame_pixmap(project, frame_idx, format.is_transparent(), bg_rgba);
+    progress.checkpoint(1)?;
     if matches!(format, ImageExportFormat::PngTransparent | ImageExportFormat::PngSolid) {
         // tiny-skia writes PNG using straight RGBA (including transparent pixels).
         return pixmap.save_png(out_path).map_err(|e| e.to_string());
@@ -581,23 +624,6 @@ pub fn export_single_image_format(
     }
 }
 
-pub fn export_transparent_png_sequence(project: &AniProject, folder: &Path) -> Result<usize, String> {
-    crate::persistence::validate_project_bounds(project)?;
-    fs::create_dir_all(folder).map_err(|e| format!("Failed to create folder: {}", e))?;
-    let total = project.total_frames.max(1);
-    let batch_size = export_batch_size(project);
-    for start in (1..=total).step_by(batch_size) {
-        let end = start.saturating_add(batch_size - 1).min(total);
-        (start..=end).into_par_iter().try_for_each(|f| {
-            let pixmap = render_frame_pixmap(project, f, true, [255, 255, 255, 255]);
-            let file_path = folder.join(format!("stick_frame_{:04}.png", f));
-            pixmap.save_png(&file_path).map_err(|e| format!("PNG save error: {}", e))
-        })?;
-    }
-
-    Ok(total)
-}
-
 // Keep the historical one-row layout, but refuse huge output before allocation.
 fn sprite_sheet_dimensions(fw: u32, fh: u32, frames: usize) -> Result<(u32,u32), String> {
     let width = u32::try_from(frames).ok().and_then(|n| fw.checked_mul(n))
@@ -609,27 +635,30 @@ fn sprite_sheet_dimensions(fw: u32, fh: u32, frames: usize) -> Result<(u32,u32),
     Ok((width, fh))
 }
 
-pub fn export_sprite_sheet(project: &AniProject, out_path: &Path) -> Result<usize, String> {
+fn export_sprite_sheet(project: &AniProject, out_path: &Path, progress:&ExportProgress) -> Result<usize, String> {
     crate::persistence::validate_project_bounds(project)?;
     let total = project.total_frames.max(1);
     let fw = project.width;
     let (width, height) = sprite_sheet_dimensions(fw, project.height, total)?;
     let mut sheet = RgbaImage::new(width, height);
     for f in 1..=total {
+        progress.checkpoint(f-1)?;
         let pix = render_frame_pixmap(project, f, project.background_transparent, project.background_color);
         let frame = pixmap_to_rgba_image(&pix);
         image::imageops::replace(&mut sheet, &frame, (f as i64 - 1) * i64::from(fw), 0);
     }
+    progress.checkpoint(total)?;
     sheet.save_with_format(out_path, ImageFormat::Png).map_err(|e| e.to_string())?;
     Ok(total)
 }
 
-pub fn export_lottie_json(project: &AniProject, out_path: &Path) -> Result<(), String> {
+fn export_lottie_json(project: &AniProject, out_path: &Path, progress:&ExportProgress) -> Result<(), String> {
     let total = project.total_frames.max(1);
     let fps = project.fps.max(1);
     let mut layers_json = Vec::new();
 
     for (l_idx, layer) in project.layers.iter().enumerate() {
+        progress.checkpoint(l_idx)?;
         if !layer.visible || layer.is_guide {
             continue;
         }
@@ -692,6 +721,7 @@ pub fn export_lottie_json(project: &AniProject, out_path: &Path) -> Result<(), S
         }));
     }
 
+    progress.checkpoint(project.layers.len())?;
     let lottie = serde_json::json!({
         "v": "5.7.4",
         "fr": fps,
@@ -848,6 +878,17 @@ pub fn export_video_multi_format(
     })
 }
 
+// Ensure a panic in a renderer or early pipe error cannot leave an encoder alive.
+struct Encoder(std::process::Child);
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(),Ok(Some(_))) {
+            let _=self.0.kill();
+            let _=self.0.wait();
+        }
+    }
+}
+
 fn encode_video(project:&AniProject, output_path:&Path, format:VideoExportFormat,
     bg_rgba:[u8;4], progress:&ExportProgress) -> Result<(),String> {
     let exe_dir = std::env::current_exe()
@@ -895,9 +936,14 @@ fn encode_video(project:&AniProject, output_path:&Path, format:VideoExportFormat
         VideoExportFormat::GifInstant => unreachable!(),
     }
     cmd.arg(output_path).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("FFmpeg launch error: {e}"))?;
-    let mut stdin = child.stdin.take().ok_or("FFmpeg stdin unavailable")?;
-    let mut stderr = child.stderr.take().ok_or("FFmpeg stderr unavailable")?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let mut child = Encoder(cmd.spawn().map_err(|e| format!("FFmpeg launch error: {e}"))?);
+    let mut stdin = child.0.stdin.take().ok_or("FFmpeg stdin unavailable")?;
+    let mut stderr = child.0.stderr.take().ok_or("FFmpeg stderr unavailable")?;
     // Drain stderr concurrently so an encoder error can never block the pipe.
     let stderr_reader = std::thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -928,8 +974,8 @@ fn encode_video(project:&AniProject, output_path:&Path, format:VideoExportFormat
         Ok(())
     })();
     drop(stdin);
-    if write_result.is_err() { let _ = child.kill(); }
-    let status = child.wait().map_err(|e| format!("FFmpeg wait error: {e}"))?;
+    if write_result.is_err() { let _ = child.0.kill(); }
+    let status = child.0.wait().map_err(|e| format!("FFmpeg wait error: {e}"))?;
     let stderr = stderr_reader.join().unwrap_or_default();
     progress.checkpoint(project.total_frames)?;
     if !status.success() {
@@ -1038,6 +1084,29 @@ mod layer_opacity_tests {
     }
 
     #[test]
+    fn every_still_job_is_staged_reports_completion_and_protects_old_output(){
+        use std::sync::atomic::Ordering::Relaxed;
+        let p=project_with_solid_dab(1.);
+        let dir=std::env::temp_dir().join(format!("stick-still-{}",std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for job in [Job::Sheet,Job::Lottie,Job::Image(ImageExportFormat::PngTransparent,1),
+            Job::Image(ImageExportFormat::Jpg,1),Job::Image(ImageExportFormat::Bmp,1),
+            Job::Image(ImageExportFormat::Tiff,1),Job::Image(ImageExportFormat::Webp,1)] {
+            let target=dir.join(format!("out.{}",job.ext()));
+            let progress=ExportProgress::default();
+            job.run(&p,&target,&progress).unwrap();
+            assert_eq!(progress.frames.load(Relaxed),job.units(&p));
+            let saved=fs::read(&target).unwrap();
+            assert!(!saved.is_empty());
+            progress.cancel.store(true,Relaxed);
+            assert!(job.run(&p,&target,&progress).is_err());
+            assert_eq!(saved,fs::read(&target).unwrap());
+            fs::remove_file(target).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn sprite_sheet_limits_are_checked_before_allocating() {
         assert_eq!(sprite_sheet_dimensions(64,32,10).unwrap(), (640,32));
         assert!(sprite_sheet_dimensions(u32::MAX,32,2).is_err());
@@ -1068,7 +1137,7 @@ mod layer_opacity_tests {
             .get_mut(&1)
             .unwrap()
             .strokes
-            .push(ProjectStroke {
+            .push(ProjectStroke { ink_id: 0,
                 points: vec![StrokePoint { x: 24.0, y: 24.0, pressure: 1.0 }],
                 color: [240, 30, 20, 255],
                 fill_color: None,
@@ -1279,6 +1348,7 @@ mod layer_opacity_tests {
         assert_eq!(transparent.get_pixel(6, 6).0[3], 0);
     }
 
+    #[test]
     fn straight_media_rgba_round_trips_without_darkening() {
         let image = RgbaImage::from_raw(2, 1, vec![240, 80, 40, 128, 10, 200, 150, 255]).unwrap();
         let mut pixmap = Pixmap::new(2, 1).unwrap();

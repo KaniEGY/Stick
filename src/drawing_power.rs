@@ -370,7 +370,7 @@ pub fn selection_fill_stroke(points:&[(f32,f32)],color:[u8;4])->Option<Stroke>{
     if out.first().zip(out.last()).is_none_or(|(a,b)|(a.x-b.x).hypot(a.y-b.y)>0.001){
         out.push(out[0].clone());
     }
-    Some(Stroke{
+    Some(Stroke{ ink_id: 0,
         points:out,color:[0,0,0,0],fill_color:Some(color),base_width:1.0,
         is_vector:true,brush_preset:KritaBrushPreset::GPenInk,opacity:1.0,
         brush_texture_id:None,tip_shape:BrushTipShape::Round,
@@ -381,7 +381,7 @@ pub fn selection_fill_stroke(points:&[(f32,f32)],color:[u8;4])->Option<Stroke>{
 mod tests {
     use super::*;
     fn p(x:f32,y:f32)->StrokePoint{StrokePoint{x,y,pressure:1.0}}
-    fn stroke(points:Vec<StrokePoint>)->Stroke{Stroke{
+    fn stroke(points:Vec<StrokePoint>)->Stroke{Stroke{ ink_id: 0,
         points,color:[0,0,0,255],fill_color:None,base_width:4.0,is_vector:true,
         brush_preset:KritaBrushPreset::SmoothInk,opacity:1.0,brush_texture_id:None,
         tip_shape:BrushTipShape::Round,

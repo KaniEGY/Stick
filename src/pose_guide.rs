@@ -268,13 +268,6 @@ fn layout(guide:&PoseGuide,canvas:(f32,f32))->PoseLayout{
         ls,rs,lh,rh,le,re,lw,rw,lk,rk,la,ra}
 }
 
-pub fn draw(
-    painter:&egui::Painter,guide:&PoseGuide,canvas:(f32,f32),
-    to_screen:impl Fn(egui::Pos2)->egui::Pos2
-){
-    draw_active(painter,guide,canvas,to_screen,None);
-}
-
 pub fn draw_active(
     painter:&egui::Painter,guide:&PoseGuide,canvas:(f32,f32),
     to_screen:impl Fn(egui::Pos2)->egui::Pos2,

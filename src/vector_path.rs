@@ -407,7 +407,7 @@ mod tests {
     fn p(x: f32, y: f32) -> StrokePoint { StrokePoint { x, y, pressure: 1.0 } }
 
     fn vector(points:&[(f32,f32)]) -> Stroke {
-        Stroke {
+        Stroke { ink_id: 0,
             points:points.iter().map(|&(x,y)|p(x,y)).collect(),
             color:[0,0,0,255],fill_color:None,base_width:4.0,is_vector:true,
             brush_preset:crate::project::KritaBrushPreset::GPenInk,opacity:1.0,

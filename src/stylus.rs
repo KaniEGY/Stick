@@ -242,3 +242,51 @@ mod tests {
         assert_eq!(tracker.update(&[], Some(pos(3.0, 3.0)), false), 0.0);
     }
 }
+
+/// Preserve pressure changes inside a single display refresh. Match only
+/// co-located touch and pointer samples, leaving mouse fallback untouched.
+#[derive(Default)]
+pub struct ContactForces(Vec<(egui::Pos2, f32)>);
+impl ContactForces {
+    pub fn read(events:&[egui::Event])->Self {
+        let mut contact=None;
+        let mut readings=Vec::new();
+        for e in events.iter().rev() {
+            if let egui::Event::Touch{device_id,id,pos,phase,force:Some(p)}=e {
+                if !matches!(phase,egui::TouchPhase::Start|egui::TouchPhase::Move) ||
+                    !pos.is_finite() || !(0.0..=1.0).contains(p){continue;}
+                if *contact.get_or_insert((*device_id,*id))!=(*device_id,*id){continue;}
+                readings.push((*pos,*p));
+                if readings.len()>=crate::input_sampling::MAX_POINTER_SAMPLES_PER_FRAME || *phase==egui::TouchPhase::Start{break;}
+            }
+        }
+        Self(readings)
+    }
+    pub fn at(&self,pos:egui::Pos2)->Option<f32>{
+        self.0.iter().find(|(p,_)|p.distance_sq(pos)<0.25).map(|(_,f)|*f)
+    }
+}
+pub fn response(raw:f32,minimum:f32,sensitivity:f32)->f32 {
+    if !raw.is_finite() || raw<=0.001 {return 0.;}
+    let min=if minimum.is_finite(){minimum.clamp(0.,0.35)}else{0.};
+    let curve=if sensitivity.is_finite(){sensitivity.clamp(0.25,3.)}else{1.};
+    raw.min(1.).powf(1./curve).clamp(min.max(0.02),1.)
+}
+
+#[cfg(test)]
+mod sample_tests {
+    use super::*;
+    #[test]
+    fn coalesced_pen_events_preserve_pressure_and_reject_outliers() {
+        let touch=|x,force|egui::Event::Touch{
+            device_id:egui::TouchDeviceId(0),id:egui::TouchId(3),
+            phase:egui::TouchPhase::Move,pos:egui::pos2(x,10.),force:Some(force)};
+        let batch=ContactForces::read(&[touch(1.,0.15),touch(5.,0.85),touch(6.,f32::NAN)]);
+        assert_eq!(batch.at(egui::pos2(1.,10.)),Some(0.15));
+        assert_eq!(batch.at(egui::pos2(5.,10.)),Some(0.85));
+        assert_eq!(batch.at(egui::pos2(6.,10.)),None);
+        assert_eq!(response(0.,0.3,1.),0.);
+        assert_eq!(response(0.01,0.15,0.4),0.15);
+        assert!(response(0.4,0.1,2.)>response(0.4,0.1,1.));
+    }
+}

@@ -7,7 +7,21 @@ impl StickApp {
     pub(crate) fn home(&mut self,ctx:&egui::Context) {
         let lang=self.config.lang;
         let rtl=lang==AppLang::Arabic;
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(C::from_rgb(15,19,29)))
+        if self.discard_pending && self.has_unsaved_changes {
+            egui::Window::new(tr(lang,"Discard changes?","حذف التعديلات؟")).resizable(false).collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER,[0.,0.]).show(ctx,|ui|{
+                ui.label(tr(lang,"Only unsaved changes will be discarded. Saved files stay on disk.","هتحذف التعديلات غير المحفوظة بس. الملف المحفوظ هيفضل زي ما هو."));
+                ui.horizontal(|ui|{
+                    if ui.button(tr(lang,"Cancel","إلغاء")).clicked() || ui.input(|i|i.key_pressed(egui::Key::Escape)){self.discard_pending=false;}
+                    if ui.add(egui::Button::new(tr(lang,"Discard changes","حذف التعديلات")).fill(C::from_rgb(164,40,43))).clicked(){
+                        self.replace_document(crate::AniProject::default());
+                        self.has_unsaved_changes=false;
+                        self.discard_pending=false;
+                    }
+                });
+            });
+        }
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(C::from_rgb(27,23,25)))
             .show(ctx,|ui|{
             egui::ScrollArea::vertical().id_salt("stick_home").auto_shrink([false,false]).show(ui,|ui|{
                 let width=(ui.available_width()-36.).clamp(220.,900.);
@@ -85,7 +99,14 @@ impl StickApp {
                             ui.horizontal_wrapped(|ui|{
                                 ui.colored_label(ROSE,tr(lang,"Unsaved project","عندك شغل لسه ما اتحفظش"));
                                 if ui.button(tr(lang,"Resume","كمّل شغلك")).clicked(){self.pick_workspace_for_document();}
-                                if ui.button(tr(lang,"Save","حفظ")).clicked(){self.trigger_save();}
+                                if ui.button(tr(lang,"Save","حفظ")).clicked(){self.discard_pending=false;self.trigger_save();}
+                                ui.scope(|ui|{
+                                    let hover=&mut ui.visuals_mut().widgets.hovered;
+                                    hover.bg_fill=C::from_rgb(185,45,45);
+                                    hover.weak_bg_fill=hover.bg_fill;
+                                    hover.fg_stroke.color=C::WHITE;
+                                    if ui.button(tr(lang,"Discard","حذف")).clicked(){self.discard_pending=true;}
+                                });
                             });
                         }
                         if !self.config.recent_projects.is_empty() {

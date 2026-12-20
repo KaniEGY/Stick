@@ -120,7 +120,7 @@ mod tests {
     use crate::project::{BrushTipShape,KritaBrushPreset};
 
     fn stroke(points:Vec<StrokePoint>,fill:Option<[u8;4]>)->Stroke {
-        Stroke{points,color:[0,0,0,255],fill_color:fill,base_width:4.,is_vector:true,
+        Stroke{ ink_id: 0,points,color:[0,0,0,255],fill_color:fill,base_width:4.,is_vector:true,
             brush_preset:KritaBrushPreset::GPenInk,opacity:1.0,
             brush_texture_id:None,tip_shape:BrushTipShape::Round}
     }

@@ -299,8 +299,8 @@ pub fn draw_size_feedback(
     painter.text(
         center + egui::vec2(0.0, r + 9.0),
         egui::Align2::CENTER_TOP,
-        format!("{} {:.0}px • {:.0}%", label, value, percent.clamp(0.0,100.0)),
-        egui::FontId::monospace(11.0),
+        format!("{}  {:.1} px   {:.0}%", label, value, percent.clamp(0.0,100.0)),
+        egui::FontId::proportional(13.0),
         egui::Color32::WHITE,
     );
 }
@@ -320,7 +320,7 @@ pub fn draw_opacity_feedback(
         center + egui::vec2(0.0, 18.0),
         egui::Align2::CENTER_TOP,
         format!("{}%", (opacity.clamp(0.0, 1.0) * 100.0).round() as u32),
-        egui::FontId::monospace(11.0),
+        egui::FontId::proportional(13.0),
         egui::Color32::WHITE,
     );
 }

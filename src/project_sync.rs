@@ -8,6 +8,7 @@ use serde_json::Value;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ProjectEdit {
+    Ink(crate::online_ink::Change),
     Set { path: Vec<String>, value: Value },
     Delete { path: Vec<String> },
     Insert { path: Vec<String>, index: usize, value: Value },
@@ -17,6 +18,7 @@ pub enum ProjectEdit {
 impl ProjectEdit {
     fn path(&self) -> &[String] {
         match self {
+            Self::Ink(_) => &[],
             Self::Set {path,..}| Self::Delete {path}| Self::Insert {path,..}| Self::Remove {path,..} => path,
         }
     }
@@ -97,6 +99,9 @@ fn diff_value(old: &Value, new: &Value, path: &mut Vec<String>, ops: &mut Vec<Pr
 }
 
 pub fn diff_projects(old: &AniProject, new: &AniProject) -> Result<Vec<ProjectEdit>, String> {
+    if let Some(change)=crate::online_ink::Change::between(old,new) {
+        return Ok(vec![ProjectEdit::Ink(change)]);
+    }
     let before = serde_json::to_value(old).map_err(|e| e.to_string())?;
     let after = serde_json::to_value(new).map_err(|e| e.to_string())?;
     let mut ops = Vec::new();
@@ -137,11 +142,27 @@ fn set_value(root: &mut Value, path: &[String], value: Value, delete: bool) -> R
     Ok(())
 }
 
+pub fn can_rebase(doc:&AniProject,current:&AniProject,edits:&[ProjectEdit])->bool {
+    if matches!(edits,[ProjectEdit::Ink(_)]) {return true;}
+    // Indexed erasing / node operations can only cross history with the same target.
+    edits.iter().all(|op|{
+        let p=op.path();
+        if p.first().is_none_or(|s|s!="layers") {return false;}
+        let Some(layer)=p.get(1).and_then(|s|s.parse::<usize>().ok()) else{return false;};
+        if p.get(2).is_none_or(|s|s!="keyframes"){return p.len()==3;}
+        let Some(k)=p.get(3).and_then(|s|s.parse::<usize>().ok()) else{return false;};
+        doc.layers.get(layer).and_then(|l|l.keyframes.get(&k))==
+            current.layers.get(layer).and_then(|l|l.keyframes.get(&k))
+    })
+}
+
 pub fn apply_edits(project: &mut AniProject, ops: &[ProjectEdit]) -> Result<(), String> {
+    if let [ProjectEdit::Ink(change)]=ops {return change.apply(project);}
     if ops.len() > 20_000 { return Err("Too many edits in a single batch".into()); }
     let mut root = serde_json::to_value(&*project).map_err(|e| e.to_string())?;
     for op in ops {
         match op {
+            ProjectEdit::Ink(_) => return Err("Mixed ink batch".into()),
             ProjectEdit::Set { path, value } => set_value(&mut root, path, value.clone(), false)?,
             ProjectEdit::Delete { path } => set_value(&mut root, path, Value::Null, true)?,
             ProjectEdit::Insert { path, index, value } => {
@@ -235,7 +256,7 @@ mod tests {
     fn eraser_removes_strokes_and_propagates_the_deletion() {
         use crate::project::{Stroke, StrokePoint};
         let mut before = AniProject::default();
-        let dab = |x: f32| Stroke {
+        let dab = |x: f32| Stroke { ink_id: 0,
             points: vec![StrokePoint { x, y: 42.0, pressure: 1.0 }],
             color: [0, 0, 0, 255], fill_color: None, base_width: 4.0,
             is_vector: false, brush_preset: Default::default(), opacity: 1.0,
@@ -260,7 +281,7 @@ mod tests {
         let mut base = AniProject::default();
         let mut a = base.clone();
         let mut b = base.clone();
-        let stroke = |x| Stroke {
+        let stroke = |x| Stroke { ink_id: 0,
             points: vec![StrokePoint { x, y: 10., pressure: 1. }],
             color: [0, 0, 0, 255], fill_color: None, base_width: 5.,
             is_vector: false, brush_preset: Default::default(), opacity: 1.,

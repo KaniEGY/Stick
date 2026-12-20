@@ -229,7 +229,7 @@ mod tests {
     use super::*;
     use crate::project::{KritaBrushPreset, StrokePoint};
     fn stroke(x1: f32, y1: f32, x2: f32, y2: f32) -> Stroke {
-        Stroke {
+        Stroke { ink_id: 0,
             points: vec![
                 StrokePoint { x: x1, y: y1, pressure: 1.0 },
                 StrokePoint { x: x2, y: y2, pressure: 1.0 }

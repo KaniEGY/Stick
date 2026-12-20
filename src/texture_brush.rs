@@ -23,6 +23,9 @@ pub enum TextureBrush {
     Calligraphy,
     SoftSketch,
     SketchBrush,
+    Velvet,
+    Mist,
+    SoftShade,
 }
 
 impl TextureBrush {
@@ -36,6 +39,9 @@ impl TextureBrush {
             // shared line engine. Repeated rectangular texture stamps caused
             // the visible square/block pattern reported by artists.
             KritaBrushPreset::ChiselMarker => None,
+            KritaBrushPreset::Velvet => Some(Self::Velvet),
+            KritaBrushPreset::Mist => Some(Self::Mist),
+            KritaBrushPreset::SoftShade => Some(Self::SoftShade),
             KritaBrushPreset::SoftAirbrush => Some(Self::Airbrush),
             KritaBrushPreset::SketchPencil => Some(Self::Sketch),
             KritaBrushPreset::GraphitePencil => Some(Self::Graphite),
@@ -51,7 +57,7 @@ impl TextureBrush {
     }
 
     fn mask(self, tip: BrushTipShape) -> &'static [u8; AREA] {
-        static MASKS: [OnceLock<[u8; AREA]>; 72] = [const { OnceLock::new() }; 72];
+        static MASKS: [OnceLock<[u8; AREA]>; 90] = [const { OnceLock::new() }; 90];
         MASKS[self as usize * 6 + tip as usize].get_or_init(|| self.make_mask(tip))
     }
 
@@ -99,6 +105,10 @@ impl TextureBrush {
             let grain = noise(index as u32);
             let radial=(1.0-u.hypot(v)).clamp(0.0,1.0);
             let edge = match self {
+                // Smoothstep across a narrow rim, broad Gaussian falloff, or full soft edge.
+                Self::Velvet => {let t=(inside*3.6).clamp(0.,1.);t*t*(3.-2.*t)},
+                Self::Mist => ((-4.5*(1.-radial).powi(2)).exp()-0.0112).max(0.),
+                Self::SoftShade => radial*radial*(3.-2.*radial),
                 Self::Airbrush => radial.powf(1.9),
                 Self::Watercolor => {
                     let wobble=noise((x*7+y*17+27_001) as u32);
@@ -111,6 +121,7 @@ impl TextureBrush {
                 _ => ((inside-0.04)*8.0-grain*0.65).clamp(0.0,1.0),
             };
             let ink = match self {
+                Self::Velvet | Self::Mist | Self::SoftShade => 1.,
                 Self::Watercolor => {
                     let paper=noise((x*19+y*23+10_007) as u32);
                     let bloom=noise((x/3+y/3*SIZE+55_001) as u32);
@@ -201,6 +212,7 @@ impl TextureBrush {
         // brush diameter for smooth media. Our old universal 24%-diameter
         // spacing exposed individual stamps on pencils/chalk/dry media.
         match self {
+            Self::Velvet | Self::Mist | Self::SoftShade => 0.15,
             Self::Airbrush => 0.12,
             Self::Watercolor => 0.16,
             Self::Sketch => 0.13,
@@ -235,6 +247,8 @@ impl TextureBrush {
         let (preset_wide,preset_tall)=match self {
             Self::Watercolor=>(1.18,1.10),
             Self::Marker=>(1.28,0.62),
+            Self::Mist=>(2.15,2.15),
+            Self::SoftShade=>(1.55,1.55),
             Self::Airbrush=>(1.55,1.55),
             Self::Sketch=>(0.82,0.72),
             Self::Graphite=>(0.72,0.62),
@@ -296,6 +310,9 @@ impl TextureBrush {
             };
             let r = dab.radius*radius_scale;
             let flow=match self {
+                Self::Velvet=>0.18+0.36*pressure,
+                Self::Mist=>0.035+0.095*pressure,
+                Self::SoftShade=>0.04+0.25*pressure.powf(1.4),
                 Self::Watercolor=>(0.13+0.24*pressure)*(0.82+0.18*variation),
                 Self::Marker=>(0.42+0.24*pressure)*(0.92+0.08*variation),
                 Self::Airbrush=>(0.05+0.16*pressure)*(0.82+0.18*variation),
@@ -442,6 +459,7 @@ mod tests {
     #[test]
     fn all_textured_brush_families_have_distinct_real_masks() {
         let variants=[
+            TextureBrush::Velvet,TextureBrush::Mist,TextureBrush::SoftShade,
             TextureBrush::Watercolor,TextureBrush::Marker,TextureBrush::Airbrush,
             TextureBrush::Sketch,TextureBrush::Graphite,TextureBrush::Dry,
             TextureBrush::Chalk,TextureBrush::Charcoal,TextureBrush::Pastel,
@@ -473,7 +491,7 @@ mod tests {
             (TextureBrush::Calligraphy, KritaBrushPreset::Calligraphy),
             (TextureBrush::SketchBrush, KritaBrushPreset::SketchBrush),
         ] {
-            let stroke = Stroke {
+            let stroke = Stroke { ink_id: 0,
                 points: vec![
                     crate::project::StrokePoint { x: 12.0, y: 24.0, pressure: 1.0 },
                     crate::project::StrokePoint { x: 116.0, y: 24.0, pressure: 1.0 },
@@ -499,8 +517,9 @@ mod tests {
         }
     }
 
+    #[test]
     fn marker_routes_to_continuous_shared_stroke_engine() {
-        let stroke=Stroke {
+        let stroke=Stroke { ink_id: 0,
             points:Vec::new(),color:[0,0,0,255],fill_color:None,base_width:20.0,
             is_vector:false,brush_preset:KritaBrushPreset::ChiselMarker,
             opacity:0.42,brush_texture_id:None,tip_shape:BrushTipShape::Round,
@@ -522,7 +541,7 @@ mod tests {
 
     #[test]
     fn textured_curve_sampling_uses_fitted_raster_centerline(){
-        let stroke=Stroke{
+        let stroke=Stroke{ ink_id: 0,
             points:vec![
                 crate::project::StrokePoint{x:0.,y:0.,pressure:1.},
                 crate::project::StrokePoint{x:30.,y:2.,pressure:1.},
@@ -569,7 +588,7 @@ mod tests {
 
     #[test]
     fn graphite_pressure_builds_from_light_to_dark() {
-        let stroke=Stroke {
+        let stroke=Stroke { ink_id: 0,
             points:vec![
                 crate::project::StrokePoint{x:0.0,y:0.0,pressure:0.15},
                 crate::project::StrokePoint{x:80.0,y:0.0,pressure:1.0},
@@ -587,7 +606,7 @@ mod tests {
 
     #[test]
     fn new_graphite_preset_routes_through_texture_engine() {
-        let stroke=Stroke {
+        let stroke=Stroke { ink_id: 0,
             points:Vec::new(),color:[0,0,0,255],fill_color:None,base_width:7.0,
             is_vector:false,brush_preset:KritaBrushPreset::GraphitePencil,
             opacity:0.62,brush_texture_id:None,tip_shape:BrushTipShape::Round,

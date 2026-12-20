@@ -24,14 +24,13 @@ impl Motion {
             let color=if self.active {egui::Color32::from_rgb(25,98,151)}else if res.hovered(){egui::Color32::from_rgb(54,65,87)}else{egui::Color32::from_rgb(33,43,58)};
             paint.rect_filled(r,7.,color);
             paint.text(r.left_top()+egui::vec2(10.,5.),egui::Align2::LEFT_TOP,title,egui::FontId::proportional(13.),egui::Color32::WHITE);
-            let time=if self.paused {0.}else{ui.input(|i|i.time)};
+            let time=0.0_f64;
             let pts=(0..=60).map(|i|{
                 let t=i as f32/60.;
                 let y=(t*TAU*2.0-(time*self.rate as f64).fract() as f32*TAU).sin() * (2.+self.percent as f32);
                 r.left_top()+egui::vec2(12.+(r.width()-24.)*t,36.+y)
             }).collect();
             paint.add(egui::Shape::line(pts,egui::Stroke::new(3.0,crate::studio_ui::MINT)));
-            if !self.paused && (self.active||res.hovered()) {ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));}
         }
         res
     }

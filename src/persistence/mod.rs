@@ -216,7 +216,7 @@ mod tests {
 
         let mut proj = AniProject::default();
         proj.layers[0].name = "رسم_عربي".to_string();
-        proj.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(Stroke {
+        proj.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(Stroke { ink_id: 0,
             points: vec![
                 StrokePoint { x: 12.0, y: 34.0, pressure: 1.0 },
                 StrokePoint { x: 56.0, y: 78.0, pressure: 1.0 },

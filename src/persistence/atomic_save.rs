@@ -216,16 +216,29 @@ fn snapshot_in(dir:&Path,project:&AniProject,label:&str)->Result<PathBuf,String>
     getrandom::getrandom(&mut nonce).map_err(|e|e.to_string())?;
     let path=dir.join(format!("{PREFIX}{:032x}-{label}.stick",u128::from_le_bytes(nonce)));
     save_project_atomic(project,&path)?;
-    // Never delete manual projects, legacy recovery files or another type of backup.
-    // Preserve the just-written copy even on volumes with coarse timestamps.
-    for old in snapshots_in(dir).into_iter().filter(|entry|entry.path!=path &&
-        entry.path.file_stem().and_then(|s|s.to_str()).and_then(managed_label).is_some()).skip(9) {
-        let _=fs::remove_file(old.path);
-    }
+    expire_in(dir,SystemTime::now());
     Ok(path)
 }
 
-pub fn list_recovery_snapshots()->Vec<RecoveryEntry> {snapshots_in(&get_recovery_dir())}
+const RETENTION:std::time::Duration=std::time::Duration::from_secs(10*3600);
+fn expire_in(dir:&Path,now:SystemTime) {
+    let Ok(files)=fs::read_dir(dir) else{return};
+    for item in files.flatten(){
+        let path=item.path();
+        if path.extension().and_then(|e|e.to_str())!=Some("stick"){continue;}
+        let Some(stem)=path.file_stem().and_then(|s|s.to_str()) else{continue};
+        let legacy=stem.strip_prefix("autosave_").and_then(|s|s.rsplit_once('_'))
+            .is_some_and(|(label,id)|!label.is_empty() && id.len()==10 && id.bytes().all(|b|b.is_ascii_digit()));
+        if !legacy && managed_label(stem).is_none(){continue;}
+        let Ok(meta)=fs::symlink_metadata(&path) else{continue};
+        if meta.is_file() && meta.modified().ok().and_then(|time|now.duration_since(time).ok())
+            .is_some_and(|age|age>=RETENTION){
+            let _=fs::remove_file(path);
+        }
+    }
+}
+pub fn cleanup_recovery(){expire_in(&get_recovery_dir(),SystemTime::now());}
+pub fn list_recovery_snapshots()->Vec<RecoveryEntry> {cleanup_recovery();snapshots_in(&get_recovery_dir())}
 fn snapshots_in(dir:&Path)->Vec<RecoveryEntry>{
     let mut entries:Vec<(SystemTime,RecoveryEntry)>=vec![];
     let Ok(files)=fs::read_dir(dir) else {return vec![];};
@@ -271,10 +284,16 @@ mod tests {
             assert!(file.exists());
             assert!(seen.insert(file));
         }
-        assert_eq!(snapshots_in(&dir).len(),11);
-        assert_eq!(fs::read(manual).unwrap(),b"manual");
+        assert_eq!(snapshots_in(&dir).len(),15);
+        let latest=seen.iter().map(|file|fs::metadata(file).unwrap().modified().unwrap()).max().unwrap();
+        expire_in(&dir,latest+RETENTION-std::time::Duration::from_secs(60));
+        assert_eq!(snapshots_in(&dir).len(),15);
+        assert_eq!(fs::read(&manual).unwrap(),b"manual");
         assert_eq!(fs::read(legacy).unwrap(),b"legacy");
-        assert_eq!(fs::read_dir(&dir).unwrap().count(),12);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(),16);
+        expire_in(&dir,latest+RETENTION);
+        assert!(snapshots_in(&dir).is_empty());
+        assert_eq!(fs::read(&manual).unwrap(),b"manual");
         fs::remove_dir_all(dir).unwrap();
     }
 
