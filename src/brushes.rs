@@ -134,7 +134,7 @@ pub fn draw_marker_live_preview<F:Fn(egui::Pos2)->egui::Pos2>(
 ){
     if stroke.points.is_empty(){return;}
     let max_points=700usize;
-    let stride=((stroke.points.len()+max_points-1)/max_points).max(1);
+    let stride=stroke.points.len().div_ceil(max_points).max(1);
     let mut pts=Vec::with_capacity(stroke.points.len().min(max_points)+1);
     for (i,p) in stroke.points.iter().enumerate() {
         if i%stride==0 {

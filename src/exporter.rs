@@ -140,7 +140,7 @@ fn ensure_encoder(target_dir:&Path, progress:&ExportProgress)->Result<PathBuf,St
     for i in 0..archive.len() {
         if let Ok(mut file) = archive.by_index(i) {
             if file.name().ends_with("bin/ffmpeg.exe") || file.name().ends_with("bin\\ffmpeg.exe") {
-                staged_output(&target_exe,"exe",|path|{
+                staged_output(&target_exe,"exe",progress,|path|{
                     let mut out=fs::File::create(path).map_err(|e|e.to_string())?;
                     loop{
                         progress.checkpoint(0)?;
@@ -632,7 +632,37 @@ impl Job {
             Self::Lottie=>"json",
         }
     }
+    pub(crate) fn check_target(self, p: &AniProject, path: &Path, progress: &ExportProgress) -> Result<(), String> {
+        progress.ensure_active()?;
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+        if ext != self.ext() && !matches!((self.ext(), ext.as_str()), ("jpg","jpeg") | ("tiff","tif")) {
+            return Err(format!("Choose a .{0} filename. اختار اسم ملف بامتداد .{0}", self.ext()));
+        }
+        if path.exists() {
+            let target = path.canonicalize().map_err(|e|e.to_string())?;
+            let source_paths = p.layers.iter().flat_map(|l| l.keyframes.values())
+                .flat_map(|f| &f.media_items).map(|m| &m.path)
+                .chain(p.audio_tracks.iter().map(|a| &a.file_path));
+            let mut checked = std::collections::HashSet::new();
+            for source in source_paths.filter(|s| !s.is_empty()) {
+                progress.ensure_active()?;
+                let input = Path::new(source);
+                if !checked.insert(input) { continue; }
+                if input == path || input.canonicalize().is_ok_and(|real|real == target) {
+                    return Err("Choose another name. This file is used in the project. اختار اسم تاني، الملف مستخدم في المشروع.".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub fn run(self,p:&AniProject,path:&Path,progress:&ExportProgress)->Result<(),String>{
+        self.check_target(p,path,progress)?;
+        self.run_checked(p,path,progress)
+    }
+
+    pub(crate) fn run_checked(self,p:&AniProject,path:&Path,progress:&ExportProgress)->Result<(),String>{
         crate::persistence::validate_project_bounds(p)?;
         if let Self::Motion(f,frame,seconds)=self {
             progress.checkpoint(0)?;
@@ -640,7 +670,7 @@ impl Job {
             return export_video_multi_format(&clip,path,f,p.background_color,progress);
         }
         if let Self::Video(f)=self{return export_video_multi_format(p,path,f,p.background_color,progress);}
-        staged_output(path,self.ext(),|temp|{
+        staged_output(path,self.ext(),progress,|temp|{
             progress.checkpoint(0)?;
             match self {
                 Self::Image(f,frame)=>export_single_image_format(p,frame,temp,f,p.background_color,progress)?,
@@ -739,11 +769,16 @@ fn export_sprite_sheet(project: &AniProject, out_path: &Path, progress:&ExportPr
     let fw = project.width;
     let (width, height) = sprite_sheet_dimensions(fw, project.height, total)?;
     let mut sheet = RgbaImage::new(width, height);
-    for f in 1..=total {
-        progress.checkpoint(f-1)?;
-        let pix=progress.render(project,f,project.background_transparent,project.background_color);
+    // Render each exposure once. Animated brush, tween and symbol changes
+    // already split the same schedule used by video and GIF into single frames.
+    for (start, count) in export_frame_runs(project) {
+        progress.checkpoint(start-1)?;
+        let pix=progress.render(project,start,project.background_transparent,project.background_color);
         let frame = pixmap_to_rgba_image(&pix);
-        image::imageops::replace(&mut sheet, &frame, (f as i64 - 1) * i64::from(fw), 0);
+        for f in start..start+count {
+            progress.checkpoint(f-1)?;
+            image::imageops::replace(&mut sheet, &frame, (f as i64 - 1) * i64::from(fw), 0);
+        }
     }
     progress.checkpoint(total)?;
     write_png(out_path,sheet.width(),sheet.height(),sheet.as_raw(),progress)?;
@@ -863,7 +898,10 @@ impl ExportProgress {
     fn checkpoint(&self, frames: usize) -> Result<(), String> {
         use std::sync::atomic::Ordering::Relaxed;
         self.frames.store(frames, Relaxed);
-        if self.cancel.load(Relaxed) {
+        self.ensure_active()
+    }
+    fn ensure_active(&self) -> Result<(), String> {
+        if self.cancelled() {
             Err("Export cancelled. Original file unchanged.\nتم إلغاء التصدير. الملف القديم زي ما هو.".into())
         } else {
             Ok(())
@@ -878,7 +916,7 @@ impl Drop for PendingOutput {
     fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
 }
 
-fn staged_output(target: &Path, ext: &str,
+fn staged_output(target: &Path, ext: &str, progress: &ExportProgress,
     write: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
     let mut nonce = [0_u8; 12];
     getrandom::getrandom(&mut nonce).map_err(|e| e.to_string())?;
@@ -894,6 +932,8 @@ fn staged_output(target: &Path, ext: &str,
     }
     file.sync_all().map_err(|e|e.to_string())?;
     drop(file);
+    // Flushing a large video may take seconds after the last encoded frame.
+    progress.ensure_active()?;
     fs::rename(&stage.0, target).map_err(|e|format!("Could not replace the previous export: {e}"))
 }
 
@@ -951,7 +991,7 @@ pub fn export_video_multi_format(
     if !target.extension().and_then(|e|e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(format.ext())) {
         return Err(format!("Choose a .{} filename.",format.ext()));
     }
-    staged_output(target,format.ext(),|path|{
+    staged_output(target,format.ext(),progress,|path|{
         progress.checkpoint(0)?;
         if format==VideoExportFormat::GifInstant {
             encode_gif(project,path,bg_rgba,progress)?;
@@ -1160,7 +1200,8 @@ mod layer_opacity_tests {
         fs::create_dir_all(&dir).unwrap();
         let file=dir.join("مشهد.gif");
         fs::write(&file,b"previous").unwrap();
-        assert!(staged_output(&file,"gif",|temp|{
+        let progress=ExportProgress::default();
+        assert!(staged_output(&file,"gif",&progress,|temp|{
             fs::write(temp,b"partial").unwrap();
             Err("intentional failure".into())
         }).is_err());
@@ -1168,8 +1209,11 @@ mod layer_opacity_tests {
         project.total_frames=24;
         project.layers[0].exposure_end = 24;
         project.fps=24;
-        let progress=ExportProgress::default();
-        progress.cancel.store(true,std::sync::atomic::Ordering::Relaxed);
+        assert!(staged_output(&file,"gif",&progress,|temp|{
+            fs::write(temp,b"finished encoding").unwrap();
+            progress.cancel.store(true,std::sync::atomic::Ordering::Release);
+            Ok(())
+        }).is_err());
         let save=||export_video_multi_format(&project,&file,VideoExportFormat::GifInstant,[255;4],&progress);
         assert!(save().is_err());
         assert_eq!(fs::read(&file).unwrap(),b"previous");
@@ -1206,6 +1250,30 @@ mod layer_opacity_tests {
             fs::remove_file(target).unwrap();
         }
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn exports_never_replace_a_project_or_imported_artwork() {
+        let mut p=project_with_solid_dab(1.);
+        let dir=std::env::temp_dir().join(format!("stick-sources-{}",std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let original=dir.join("prior.stick");
+        let image=dir.join("image.PNG");
+        fs::write(&original,b"project").unwrap();
+        fs::write(&image,b"reference").unwrap();
+        let job=Job::Image(ImageExportFormat::PngTransparent,1);
+        for j in [job,Job::Sheet,Job::Lottie,Job::Video(VideoExportFormat::Mp4)] {
+            assert!(j.run(&p,&original,&ExportProgress::default()).is_err());
+            assert_eq!(fs::read(&original).unwrap(),b"project");
+        }
+        assert!(job.check_target(&p,&image,&ExportProgress::default()).is_ok());
+        let mut item:crate::project::MediaItem=serde_json::from_str("{}").unwrap();
+        item.path=image.to_string_lossy().into_owned();
+        p.layers[0].keyframes.entry(1).or_default().media_items.push(item);
+        assert!(job.run(&p,&dir.join(".").join("image.PNG"),&ExportProgress::default()).is_err());
+        assert_eq!(fs::read(image).unwrap(),b"reference");
+        assert!(Job::Image(ImageExportFormat::Jpg,1).check_target(&p,&dir.join("out.JPEG"),&ExportProgress::default()).is_ok());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

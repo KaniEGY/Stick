@@ -96,14 +96,18 @@ impl RoomView {
     fn accept_search(&mut self,search:Option<crate::room_directory::Search>){
         self.directory_failed=search.is_none();
         if let Some(result)=search{
-            self.last_success=Some(std::time::Instant::now());
             self.partial=result.responding<result.total;
-            self.public=result.rooms;
+            // A partial empty answer cannot rule out a room on a slow relay.
+            // Keep the last result briefly without refreshing its expiry.
+            if !self.partial || !result.rooms.is_empty() {
+                self.last_success=Some(std::time::Instant::now());
+                self.public=result.rooms;
+            }
         }
         self.search=None;
     }
     fn expire_cache(&mut self){
-        if self.directory_failed && self.last_success.is_none_or(|t|t.elapsed().as_secs()>=30){
+        if (self.directory_failed || self.partial) && self.last_success.is_none_or(|t|t.elapsed().as_secs()>=30){
             self.public.clear();
         }
     }
@@ -171,7 +175,7 @@ impl StickApp {
             }
         }
         self.room_view.expire_cache();
-        let interval=if self.room_view.directory_failed || self.room_view.public.is_empty(){12}else{24};
+        let interval=if self.room_view.directory_failed || self.room_view.partial || self.room_view.public.is_empty(){12}else{24};
         let due=self.room_view.last_scan.is_none_or(|t|t.elapsed()>=Duration::from_secs(interval));
         ui.horizontal_wrapped(|ui|{
             ui.add(egui::TextEdit::singleline(&mut self.room_view.query)
@@ -583,6 +587,10 @@ mod tests{
                 port:0,protocol:collab::PROTOCOL,mode:OnlineMode::Drawing,members:2,limit:2,locked:true,cover:String::new()}]};
         view.accept_search(Some(scan()));
         assert!(view.partial);
+        let last=view.last_success;
+        view.accept_search(Some(crate::room_directory::Search{rooms:vec![],responding:1,total:2}));
+        assert_eq!(view.last_success,last);
+        assert!(view.partial && view.public.len()==1);
         view.accept_search(None);
         view.expire_cache();
         assert!(view.directory_failed && view.public.len()==1);

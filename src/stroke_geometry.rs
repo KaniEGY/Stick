@@ -3,9 +3,46 @@
 //! unwanted dark joints. The saved raw input points remain untouched.
 use crate::project::StrokePoint;
 
-const MAX_INPUT_POINTS: usize = 12_000;
+const MAX_INPUT_POINTS: usize = 24_000;
 const MAX_RENDER_SAMPLES: usize = 24_000;
 const ROUND_CAP_STEPS: usize = 12;
+
+/// Make room for new tablet samples without cutting the end off a long
+/// stroke. Keep the endpoints and the strongest turn or pressure change
+/// in each four-segment span. Never compact strokes below the input cap.
+pub(crate) fn compact_trace(points: &mut Vec<StrokePoint>, width: f32) {
+    if points.len() < 5 {return;}
+    let mut out = 1;
+    let mut a = 0;
+    while a + 4 < points.len() {
+        let b = a + 4;
+        let from = &points[a];
+        let to = &points[b];
+        let mut best = a + 2;
+        let mut error = 0.;
+        for (offset, p) in points[a+1..b].iter().enumerate() {
+            let i = a+1+offset;
+            let t = (offset+1) as f32 / 4.;
+            let dx = p.x - (from.x + (to.x-from.x)*t);
+            let dy = p.y - (from.y + (to.y-from.y)*t);
+            let dp = (p.pressure - (from.pressure + (to.pressure-from.pressure)*t))*width;
+            let deviation = dx*dx + dy*dy + dp*dp;
+            if deviation > error {
+                error=deviation;
+                best=i;
+            }
+        }
+        points[out]=points[best].clone();
+        points[out+1]=points[b].clone();
+        out+=2;
+        a=b;
+    }
+    for i in a+1..points.len() {
+        points[out]=points[i].clone();
+        out+=1;
+    }
+    points.truncate(out);
+}
 
 /// Speed-aware pointer stabilizer for live freehand input. Slow, tiny motion
 /// gets the requested smoothing, while fast travel progressively catches up to
@@ -264,6 +301,23 @@ mod tests {
     fn adaptive_stabilizer_never_produces_non_finite_output() {
         let result=adaptive_stabilized_xy((f32::NAN,0.),None,(4.,5.),0.7);
         assert_eq!(result,(4.,5.));
+    }
+
+    #[test]
+    fn long_capture_retains_turns_pressure_extremes_and_endpoints() {
+        let mut trace:Vec<_>=(0..20_000).map(|i|p(i as f32,0.,0.5)).collect();
+        trace[51].pressure=1.;
+        trace[77].y=35.;
+        let samples=prepared_points(&trace,4.);
+        assert!(samples.len()<=MAX_RENDER_SAMPLES);
+        assert_eq!(samples.last().unwrap().x,19_999.);
+        compact_trace(&mut trace,4.);
+        assert!(trace.len()<11_000);
+        assert!(trace.iter().any(|v|v.pressure==1.));
+        assert!(trace.iter().any(|v|v.y==35.));
+        assert_eq!(trace.first().unwrap().x,0.);
+        assert_eq!(trace.last().unwrap().x,19_999.);
+        assert!(trace.windows(2).all(|w|w[0].x<w[1].x));
     }
 
     #[test]

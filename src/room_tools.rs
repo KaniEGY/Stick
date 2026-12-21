@@ -94,6 +94,34 @@ impl Tools {
                         ui.colored_label(studio_ui::ROSE, t("Muted", "مكتوم"));
                     }
                 });
+                if s.mic() {
+                    let peak = s.mic_level();
+                    let color = if peak >= 97 {
+                        studio_ui::ROSE
+                    } else {
+                        studio_ui::MINT
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(peak as f32 / 100.)
+                            .fill(color)
+                            .text(format!("{}   {peak}%", t("Mic level", "مستوى المايك"))),
+                    );
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(50));
+                }
+                if s.hearing() {
+                    let mut volume = s.speaker_volume();
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut volume, 0..=100)
+                                .suffix("%")
+                                .text(t("Local volume", "صوت السماعة عندك")),
+                        )
+                        .changed()
+                    {
+                        s.set_speaker_volume(volume);
+                    }
+                }
                 ui.small(t(
                     "Everyone in the room can hear an open mic. Use headphones.",
                     "كل الموجودين يقدروا يسمعوا المايك المفتوح. يفضّل تستخدم سماعات.",

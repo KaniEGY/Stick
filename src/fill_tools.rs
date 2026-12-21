@@ -41,7 +41,7 @@ fn raw_ring_contains(points:&[StrokePoint],x:f32,y:f32)->bool {
             let dy=prev.y-point.y;
             if dy.abs()>0.000001 {
                 let crossing_x=(prev.x-point.x)*(y-point.y)/dy+point.x;
-                if x<crossing_x {inside=!inside;}
+                if x<crossing_x {inside = !inside;}
             }
         }
         prev=point;
@@ -151,7 +151,7 @@ pub fn contour_contains(stroke: &Stroke, x: f32, y: f32) -> bool {
     if points.iter().any(|p|p.pressure<=FILL_RING_BREAK_PRESSURE) {
         let mut inside=false;
         for ring in split_fill_rings(points) {
-            if raw_ring_contains(ring,x,y) {inside=!inside;}
+            if raw_ring_contains(ring,x,y) {inside = !inside;}
         }
         return inside;
     }
@@ -341,6 +341,7 @@ impl Default for FillOptions {
     }
 }
 
+#[cfg(test)]
 pub fn flood_fill_polygon(
     strokes: &[Stroke], point: (f32, f32), canvas: (f32, f32), gap: f32,
 ) -> Option<Vec<StrokePoint>> {
@@ -581,8 +582,8 @@ fn solve_flood_fill(
             +boundary_thickness*0.5+max_line_half+1.5+dilate.max(0.0);
         let grow_steps=(underpaint_world/cell).ceil().clamp(1.0,40.0) as usize;
         let mut boundary = VecDeque::<(usize, usize)>::new();
-        for index in 0..size {
-            if !visited[index] { continue; }
+        for (index, &painted) in visited.iter().enumerate() {
+            if !painted { continue; }
             let x = index % w;
             let y = index / w;
             if x == 0 || y == 0 || x + 1 >= w || y + 1 >= h { continue; }
@@ -648,7 +649,7 @@ fn solve_flood_fill(
             if !covered[pos-1] { add((x,y+1),(x,y)); }
         }
     }
-    if edge_count < 4 || edge_count > 70_000 { return None; }
+    if !(4..=70_000).contains(&edge_count) { return None; }
     let start = *edges.keys().min_by_key(|(x,y)| (*y,*x))?;
     let mut at = start;
     let mut ring = Vec::new();

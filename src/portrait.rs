@@ -54,6 +54,10 @@ impl Pictures {
         self.pending.is_some()
     }
     pub fn remove(&mut self) {
+        // A profile decode that completes later cannot restore a removed photo.
+        if matches!(self.pending, Some((Kind::Profile, _))) {
+            self.pending = None;
+        }
         self.remove = true;
     }
     fn install(&mut self, ctx: &Context, pic: Option<Picture>) -> Option<TextureHandle> {
@@ -161,6 +165,17 @@ impl StickApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remove_cancels_only_the_outstanding_profile_picture() {
+        let mut pictures = Pictures::default();
+        for kind in [Kind::Profile, Kind::Cover] {
+            let (tx, rx) = mpsc::channel();
+            pictures.pending = Some((kind, rx));
+            pictures.remove();
+            assert_eq!(tx.send(Ok(None)).is_ok(), kind == Kind::Cover);
+        }
+    }
+
     #[test]
     fn narrow_images_have_a_bounded_thumbnail_and_round_portrait() {
         for (w, h) in [(8192, 1), (1, 8192), (320, 160)] {

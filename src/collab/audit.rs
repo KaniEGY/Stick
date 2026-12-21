@@ -88,6 +88,25 @@ impl HostShared {
 mod tests {
     use super::*;
     #[test]
+    fn nested_symbols_are_stable_across_independent_deserializations() {
+        let mut doc = AniProject::default();
+        let mut symbol: crate::project::Symbol = serde_json::from_str("{}").unwrap();
+        for i in (1..=30).rev() {
+            symbol.nested_keyframes.insert(i, vec![]);
+        }
+        doc.library_symbols.insert("motion".into(), symbol);
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        let other = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(fingerprint(other), fingerprint(doc.clone()));
+        let before = fingerprint(doc.clone());
+        doc.library_symbols
+            .get_mut("motion")
+            .unwrap()
+            .nested_keyframes
+            .remove(&5);
+        assert_ne!(before, fingerprint(doc));
+    }
+    #[test]
     fn reconcile_restores_missing_peer_without_overwriting_unsent_work() {
         let mut source = AniProject::default();
         owned_layers::start(&mut source);

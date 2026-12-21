@@ -6,6 +6,38 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use opus::{Application, Bitrate, Channels, Decoder, Encoder, Signal};
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicU8;
+
+/// These controls belong to this listener only. No settings or meter readings
+/// are carried in a voice packet or written into the project.
+struct Levels {
+    volume: AtomicU8,
+    peak: AtomicU8,
+}
+impl Default for Levels {
+    fn default() -> Self {
+        Self {
+            volume: AtomicU8::new(85),
+            peak: AtomicU8::new(0),
+        }
+    }
+}
+impl Levels {
+    fn sample(&self, block: &Block) {
+        let peak = block
+            .iter()
+            .filter(|v| v.is_finite())
+            .fold(0f32, |p, v| p.max(v.abs()));
+        let value = (peak.clamp(0., 1.) * 100.).round() as u8;
+        // Fast attack, slower release. Keep it readable at the UI polling rate.
+        let last = self.peak.load(Ordering::Relaxed);
+        self.peak
+            .store(value.max(last.saturating_sub(5)), Ordering::Relaxed);
+    }
+    fn gain(&self) -> f32 {
+        self.volume.load(Ordering::Relaxed).min(100) as f32 / 100.
+    }
+}
 
 const RATE: u32 = 24000;
 const SAMPLES: usize = 480;
@@ -117,16 +149,27 @@ impl rodio::Source for Output {
     }
 }
 struct Talker {
-    _sink: rodio::Sink,
+    sink: rodio::Sink,
     decoder: Decoder,
     queue: Arc<Mutex<Jitter>>,
     last: Instant,
 }
-fn playback(rx: mpsc::Receiver<Audio>, active: &AtomicBool) -> Result<(), String> {
+fn playback(rx: mpsc::Receiver<Audio>, active: &AtomicBool, levels: &Levels) -> Result<(), String> {
     let (_stream, handle) = rodio::OutputStream::try_default().map_err(|e| e.to_string())?;
     let mut talkers: HashMap<u64, Talker> = HashMap::new();
+    let mut gain = levels.gain();
     while active.load(Ordering::Acquire) {
-        let item = rx.recv_timeout(Duration::from_millis(250));
+        let item = rx.recv_timeout(Duration::from_millis(80));
+        if !active.load(Ordering::Acquire) {
+            break;
+        }
+        let next = levels.gain();
+        if next != gain {
+            gain = next;
+            for t in talkers.values() {
+                t.sink.set_volume(gain);
+            }
+        }
         talkers.retain(|_, t| t.last.elapsed() < Duration::from_secs(2));
         let (id, data, when) = match item {
             Ok(x) => x,
@@ -143,7 +186,7 @@ fn playback(rx: mpsc::Receiver<Audio>, active: &AtomicBool) -> Result<(), String
             let sink = rodio::Sink::try_new(&handle).map_err(|e| e.to_string())?;
             let decoder = Decoder::new(RATE, Channels::Mono).map_err(|e| e.to_string())?;
             let queue = Arc::new(Mutex::new(Jitter::default()));
-            sink.set_volume(0.85);
+            sink.set_volume(gain);
             sink.append(Output {
                 queue: queue.clone(),
                 block: [0.; SAMPLES],
@@ -152,7 +195,7 @@ fn playback(rx: mpsc::Receiver<Audio>, active: &AtomicBool) -> Result<(), String
             talkers.insert(
                 id,
                 Talker {
-                    _sink: sink,
+                    sink,
                     decoder,
                     queue,
                     last: when,
@@ -302,7 +345,12 @@ fn open<T: cpal::SizedSample + Copy + 'static>(
         )
         .map_err(|e| e.to_string())
 }
-fn record(active: &AtomicBool, running: &AtomicBool, send: impl Fn(String)) -> Result<(), String> {
+fn record(
+    active: &AtomicBool,
+    running: &AtomicBool,
+    levels: &Levels,
+    send: impl Fn(String),
+) -> Result<(), String> {
     let dev = cpal::default_host()
         .default_input_device()
         .ok_or("No microphone / مفيش مايك")?;
@@ -340,11 +388,12 @@ fn record(active: &AtomicBool, running: &AtomicBool, send: impl Fn(String)) -> R
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(data) if active.load(Ordering::Acquire) && running.load(Ordering::Acquire) => {
+                levels.sample(&data);
                 let mut buf = [0; MAX_BYTES];
                 let size = enc
                     .encode_float(&data, &mut buf)
                     .map_err(|e| e.to_string())?;
-                if size > 1 {
+                if size > 1 && active.load(Ordering::Acquire) && running.load(Ordering::Acquire) {
                     send(B64.encode(&buf[..size]));
                 }
             }
@@ -359,6 +408,7 @@ fn record(active: &AtomicBool, running: &AtomicBool, send: impl Fn(String)) -> R
 pub(super) struct Devices {
     pub(super) speaker: Speaker,
     mic: Mutex<Arc<AtomicBool>>,
+    levels: Levels,
     hear: Mutex<Arc<AtomicBool>>,
     pub(super) error: Mutex<Option<String>>,
 }
@@ -370,6 +420,22 @@ impl Devices {
     }
 }
 impl OnlineSession {
+    pub(crate) fn mic_level(&self) -> u8 {
+        if self.mic() {
+            self.devices.levels.peak.load(Ordering::Relaxed)
+        } else {
+            0
+        }
+    }
+    pub(crate) fn speaker_volume(&self) -> u8 {
+        self.devices.levels.volume.load(Ordering::Relaxed)
+    }
+    pub(crate) fn set_speaker_volume(&self, value: u8) {
+        self.devices
+            .levels
+            .volume
+            .store(value.min(100), Ordering::Relaxed);
+    }
     pub(crate) fn mic(&self) -> bool {
         self.devices.mic.lock().unwrap().load(Ordering::Acquire)
     }
@@ -378,6 +444,7 @@ impl OnlineSession {
     }
     pub(crate) fn set_mic(&self, on: bool) {
         let mut state = self.devices.mic.lock().unwrap();
+        self.devices.levels.peak.store(0, Ordering::Relaxed);
         state.store(false, Ordering::Release);
         if !on || self.rules.muted.contains(&self.member_id()) || self.member_id() == u64::MAX {
             return;
@@ -391,7 +458,7 @@ impl OnlineSession {
             self.devices.clone(),
         );
         thread::spawn(move || {
-            if let Err(err) = record(&active, &running, |body| {
+            if let Err(err) = record(&active, &running, &devices.levels, |body| {
                 if let Some(h) = &host {
                     h.voice(0, body);
                 } else if let Some(out) = &tx {
@@ -402,7 +469,9 @@ impl OnlineSession {
                     });
                 }
             }) {
-                *devices.error.lock().unwrap() = Some(err);
+                if active.load(Ordering::Acquire) {
+                    *devices.error.lock().unwrap() = Some(err);
+                }
             }
             active.store(false, Ordering::Release);
         });
@@ -420,8 +489,10 @@ impl OnlineSession {
         *state = active.clone();
         let devices = self.devices.clone();
         thread::spawn(move || {
-            if let Err(err) = playback(rx, &active) {
-                *devices.error.lock().unwrap() = Some(err);
+            if let Err(err) = playback(rx, &active, &devices.levels) {
+                if active.load(Ordering::Acquire) {
+                    *devices.error.lock().unwrap() = Some(err);
+                }
             }
             active.store(false, Ordering::Release);
         });
@@ -454,6 +525,23 @@ pub(super) fn test_bytes(body: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn volume_is_local_and_meter_recovers_from_loud_peaks() {
+        let first = Levels::default();
+        let second = Levels::default();
+        first.volume.store(0, Ordering::Relaxed);
+        assert_eq!(first.gain(), 0.);
+        assert_eq!(second.gain(), 0.85);
+        first.sample(&[0.125; SAMPLES]);
+        assert_eq!(first.peak.load(Ordering::Relaxed), 13);
+        first.sample(&[-1.5; SAMPLES]);
+        assert_eq!(first.peak.load(Ordering::Relaxed), 100);
+        for _ in 0..20 {
+            first.sample(&[0.; SAMPLES]);
+        }
+        assert_eq!(first.peak.load(Ordering::Relaxed), 0);
+        assert_eq!(second.peak.load(Ordering::Relaxed), 0);
+    }
     #[test]
     fn opus_roundtrip_keeps_one_second_and_pitch_at_device_rates() {
         use rodio::Source;

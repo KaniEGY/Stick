@@ -367,10 +367,17 @@ pub struct Symbol {
     pub name: String,
     #[serde(default)]
     pub strokes: Vec<Stroke>,
-    #[serde(default)]
+    // Canonical ordering also covers nested animation keys during room audits.
+    #[serde(default, serialize_with="sorted_nested_frames")]
     pub nested_keyframes: HashMap<usize, Vec<Stroke>>,
     #[serde(default = "default_one")]
     pub nested_total_frames: usize,
+}
+
+fn sorted_nested_frames<S: serde::Serializer>(
+    frames: &HashMap<usize, Vec<Stroke>>, serializer:S
+) -> Result<S::Ok,S::Error> {
+    frames.iter().collect::<std::collections::BTreeMap<_,_>>().serialize(serializer)
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

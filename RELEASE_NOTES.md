@@ -1,4 +1,4 @@
-# Stick 4.8.0
+# Stick 4.8.1
 
 **Stick من صنع هادي** · **Created by Hady** · [ابلكاش انميشن على يوتيوب](https://www.youtube.com/@%D8%A7%D8%A8%D9%84%D9%83%D8%A7%D8%B4-%D8%A7%D9%86%D9%85%D9%8A%D8%B4%D9%86)
 
@@ -6,30 +6,28 @@
 
 ### إيه الجديد؟
 
-- احفظ نسخة من مشاريعك القديمة قبل التحديث. Stick بيفتح المشاريع السابقة، والحفظ الجديد بيستخدم صيغة ٩. في الأونلاين استخدموا «تحديث البرنامج» على كل الأجهزة وافتحوا غرفة جديدة ببروتوكول ١٢.
-- في مكتبة الفرش جرّب «شعيرات جافة» من التلوين و«نسيج الكتان» من الخامات. قوة الضغط بتغيّر كثافة اللون.
-- افتح «إعدادات القلم» وجرّب الضغط على الكانفا. Windows Ink بيشتغل تلقائيًا. تقدر تختار WinTab لو تعريف التابلت بيدعمه أو egui للرجوع لطريقة الإدخال السابقة.
-- من «مثبت اليد وشكل الفرشة والديناميكية» تقدر تشغّل أو توقف تسريع فرش الخامات بكارت الشاشة.
-- في التايم لاين اضغط على أول فريم وبعدها Shift مع الضغط على آخر فريم لتحديد نطاق في نفس اللير. استخدم Home وEnd للبداية والنهاية، وAlt مع السهم اليمين أو الشمال للتنقل بين علامات اللير.
+- من الرئيسية اختار «تحديث البرنامج» على أجهزة الغرفة عشان الكل يستفيد من الإصلاحات. صيغة المشروع ٩ واتصال الغرف ١٢ زي الإصدار السابق.
+- وأنت بترسم اضغط Esc أو Ctrl+Z قبل ما ترفع إيدك عشان تلغي الخط أو الشكل من غير ما تخسر سجل الإعادة. Ctrl+S بيثبّت خط الفرشة ويحفظ المشروع.
+- من «الأعضاء والصوت» شغّل المايك عشان تشوف مستوى صوتك. شغّل السماعة عشان تظبط صوت الغرفة عندك من غير ما تغيّر الصوت عند حد تاني.
 
 ### المشاكل اللي اتصلحت
 
-- التايم لاين بيتخطّى الليرات البعيدة عن الشاشة وقت التصفح مع الحفاظ على أماكن الفريمات وترتيب الليرات. اختيار مجموعات كبيرة بقى أقل تكلفة.
-- الخطوط ذات الخامات بتعيد استخدام بيانات الطبعات عند التحريك والتكبير وتغيير اللون. مسار العرض السابق متاح للأجهزة غير المتوافقة.
-- النسخ القديمة من الغرف بتظهر بتنبيه للتحديث قبل الدخول عشان اختلاف دعم الفرش ما يقطعش الاتصال وقت الرسم.
+- الخطوط الطويلة بتكمل بعد حد النقاط مع الاحتفاظ بأهم الانحناءات وتغيّرات الضغط. الرسم بين مفتاحين بيبدأ من الوضع اللي شايفه على الكانفا.
+- إضافة خط والتراجع عنه على فريم موجود في الغرفة بقوا محتاجين نسخ بيانات أقل. المعاينة بتتبع اللير لو ترتيبه اتغيّر، وتقليل مدة لير زميلك مش بيحرّك القلم أثناء الرسم.
+- لو البحث عن الغرف رجع ناقص وفاضي، القائمة بتحتفظ بآخر نتيجة لحد ٣٠ ثانية. اتصلحت مشكلة رجوع الصورة الشخصية بعد حذفها، وبقى البرنامج بيتجاهل أحداث الجلسة القديمة بعد نقل الاستضافة.
+- البرنامج بيراجع محتوى المشروع بعد ضغطه وقبل استبدال النسخة القديمة. التصدير بيرفض اسم الملف لو امتداده غلط أو مستخدم في المشروع، وبيراجع طلب الإلغاء بعد كتابة البيانات على القرص.
 
 ## English (US)
 
 ### What's new
 
-- Keep a separate copy of older projects. Stick opens previous files and saves in schema 9. Use Check for updates on every computer and reopen the room together on protocol 12.
-- Try Bristle in Painting and Linen in Texture. Pen pressure controls ink density.
-- Open Pen settings for a live pressure meter. Windows Ink is automatic. Select WinTab for supported tablet drivers or egui for the previous input path.
-- The brush library includes a GPU textured brushes switch under Stabilizer, tip & dynamics.
-- Shift-click the second endpoint to select a range on one layer. Home and End jump to the timeline boundaries. Alt with the left or right arrow visits the previous or next annotation on that layer.
+- Use Check for updates on all room devices to get the fixes. Project schema 9 and room protocol 12 are unchanged.
+- Press Esc or Ctrl+Z before releasing the pen to discard a stroke or shape and keep your redo history. Ctrl+S commits a freehand stroke before saving.
+- Open People & voice. Turn on the mic to see the input meter, or enable listening to adjust your own playback volume for this session.
 
 ### Bugs fixed
 
-- Large timelines skip offscreen tracks while browsing and use faster selection lookups. Media track ranges take a single pass per layer.
-- Textured strokes can reuse cached GPU geometry across zoom, rotation and tint changes. Unsupported targets retain the existing renderer.
-- Older rooms show an update notice before joining to avoid disconnects when new brush strokes arrive.
+- Long strokes keep drawing at the point limit while retaining prominent turns and pressure changes. Drawing between keyframes starts from the visible interpolated pose.
+- Adding and undoing strokes on an existing room keyframe copies less data. Live strokes follow reordered layers. Shortening a remote track keeps an active pen in place.
+- An incomplete empty room scan retains previous results for up to 30 seconds. A pending import can no longer restore a removed portrait. Stale events after host handoff are discarded.
+- Stick checks the compressed project against the original before replacing a save. Exports reject incompatible extensions and imported source paths, and check cancellation again after flushing to disk.

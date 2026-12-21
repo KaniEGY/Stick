@@ -17,6 +17,11 @@ pub fn order(p: &AniProject) -> Vec<u64> {
     p.layers.iter().map(|l| l.room_key).collect()
 }
 pub fn assign(p: &mut AniProject, user: u64) {
+    // The high 32 bits store user + 1. A pending join uses u64::MAX.
+    // Wait for an assigned identity instead of overflowing into host space.
+    if user >= u64::from(u32::MAX) {
+        return;
+    }
     let mut used: HashSet<_> = order(p).into_iter().collect();
     for l in &mut p.layers {
         if l.room_key != 0 {
@@ -149,6 +154,12 @@ impl Delta {
             if layer == before {
                 continue;
             }
+            if owner(key) == user {
+                if let Some(ink) = crate::online_ink::Change::tail(before, layer) {
+                    d.edits.push((key, vec![ProjectEdit::Ink(ink)]));
+                    continue;
+                }
+            }
             let mut prior = before.clone();
             prior.visible = layer.visible;
             if prior == *layer {
@@ -192,10 +203,39 @@ impl Delta {
         Ok(Some(d))
     }
 
+    pub(crate) fn single_ink(&self) -> Option<(u64, &crate::online_ink::Change)> {
+        if self.layout.is_some() || !self.created.is_empty() || !self.globals.is_empty() {
+            return None;
+        }
+        let [(key, ops)] = self.edits.as_slice() else {
+            return None;
+        };
+        let [ProjectEdit::Ink(change)] = ops.as_slice() else {
+            return None;
+        };
+        (change.layer == 0).then_some((*key, change))
+    }
+
     // Validate and prepare every mutation before touching the live document.
     pub fn apply(&self, p: &mut AniProject, user: u64, reorder: bool) -> Result<(), String> {
         if self.duration > 20000 || self.edits.len() > 256 || self.created.len() > 256 {
             return Err("Invalid room edit".into());
+        }
+        if let Some((key, change)) = self.single_ink() {
+            if owner(key) != user {
+                return Err("Another artist owns this layer".into());
+            }
+            let index = p
+                .layers
+                .iter()
+                .position(|l| l.room_key == key)
+                .ok_or("Missing room layer")?;
+            // apply_at validates the entire operation before the first write.
+            change.apply_at(p, index)?;
+            p.total_frames = p
+                .content_end()
+                .min(crate::timeline_ops::MAX_TIMELINE_FRAMES);
+            return Ok(());
         }
         let mut removed = HashSet::new();
         if let Some((base, next)) = &self.layout {
@@ -219,10 +259,11 @@ impl Delta {
             return Err("Missing room layout".into());
         }
         for l in &self.created {
-            if !(1..=20000).contains(&l.exposure_end) || l.keyframes
-                .keys()
-                .chain(l.annotations.keys())
-                .any(|k| !(1..=20000).contains(k))
+            if !(1..=20000).contains(&l.exposure_end)
+                || l.keyframes
+                    .keys()
+                    .chain(l.annotations.keys())
+                    .any(|k| !(1..=20000).contains(k))
                 || l.keyframes
                     .values()
                     .any(|f| f.media_items.iter().any(|m| !m.path.is_empty()))
@@ -285,8 +326,14 @@ impl Delta {
         }
         // Derive playback length from the merged layers, never from the
         // sender's possibly stale view of another artist's duration.
-        if self.duration > 0 || self.layout.is_some() || !self.edits.is_empty() || !self.globals.is_empty() {
-            p.total_frames = p.content_end().min(crate::timeline_ops::MAX_TIMELINE_FRAMES);
+        if self.duration > 0
+            || self.layout.is_some()
+            || !self.edits.is_empty()
+            || !self.globals.is_empty()
+        {
+            p.total_frames = p
+                .content_end()
+                .min(crate::timeline_ops::MAX_TIMELINE_FRAMES);
         }
         Ok(())
     }
@@ -432,7 +479,25 @@ impl crate::StickApp {
             self.layer_effect_window = None;
             self.layer_preview_cache.clear();
         }
-        self.timeline_length = self.project.total_frames;
+        // Respect a deliberate preview beyond the last cell and never move
+        // the artist's pen mid-stroke when a peer shortens their track.
+        let length = self.project.total_frames.max(1);
+        if length < self.timeline_length
+            && self.current_frame <= self.timeline_length
+            && self.current_frame > length
+            && self.current_stroke.is_none()
+            && !self.canvas_primary_capture
+        {
+            self.current_frame = length;
+            self.clear_cel_selection();
+        }
+        self.loop_start_frame = self.loop_start_frame.clamp(1, length);
+        self.loop_end_frame = if !self.loop_enabled && self.loop_end_frame == self.timeline_length {
+            length
+        } else {
+            self.loop_end_frame.clamp(self.loop_start_frame, length)
+        };
+        self.timeline_length = length;
         self.canvas_width_edit = self.project.width;
         self.canvas_height_edit = self.project.height;
     }
@@ -445,6 +510,77 @@ mod tests {
         p.layers.insert(0, AniProject::default().layers.remove(0));
         assign(p, user);
     }
+    #[test]
+    fn layer_identity_waits_for_a_valid_room_member() {
+        let mut doc = AniProject::default();
+        for user in [u64::MAX, u64::from(u32::MAX), 1 << 32] {
+            assign(&mut doc, user);
+            assert!(!protected(&doc));
+        }
+        assign(&mut doc, 2);
+        assert_eq!(owner(doc.layers[0].room_key), 2);
+    }
+
+    #[test]
+    fn single_ink_keeps_the_other_frames_and_validates_the_owner() {
+        let mut base = AniProject::default();
+        start(&mut base);
+        new_layer(&mut base, 7);
+        base.layers[0].keyframes.entry(6).or_default().label = "other".into();
+        base.total_frames = 6;
+        let mut next = base.clone();
+        let mut stroke: crate::project::Stroke = serde_json::from_str("{}").unwrap();
+        stroke.ink_id = 77;
+        next.layers[0]
+            .keyframes
+            .entry(1)
+            .or_default()
+            .strokes
+            .push(stroke);
+        let edit = Delta::between(&base, &next, 7, true).unwrap().unwrap();
+        assert!(edit.single_ink().is_some());
+        let mut peer = base.clone();
+        let label = peer.layers[0].keyframes[&6].label.as_ptr();
+        assert!(edit.apply(&mut peer, 5, true).is_err());
+        assert_eq!(peer, base);
+        edit.apply(&mut peer, 7, true).unwrap();
+        assert_eq!(peer, next);
+        assert!(edit.apply(&mut peer, 7, true).is_err());
+        assert_eq!(peer, next);
+        assert_eq!(peer.layers[0].keyframes[&6].label.as_ptr(), label);
+        Delta::between(&next, &base, 7, true)
+            .unwrap()
+            .unwrap()
+            .apply(&mut peer, 7, true)
+            .unwrap();
+        assert_eq!(peer, base);
+        next.layers[0].keyframes.entry(6).or_default().label = "changed".into();
+        let batch = Delta::between(&base, &next, 7, true).unwrap().unwrap();
+        assert!(batch.single_ink().is_none());
+        batch.apply(&mut peer, 7, true).unwrap();
+        assert_eq!(peer, next);
+    }
+
+    #[test]
+    fn shortening_a_peer_track_clamps_transport_but_does_not_move_the_pen() {
+        let mut app = crate::StickApp::new(&egui::Context::default());
+        app.timeline_length = 40;
+        app.current_frame = 36;
+        app.loop_start_frame = 30;
+        app.loop_end_frame = 40;
+        app.project.total_frames = 12;
+        app.remap_layers(None, false);
+        assert_eq!(
+            (app.current_frame, app.loop_start_frame, app.loop_end_frame),
+            (12, 12, 12)
+        );
+        app.current_stroke = Some(serde_json::from_str("{}").unwrap());
+        app.project.total_frames = 3;
+        app.remap_layers(None, false);
+        assert_eq!(app.current_frame, 12);
+        assert!(app.current_stroke.is_some());
+    }
+
     #[test]
     fn stable_key_survives_concurrent_additions_and_personal_undo() {
         let mut original = AniProject::default();

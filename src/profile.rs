@@ -38,7 +38,7 @@ pub fn xp_required_for_level(level: u32) -> u64 {
     let mut xp = 150u64;
     for _ in 1..level {
         let next = (xp / 100).saturating_mul(115)
-            .saturating_add(((xp % 100) * 115 + 99) / 100);
+            .saturating_add(((xp % 100) * 115).div_ceil(100));
         if next <= xp { return u64::MAX; } // overflow guard
         xp = next;
     }
@@ -229,7 +229,7 @@ pub fn level_up_message(variant: usize, is_arabic: bool) -> String {
     let second = idx % 25;
     if is_arabic {
         let base = format!("{} {}", AR_OPENINGS[first], AR_ENDINGS[second]);
-        if variant % 3 == 0 {
+        if variant.is_multiple_of(3) {
             format!("{} {}", base,
                 AR_BONUS_LEVEL_UP_LINES[(variant / 3) % AR_BONUS_LEVEL_UP_LINES.len()])
         } else {

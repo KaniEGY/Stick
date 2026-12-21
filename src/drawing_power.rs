@@ -306,7 +306,7 @@ pub fn vector_erase_at(strokes:&mut Vec<Stroke>,pos:(f32,f32),radius:f32,mode:Ve
         }
         intersections.sort_by(f32::total_cmp);
         intersections.dedup_by(|a,b|(*a-*b).abs()<1.0);
-        let before=intersections.iter().copied().filter(|d|*d<cursor_d-0.5).last().unwrap_or(0.0);
+        let before=intersections.iter().copied().rfind(|d|*d<cursor_d-0.5).unwrap_or(0.0);
         let after=intersections.iter().copied().find(|d|*d>cursor_d+0.5).unwrap_or(total);
         (before,after)
     };

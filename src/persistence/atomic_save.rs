@@ -2,7 +2,7 @@ use crate::persistence::sniff::sniff_project_bytes;
 use crate::project::{AniProject, PROJECT_SCHEMA_VERSION};
 use serde::Serialize;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -47,14 +47,24 @@ pub fn serialize_and_compress_project(project: &AniProject) -> Result<Vec<u8>, S
         project: clean_proj,
     };
 
-    let json = serde_json::to_vec(&env)
-        .map_err(|e| format!("فشل تحويل بيانات المشروع إلى JSON: {}", e))?;
-    let compressed = zstd::encode_all(&json[..], 3)
-        .map_err(|e| format!("فشل ضغط ملف المشروع: {}", e))?;
+    // Buffer the serializer's small writes. Only the compressed output and
+    // the read-back pass need storage, not two parallel raw JSON documents.
+    let encoder = zstd::stream::write::Encoder::new(Vec::new(), 3)
+        .map_err(|e| format!("تعذر بدء ضغط المشروع: {e}"))?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, encoder);
+    serde_json::to_writer(&mut writer, &env)
+        .map_err(|e| format!("تعذر كتابة بيانات المشروع: {e}"))?;
+    let compressed = writer.into_inner().map_err(|e| e.to_string())?
+        .finish().map_err(|e| format!("فشل ضغط ملف المشروع: {e}"))?;
 
-    // التحقق الذاتي قبل لمس القرص: تأكد أن البيانات المضغوطة قابلة للقراءة
-    sniff_project_bytes(&compressed)
-        .map_err(|e| format!("فشل التحقق الداخلي من سلامة البيانات قبل الحفظ: {}", e))?;
+    // A well-formed JSON envelope is insufficient. In particular a NaN gets
+    // encoded as null, which would leave the artist with an unreadable file.
+    let (restored, _) = sniff_project_bytes(&compressed)
+        .and_then(super::migration::decode_and_migrate)
+        .map_err(|e| format!("فشل التحقق الداخلي من سلامة البيانات قبل الحفظ: {e}"))?;
+    if restored != *clean_proj {
+        return Err("تعذر استرجاع كل بيانات المشروع. ملفك الأصلي لم يتغير.".into());
+    }
 
     Ok(compressed)
 }
@@ -267,6 +277,21 @@ mod tests {
         let dir=std::env::temp_dir().join(format!("stick-{}-{}-{}",name,std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn invalid_edit_cannot_replace_a_good_project_or_backup() {
+        let dir = temp("readback");
+        let target = dir.join("drawing.stick");
+        let mut p = AniProject::default();
+        save_project_atomic(&p, &target).unwrap();
+        let before = fs::read(&target).unwrap();
+        p.layers[0].opacity = f32::NAN;
+        assert!(save_project_atomic(&p, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), before);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(crate::persistence::open_project_safe(&target).unwrap().project, AniProject::default());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

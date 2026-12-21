@@ -7,6 +7,8 @@ const LIMIT: usize = 96;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Preview {
     layer: usize,
+    #[serde(default)]
+    layer_key: u64,
     frame: usize,
     color: [u8; 4],
     width: f32,
@@ -31,6 +33,12 @@ impl Preview {
             && (1..=LIMIT).contains(&self.points.len())
             && self.points.iter().flatten().all(|x| x.abs() <= 65536.)
     }
+    fn target<'a>(&self, doc: &'a AniProject) -> Option<&'a crate::Layer> {
+        if self.layer_key == 0 {
+            return doc.layers.get(self.layer);
+        }
+        doc.layers.iter().find(|l| l.room_key == self.layer_key)
+    }
     pub fn paint(
         &self,
         doc: &AniProject,
@@ -39,7 +47,7 @@ impl Preview {
         scale: f32,
         to_screen: &impl Fn(egui::Pos2) -> egui::Pos2,
     ) {
-        let Some(layer) = doc.layers.get(self.layer) else {
+        let Some(layer) = self.target(doc) else {
             return;
         };
         if !layer.visible || frame != self.frame {
@@ -71,6 +79,7 @@ impl Sender {
     pub fn next(
         &mut self,
         layer: usize,
+        layer_key: u64,
         frame: usize,
         stroke: Option<&Stroke>,
         now: Instant,
@@ -89,6 +98,7 @@ impl Sender {
         color[3] = (color[3] as f32 * s.opacity.clamp(0., 1.)) as u8;
         let p = Preview {
             layer,
+            layer_key,
             frame,
             color,
             width: s.base_width,
@@ -107,6 +117,33 @@ impl Sender {
 mod tests {
     use super::*;
     #[test]
+    fn brush_preview_follows_layer_reordering_and_vanishes_on_deletion() {
+        let mut doc = AniProject::default();
+        doc.layers.push(doc.layers[0].clone());
+        crate::owned_layers::start(&mut doc);
+        let key = doc.layers[0].room_key;
+        let preview = Preview {
+            layer: 0,
+            layer_key: key,
+            frame: 1,
+            width: 2.,
+            color: [0; 4],
+            points: vec![[0., 0.]],
+        };
+        doc.layers.swap(0, 1);
+        assert_eq!(preview.target(&doc).unwrap().room_key, key);
+        doc.layers.pop();
+        assert!(preview.target(&doc).is_none());
+        let mut json = serde_json::to_value(preview).unwrap();
+        json.as_object_mut().unwrap().remove("layer_key");
+        assert_eq!(
+            serde_json::from_value::<Preview>(json)
+                .unwrap()
+                .target(&doc),
+            doc.layers.first()
+        );
+    }
+    #[test]
     fn preview_has_bounded_payload_keeps_endpoints_and_clears_immediately() {
         let mut s: Stroke = serde_json::from_str("{}").unwrap();
         s.points = (0..20000)
@@ -118,13 +155,13 @@ mod tests {
             .collect();
         let mut tx = Sender::default();
         let now = Instant::now();
-        let p = tx.next(0, 1, Some(&s), now).unwrap().unwrap();
+        let p = tx.next(0, 0, 1, Some(&s), now).unwrap().unwrap();
         assert_eq!(p.points.len(), LIMIT);
         assert_eq!(p.points[0][0], 0.);
         assert_eq!(p.points.last().unwrap()[0], 19999.);
-        assert_eq!(tx.next(0, 1, Some(&s), now), None);
-        assert_eq!(tx.next(0, 1, None, now), Some(None));
-        assert_eq!(tx.next(0, 1, None, now), None);
-        assert!(tx.next(0, 1, Some(&s), now).is_some());
+        assert_eq!(tx.next(0, 0, 1, Some(&s), now), None);
+        assert_eq!(tx.next(0, 0, 1, None, now), Some(None));
+        assert_eq!(tx.next(0, 0, 1, None, now), None);
+        assert!(tx.next(0, 0, 1, Some(&s), now).is_some());
     }
 }

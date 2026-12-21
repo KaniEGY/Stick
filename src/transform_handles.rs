@@ -16,6 +16,7 @@ pub const TRANSLATE_OFFSET_PX: f32 = 52.0;
 /// hotspot used by input hit-testing. Free Transform uses a symmetric gizmo,
 /// so offsetting the icon would make the visible mouse appear detached from
 /// the real click/drag coordinate.
+#[cfg(test)]
 pub fn cursor_rect_at_hotspot(
     cursor_screen: egui::Pos2,
     icon_size: f32,

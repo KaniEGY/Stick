@@ -339,7 +339,7 @@ fn download_with_transport_fallback<F: FnMut(u64, u64)>(
 
     for attempt in 1..=3 {
         let _=std::fs::remove_file(destination);
-        match download_with_ureq_once(info,destination,|done,total|on_progress(done,total)) {
+        match download_with_ureq_once(info,destination,&mut on_progress) {
             Ok(())=>{
                 match verify_downloaded_package(info,destination) {
                     Ok(())=>return Ok(()),
@@ -373,7 +373,7 @@ fn download_with_transport_fallback<F: FnMut(u64, u64)>(
 }
 
 pub fn download_verified_with_progress<F: FnMut(u64, u64)>(
-    info: &ReleaseInfo, current_exe: &Path, mut on_progress: F,
+    info: &ReleaseInfo, current_exe: &Path, on_progress: F,
 ) -> Result<PathBuf, String> {
     let official = info.url.starts_with(RELEASE_URL_PREFIX)
         && (info.url.ends_with("/Stick-update.zip") || info.url.ends_with("/Stick.exe"));
@@ -397,7 +397,7 @@ pub fn download_verified_with_progress<F: FnMut(u64, u64)>(
     let download_result=download_with_transport_fallback(
         info,
         &package_tmp,
-        |done,total|on_progress(done,total),
+        on_progress,
     );
 
     if let Err(error)=download_result {
@@ -412,7 +412,7 @@ pub fn download_verified_with_progress<F: FnMut(u64, u64)>(
 fn stage_verified_package(info: &ReleaseInfo, package_tmp: &Path, extracted_tmp: &Path, staged: &Path) -> Result<(), String> {
     let prepare_result = if info.url.ends_with("/Stick-update.zip") {
         (|| -> Result<(), String> {
-            let package = std::fs::File::open(&package_tmp)
+            let package = std::fs::File::open(package_tmp)
                 .map_err(|e| format!("Couldn't open the downloaded update package: {e}"))?;
             let mut archive = zip::ZipArchive::new(package)
                 .map_err(|e| format!("The update ZIP is invalid: {e}"))?;
@@ -421,13 +421,13 @@ fn stage_verified_package(info: &ReleaseInfo, package_tmp: &Path, extracted_tmp:
             if entry.is_dir() || !(1024..=MAX_EXE_SIZE).contains(&entry.size()) {
                 return Err("The Stick.exe inside the update ZIP has an invalid size.".into());
             }
-            let mut output = std::fs::File::create(&extracted_tmp)
+            let mut output = std::fs::File::create(extracted_tmp)
                 .map_err(|e| format!("Couldn't prepare the updated executable: {e}"))?;
             std::io::copy(&mut entry, &mut output)
                 .map_err(|e| format!("Couldn't extract Stick.exe: {e}"))?;
             output.sync_all().map_err(|e| format!("Couldn't finish extracting Stick.exe: {e}"))?;
 
-            let mut exe = std::fs::File::open(&extracted_tmp)
+            let mut exe = std::fs::File::open(extracted_tmp)
                 .map_err(|e| format!("Couldn't verify extracted Stick.exe: {e}"))?;
             let mut first_bytes = vec![0u8; 4096];
             let n = exe.read(&mut first_bytes).map_err(|e| format!("Couldn't verify Stick.exe: {e}"))?;
@@ -439,7 +439,7 @@ fn stage_verified_package(info: &ReleaseInfo, package_tmp: &Path, extracted_tmp:
         })()
     } else {
         (|| -> Result<(), String> {
-            let mut exe = std::fs::File::open(&package_tmp)
+            let mut exe = std::fs::File::open(package_tmp)
                 .map_err(|e| format!("Couldn't verify the downloaded executable: {e}"))?;
             let mut first_bytes = vec![0u8; 4096];
             let n = exe.read(&mut first_bytes).map_err(|e| format!("Couldn't verify Stick.exe: {e}"))?;
@@ -447,25 +447,25 @@ fn stage_verified_package(info: &ReleaseInfo, package_tmp: &Path, extracted_tmp:
             if !verify_pe_file(&first_bytes) {
                 return Err("The downloaded update is not a valid Windows executable.".into());
             }
-            std::fs::rename(&package_tmp, &extracted_tmp)
+            std::fs::rename(package_tmp, extracted_tmp)
                 .map_err(|e| format!("Couldn't stage the downloaded update: {e}"))?;
             Ok(())
         })()
     };
 
     if let Err(error) = prepare_result {
-        let _ = std::fs::remove_file(&package_tmp);
-        let _ = std::fs::remove_file(&extracted_tmp);
+        let _ = std::fs::remove_file(package_tmp);
+        let _ = std::fs::remove_file(extracted_tmp);
         return Err(error);
     }
-    let _ = std::fs::remove_file(&package_tmp);
+    let _ = std::fs::remove_file(package_tmp);
 
     // Remove an older staged update only after the new executable passes all checks.
     if staged.exists() {
-        std::fs::remove_file(&staged)
+        std::fs::remove_file(staged)
             .map_err(|e| format!("Can't remove a previous update package: {e}"))?;
     }
-    std::fs::rename(&extracted_tmp, &staged)
+    std::fs::rename(extracted_tmp, staged)
         .map_err(|e| format!("Couldn't prepare the update for restart: {e}"))?;
     Ok(())
 }

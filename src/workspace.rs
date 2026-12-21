@@ -36,6 +36,10 @@ impl StickApp {
                         close=ui.button(tr(lang,"Done","تم")).clicked();
                     });
                 }
+                ExportTaskState::Cancelled=>{
+                    ui.label(tr(lang,"Export cancelled. Original file unchanged.","تم إلغاء التصدير. الملف الأصلي زي ما هو."));
+                    close=ui.button(tr(lang,"Close","إغلاق")).clicked();
+                }
                 ExportTaskState::Failed(err)=>{
                     ui.colored_label(studio_ui::ROSE,crate::fix_ar(&err));
                     close=ui.button(tr(lang,"Close","إغلاق")).clicked();

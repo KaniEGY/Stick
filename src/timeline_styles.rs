@@ -72,7 +72,7 @@ pub fn draw_header(
     timecodes: bool,
 ) {
     let muted = egui::Color32::from_rgb(119, 147, 171);
-    let major = frame == 1 || frame % 5 == 0;
+    let major = frame == 1 || frame.is_multiple_of(5);
     let bg = if current { egui::Color32::from_rgb(35, 112, 156) }
         else if in_loop { egui::Color32::from_rgb(37, 76, 68) }
         else { egui::Color32::from_rgb(26, 38, 49) };

@@ -39,6 +39,30 @@ pub fn sniff_project_bytes(raw: &[u8]) -> Result<SniffResult, String> {
         raw.to_vec()
     };
 
+    // Current documents can contain millions of points. Skip the drawing
+    // while sniffing the header instead of building a JSON tree for each point.
+    #[derive(serde::Deserialize)]
+    struct Header {
+        magic: String,
+        schema_version: u32,
+        #[serde(rename = "project")]
+        _project: serde::de::IgnoredAny,
+    }
+    if let Ok(header) = serde_json::from_slice::<Header>(&payload) {
+        let schema_version = header.schema_version;
+        if header.magic != "STICK_STUDIO_PROJECT" || schema_version == 0 {
+            return Err("توقيع الملف أو إصدار المشروع غير صالح.".into());
+        }
+        let format = if schema_version > PROJECT_SCHEMA_VERSION {
+            DetectedFormat::NewerUnsupportedSchema { schema_version }
+        } else if is_zstd {
+            DetectedFormat::EnvelopeZstd { schema_version }
+        } else {
+            DetectedFormat::EnvelopeJson { schema_version }
+        };
+        return Ok(SniffResult { format, payload_bytes: payload, was_zstd: is_zstd });
+    }
+
     // 1. محاولة الفحص كـ JSON صريح أولاً
     if let Ok(val) = serde_json::from_slice::<Value>(&payload) {
         let fmt = classify_json_value(&val)?;

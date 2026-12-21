@@ -173,6 +173,7 @@ enum ExportTaskState {
     Idle,
     Running(usize),
     Done(String, PathBuf),
+    Cancelled,
     Failed(String),
 }
 
@@ -502,6 +503,7 @@ fn tr(lang: AppLang, en: &str, ar: &str) -> String {
 // Arabic text is manually split into short, independent lines before shaping.
 // fix_ar() reorders each *entire* logical line, so letting egui wrap one
 // long pre-shaped paragraph would visually scramble the sentence order.
+#[cfg(test)]
 const SUPPORT_MESSAGE_LINES: [(&str, &str); 7] = [
     ("Yes, I'm broke, poor, and barely have enough to eat...",
      "أنا صحيح كحيان وفقير وجربوع ومش لاقي آكل،"),
@@ -519,6 +521,7 @@ const SUPPORT_MESSAGE_LINES: [(&str, &str); 7] = [
      "ممكن يدعمني لو حابب. وبس!"),
 ];
 
+#[cfg(test)]
 fn support_message_lines(lang: AppLang) -> Vec<String> {
     SUPPORT_MESSAGE_LINES.iter().map(|(en, ar)| tr(lang, en, ar)).collect()
 }
@@ -682,7 +685,7 @@ fn tool_display_name(tool: ActiveToolUI, lang: AppLang) -> String {
     tr(lang, en, ar)
 }
 
-fn tool_shortcut<'a>(tool: ActiveToolUI, config: &'a AppConfig) -> &'a str {
+fn tool_shortcut(tool: ActiveToolUI, config: &AppConfig) -> &str {
     match tool {
         ActiveToolUI::SelectNormal => &config.tool_select,
         ActiveToolUI::SelectLasso => &config.tool_lasso,
@@ -2522,7 +2525,9 @@ impl StickApp {
                         if let Err(err) = persistence::atomic_save::write_recovery_snapshot(&self.project, "online_before_join") {
                             self.online_message = format!("Cannot back up local work: {}", err);
                             self.online_session = None;
-                            continue;
+                            // Discard queued edits from the rejected room, never
+                            // let them reach the unsaved local document.
+                            break;
                         }
                     }
                     // A guest's previous local document must not enter room undo history.
@@ -2681,6 +2686,9 @@ impl StickApp {
                         Err(err)=>self.online_message=format!("Host transfer failed: {err}"),
                     }
                     self.status_message=self.online_message.clone();
+                    // The remaining events belong to the old host, including
+                    // its disconnect notification. The new session polls next frame.
+                    break;
                 }
                 OnlineEvent::Notice(message) => {self.status_message=message.clone();self.online_message=message;},
                 OnlineEvent::Disconnected(message) => {
@@ -2704,6 +2712,7 @@ impl StickApp {
                     // A rejected connection must not mark a previously saved project dirty.
                     // Accepted snapshots and actual edits already set the dirty flag.
                     self.status_message = self.online_message.clone();
+                    break;
                 }
             }
         }
@@ -2869,7 +2878,7 @@ impl StickApp {
         self.show_export_studio=false;
         let mut proj_clone = self.project.clone();
         proj_clone.total_frames=self.timeline_length.max(1);
-        if !self.export_audio_enabled {proj_clone.audio_tracks.clear();}
+        let include_audio=self.export_audio_enabled;
         self.stop_playback();
         self.export_progress=Default::default();
         let progress=self.export_progress.clone();
@@ -2881,9 +2890,12 @@ impl StickApp {
         *state_arc.lock().unwrap_or_else(|e|e.into_inner())=ExportTaskState::Running(job.units(&proj_clone));
 
         let result=std::thread::Builder::new().name("Stick export".into()).spawn(move || {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
-                job.run(&proj_clone,&output_path,&progress)
-            )).unwrap_or_else(|_|Err("The encoder stopped. The previous export was preserved.\nالتصدير اتوقف. الملف القديم محفوظ.".into()));
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // Check all imported sources even if audio is disabled for this job.
+                job.check_target(&proj_clone, &output_path, &progress)?;
+                if !include_audio {proj_clone.audio_tracks.clear();}
+                job.run_checked(&proj_clone,&output_path,&progress)
+            })).unwrap_or_else(|_|Err("The encoder stopped. The previous export was preserved.\nالتصدير اتوقف. الملف القديم محفوظ.".into()));
             let mut st = state_arc.lock().unwrap_or_else(|poison| poison.into_inner());
             match res {
                 Ok(_) => {
@@ -2893,6 +2905,7 @@ impl StickApp {
                         output_path.clone(),
                     );
                 }
+                Err(_) if progress.cancel.load(std::sync::atomic::Ordering::Acquire) => *st = ExportTaskState::Cancelled,
                 Err(err) => *st = ExportTaskState::Failed(err),
             }
             ctx.request_repaint();
@@ -2999,7 +3012,7 @@ impl StickApp {
         if !self.project.xp_credited_frames.contains(&self.current_frame) {
             self.project.xp_credited_frames.push(self.current_frame);
             self.user_profile.total_frames_drawn += 1;
-            if self.user_profile.total_frames_drawn % 20 == 0 { award += 50; }
+            if self.user_profile.total_frames_drawn.is_multiple_of(20) { award += 50; }
             self.has_unsaved_changes = true;
         }
         // Count a layer only when it receives a genuine stroke for the first
@@ -3008,7 +3021,7 @@ impl StickApp {
             if !layer.xp_first_paint_rewarded {
                 layer.xp_first_paint_rewarded = true;
                 self.user_profile.total_painted_layers += 1;
-                if self.user_profile.total_painted_layers % 5 == 0 { award += 20; }
+                if self.user_profile.total_painted_layers.is_multiple_of(5) { award += 20; }
                 self.has_unsaved_changes = true;
             }
         }
@@ -3200,7 +3213,7 @@ impl StickApp {
                 if self.bucket_reference_only { l.is_reference }
                 else { self.bucket_reference_all_layers || idx==self.active_layer_idx }
             });
-        let correct_composite=!self.bucket_reference_only && layer.opacity>=0.999
+        let correct_composite = !self.bucket_reference_only && layer.opacity>=0.999
             && layer.effect==LayerEffectPreset::None
             && !self.project.layers.iter().take(self.active_layer_idx)
                 .any(|l|l.visible && l.opacity>0.0 && !l.is_guide);
@@ -3231,7 +3244,7 @@ impl StickApp {
     }
 
     fn undo(&mut self) {
-        if self.view_only() { return; }
+        if self.cancel_live_ink() || self.view_only() { return; }
         while self.undo_stack.last().is_some_and(|entry|entry.project==self.project && entry.timeline_length==self.timeline_length) {
             self.undo_stack.pop();
         }
@@ -3477,16 +3490,16 @@ impl StickApp {
             "vector_width_up"=>{self.edit_selected_vectors("width_up");},
             "vector_width_down"=>{self.edit_selected_vectors("width_down");},
             "toggle_perspective_snap"=>{
-                self.config.perspective_snap_enabled=!self.config.perspective_snap_enabled;
+                self.config.perspective_snap_enabled = !self.config.perspective_snap_enabled;
                 self.config.save();
             }
             "toggle_smart_shape"=>{
-                self.config.smart_shape_enabled=!self.config.smart_shape_enabled;
+                self.config.smart_shape_enabled = !self.config.smart_shape_enabled;
                 self.config.save();
             }
             "fill_selection"=>self.fill_last_selection(),
-            "flip_h"=>self.canvas_flip_h=!self.canvas_flip_h,
-            "flip_v"=>self.canvas_flip_v=!self.canvas_flip_v,
+            "flip_h"=>self.canvas_flip_h = !self.canvas_flip_h,
+            "flip_v"=>self.canvas_flip_v = !self.canvas_flip_v,
             _=>{}
         }
     }
@@ -3675,7 +3688,7 @@ impl StickApp {
                             self.project.pose_guide.apply_body_preset(preset);
                             self.project.pose_guide.visible=true;
                             if !was_visible {
-                                self.pose_edit_mode=!self.pose_rig_locked();
+                                self.pose_edit_mode = !self.pose_rig_locked();
                                 self.pose_drag_joint=None;
                                 self.sync_pose_rig_layer();
                             }
@@ -3735,7 +3748,7 @@ impl StickApp {
                                 self.project.pose_guide.reset_pose_angles();
                                 self.project.pose_guide.visible=true;
                                 if !was_visible {
-                                    self.pose_edit_mode=!self.pose_rig_locked();
+                                    self.pose_edit_mode = !self.pose_rig_locked();
                                     self.sync_pose_rig_layer();
                                 }
                                 self.pose_drag_joint=None;
@@ -3817,7 +3830,7 @@ impl StickApp {
         layer.exposure_at(frame).map(|(k,_)|k)
     }
 
-    fn get_effective_frame_data<'a>(layer: &'a Layer, frame: usize) -> Option<&'a FrameData> {
+    fn get_effective_frame_data(layer: &Layer, frame: usize) -> Option<&FrameData> {
         Self::get_effective_keyframe_index(layer, frame).and_then(|k| layer.keyframes.get(&k))
     }
 
@@ -3867,11 +3880,13 @@ impl StickApp {
         if self.project.layers.get(self.active_layer_idx).is_some() {
             self.commit_timeline_duration(self.current_frame);
         }
+        // A newly edited in-between must start at the pose the artist sees,
+        // including interpolated shapes and animated symbol transforms.
+        let inherited=self.project.layers.get(self.active_layer_idx)
+            .filter(|layer|!layer.keyframes.contains_key(&self.current_frame))
+            .map(|layer|self.project.evaluate_layer_at_frame(layer,self.current_frame));
         if let Some(layer) = self.project.layers.get_mut(self.active_layer_idx) {
-            if !layer.keyframes.contains_key(&self.current_frame) {
-                let inherited = Self::get_effective_keyframe_index(layer, self.current_frame)
-                    .and_then(|k| layer.keyframes.get(&k).cloned())
-                    .unwrap_or_default();
+            if let Some(inherited)=inherited {
                 layer.start_cell(self.current_frame);
                 layer.keyframes.insert(self.current_frame, inherited);
             }
@@ -4175,8 +4190,10 @@ impl StickApp {
             let point_cap=if !stroke.is_vector
                 && stroke.brush_preset==KritaBrushPreset::ChiselMarker
             {10_000}else{20_000};
-            if stroke.points.len() < point_cap && stroke.points.last()
-                .is_none_or(|p| (p.x - point.x).hypot(p.y - point.y) >= sample_spacing) {
+            if stroke.points.last().is_none_or(|p| (p.x - point.x).hypot(p.y - point.y) >= sample_spacing) {
+                if stroke.points.len() >= point_cap {
+                    stroke_geometry::compact_trace(&mut stroke.points,stroke.base_width);
+                }
                 if !stroke.is_vector {
                     if let Some(previous)=stroke.points.last() {
                         self.brush_library.engine.filter(previous,&mut point,stroke.base_width);
@@ -4186,7 +4203,7 @@ impl StickApp {
             }
             return;
         }
-        self.save_undo_state();
+        if self.is_playing {self.stop_playback();}
         let vector = self.active_tool_ui == ActiveToolUI::VectorPen;
         self.current_stroke = Some(Stroke { ink_id: 0,
             points: vec![point], color: self.brush_color, fill_color: None, is_vector: vector,
@@ -4201,6 +4218,18 @@ impl StickApp {
             },
             tip_shape: if vector { self.vector_pen_cap } else { self.brush_tip_shape },
         });
+    }
+
+    fn cancel_live_ink(&mut self) -> bool {
+        if self.current_stroke.is_none() && self.shape_drag_start.is_none() {return false;}
+        self.current_stroke=None;
+        self.shape_drag_start=None;
+        self.shape_drag_current=None;
+        self.extras.straight=false;
+        self.canvas_primary_capture=false;
+        self.stabilized_cursor=None;
+        self.last_pointer_pos=None;
+        true
     }
 
     fn finish_freehand_stroke(&mut self, endpoint: Option<egui::Pos2>, now_time: f64) {
@@ -4247,12 +4276,16 @@ impl StickApp {
     }
 
     fn commit_stroke_with_symmetry(&mut self, stroke: Stroke, now_time: f64) {
+        // Recheck permissions on release. A layer can be locked remotely
+        // while a pen or shape is still in flight.
+        if self.is_active_layer_locked() || stroke.points.is_empty() {return;}
         if let Some(ref sym_name) = self.editing_symbol_name.clone() {
             if self.pixel_selection.is_some() {
                 self.status_message=tr(self.config.lang,"Pixel selection is available on canvas layers, not symbol editing","تحديد البكسلات متاح في طبقات الكانفا، مش تحرير الرموز");
-                self.undo_stack.pop();
                 return;
             }
+            if !self.project.library_symbols.contains_key(sym_name) {return;}
+            self.save_undo_state();
             if let Some(sym) = self.project.library_symbols.get_mut(sym_name) {
                 let kf_strokes = sym.nested_keyframes.entry(self.current_frame).or_insert_with(|| sym.strokes.clone());
                 kf_strokes.push(stroke.clone());
@@ -4266,8 +4299,11 @@ impl StickApp {
         if let Some(mask)=self.pixel_selection.as_ref() {
             strokes_to_add=strokes_to_add.iter().filter_map(|s|
                 raster_patch::clipped(s,self.project.width,self.project.height,mask)).collect();
-            if strokes_to_add.is_empty() {self.undo_stack.pop();return;}
+            if strokes_to_add.is_empty() {return;}
         }
+        if self.project.layers.get(self.active_layer_idx).is_none() {return;}
+        // Capture undo only after clipping succeeds. Cancelled input keeps redo.
+        self.save_undo_state();
         self.ensure_editable_keyframe();
         if let Some(layer) = self.project.layers.get_mut(self.active_layer_idx) {
             let target=&mut layer.keyframes.entry(self.current_frame).or_default().strokes;
@@ -4436,8 +4472,8 @@ impl StickApp {
                         let pivot=(item.x+item.width*0.5,item.y+item.height*0.5);
                         media_transform::scale_around(item,pivot,scale_factor);
                         media_transform::rotate_around(item,pivot,delta_angle_deg.to_radians());
-                        if flip_h { item.flip_h=!item.flip_h; }
-                        if flip_v { item.flip_v=!item.flip_v; }
+                        if flip_h { item.flip_h = !item.flip_h; }
+                        if flip_v { item.flip_v = !item.flip_v; }
                         self.has_unsaved_changes=true;
                     }
                 }
@@ -5809,10 +5845,10 @@ impl StickApp {
                                 }
                                 ActiveToolUI::HandCanvas => {
                                     if ui.button(tr(lang,"Mirror view left/right","عكس الكانفا يمين/شمال")).clicked(){
-                                        self.canvas_flip_h=!self.canvas_flip_h;ui.close_menu();
+                                        self.canvas_flip_h = !self.canvas_flip_h;ui.close_menu();
                                     }
                                     if ui.button(tr(lang,"Flip view top/bottom","عكس الكانفا فوق/تحت")).clicked(){
-                                        self.canvas_flip_v=!self.canvas_flip_v;ui.close_menu();
+                                        self.canvas_flip_v = !self.canvas_flip_v;ui.close_menu();
                                     }
                                     if ui.button(tr(lang, "Reset canvas view", "إرجاع عرض الكانفا")).clicked() {
                                         self.canvas_rotation_deg = 0.0;
@@ -5896,8 +5932,8 @@ impl StickApp {
                     ui.add(egui::Slider::new(&mut item.rotation_deg,-180.0..=180.0)
                         .text(tr(lang,"Rotation (degrees)","الدوران (درجة)")));
                     ui.horizontal(|ui| {
-                        if ui.button(tr(lang,"Flip H","عكس أفقي")).clicked() { item.flip_h=!item.flip_h; }
-                        if ui.button(tr(lang,"Flip V","عكس رأسي")).clicked() { item.flip_v=!item.flip_v; }
+                        if ui.button(tr(lang,"Flip H","عكس أفقي")).clicked() { item.flip_h = !item.flip_h; }
+                        if ui.button(tr(lang,"Flip V","عكس رأسي")).clicked() { item.flip_v = !item.flip_v; }
                         if ui.button(tr(lang,"Reset","إعادة الضبط")).clicked() {
                             item.rotation_deg=0.0; item.flip_h=false; item.flip_v=false;
                         }
@@ -6691,12 +6727,24 @@ impl eframe::App for StickApp {
 
         if pointer_pressed {self.timeline_delete_focus=false;}
         let old_selected_tool = self.active_tool_ui;
+        if !typing_in_textbox && (self.current_stroke.is_some() || self.shape_drag_start.is_some()) {
+            if ctrl_z || ctx.input(|i|i.key_pressed(egui::Key::Escape)) {
+                self.cancel_live_ink();
+            } else if (ctrl_s || ctrl_shift_s) && self.current_stroke.is_some() {
+                self.finish_freehand_stroke(None,now_time);
+                self.canvas_primary_capture=false;
+                self.last_pointer_pos=None;
+                if ctrl_shift_s {self.trigger_save_as();} else {self.trigger_save();}
+            }
+            // Do not switch tools, edit frames or start playback during a pen drag.
+            typing_in_textbox=true;
+        }
         if !typing_in_textbox {
             if ctx.input_mut(|i|i.consume_key(egui::Modifiers::CTRL,egui::Key::E)) && !self.export_running(){
                 self.show_export_studio=true;
             }
             if ctx.input_mut(|i|i.consume_key(egui::Modifiers::NONE,egui::Key::Tab)){
-                let show=!(self.config.show_left_dock || self.config.show_right_dock);
+                let show = !(self.config.show_left_dock || self.config.show_right_dock);
                 self.config.show_left_dock=show;
                 self.config.show_right_dock=show;
                 self.config.save();
@@ -6845,7 +6893,7 @@ impl eframe::App for StickApp {
                                 let ext=format.ext();
                                 if ui.button(ext.to_uppercase()).clicked(){
                                     if let Some(mut p)=rfd::FileDialog::new().add_filter("Motion",&[ext]).set_file_name(format!("Stick-motion.{ext}")).save_file(){
-                                        p.set_extension(ext);
+                                        if p.extension().is_none() { p.set_extension(ext); }
                                         self.start_export(p,ctx.clone(),exporter::Job::Motion(format,self.current_frame,self.motion_seconds));
                                     }
                                 }
@@ -6868,7 +6916,7 @@ impl eframe::App for StickApp {
                             ui.horizontal(|ui| {
                                 if ui.button(tr(lang, "🚀 Export Now...", "🚀 تصدير الآن...")).clicked() {
                                     let ext = self.selected_export_format.ext();
-                                    if let Some(mut p) = rfd::FileDialog::new().add_filter("Anim", &[ext]).set_file_name(&format!("Stick.{}", ext)).save_file() {
+                                    if let Some(mut p) = rfd::FileDialog::new().add_filter("Anim", &[ext]).set_file_name(format!("Stick.{}", ext)).save_file() {
                                         if p.extension().is_none() { p.set_extension(ext); }
                                         self.start_export(p,ctx.clone(),exporter::Job::Video(self.selected_export_format));
                                     }
@@ -6882,7 +6930,7 @@ impl eframe::App for StickApp {
                             ui.horizontal(|ui| {
                                 if ui.button(tr(lang, "💾 Save Image...", "💾 حفظ كصورة...")).clicked() {
                                     let ext = self.selected_image_format.ext();
-                                    if let Some(mut p) = rfd::FileDialog::new().add_filter("Img", &[ext]).set_file_name(&format!("Stick.{}", ext)).save_file() {
+                                    if let Some(mut p) = rfd::FileDialog::new().add_filter("Img", &[ext]).set_file_name(format!("Stick.{}", ext)).save_file() {
                                         if p.extension().is_none() { p.set_extension(ext); }
                                     self.start_export(p,ctx.clone(),exporter::Job::Image(self.selected_image_format,self.current_frame));
                                     }
@@ -6979,6 +7027,7 @@ impl eframe::App for StickApp {
                             ("Fullscreen", "ملء الشاشة", "F10"),
                             ("Select a range on one layer", "تحديد نطاق في نفس اللير", "Shift + Click"),
                             ("Previous / next frame mark", "العلامة السابقة أو التالية", "Alt + Left / Right"),
+                            ("Cancel current stroke or shape", "إلغاء الخط أو الشكل الحالي", "Esc"),
                             ("First / last frame", "أول أو آخر فريم", "Home / End"),
                             ("Extend current frame", "مد الفريم", self.config.extend_frame_key.as_str()),
                             ("Keyframe", "فريم مفتاحي", self.config.insert_keyframe.as_str()),
@@ -8098,7 +8147,7 @@ impl eframe::App for StickApp {
                             if ui.button(tr(lang,"Zoom out -15%","تصغير -15%")).clicked(){self.zoom_level=(self.zoom_level/1.15).clamp(0.1,6.0);}
                             if ui.button(tr(lang,"Center canvas (R)","توسيط الكانفا (R)")).clicked(){self.reset_view();}
                             if ui.button(tr(lang,"Fullscreen (F10)","ملء الشاشة (F10)")).clicked(){
-                                self.is_fullscreen=!self.is_fullscreen;
+                                self.is_fullscreen = !self.is_fullscreen;
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
                             }
                         });
@@ -8675,7 +8724,7 @@ impl eframe::App for StickApp {
                             ui.strong(tr(lang,"Pose reference layer","طبقة مرجع الوضعية"));
                             if ui.checkbox(&mut layer.locked, tr(lang,"Locked","مقفول")).changed() {
                                 self.project.pose_guide.locked=layer.locked;
-                                self.pose_edit_mode=!layer.locked && self.project.pose_guide.visible;
+                                self.pose_edit_mode = !layer.locked && self.project.pose_guide.visible;
                                 self.pose_drag_joint=None;
                                 changed=true;
                             }
@@ -8861,7 +8910,7 @@ impl eframe::App for StickApp {
             } else {
                 self.save_undo_state();
                 if let Some(layer) = self.project.layers.get_mut(idx) {
-                    layer.visible=!layer.visible;
+                    layer.visible = !layer.visible;
                     self.has_unsaved_changes=true;
                 }
             }
@@ -9101,7 +9150,7 @@ impl eframe::App for StickApp {
                     if control(ui,Icon::Last,"",SKY,self.current_frame!=self.timeline_length,false)
                         .on_hover_text(tr(lang,"Last frame","آخر فريم")).clicked(){jump=Some(self.timeline_length);}
                     if control(ui,Icon::Loop,"",MINT,true,self.loop_enabled)
-                        .on_hover_text(tr(lang,"Loop range","تكرار جزء")).clicked(){self.loop_enabled=!self.loop_enabled;
+                        .on_hover_text(tr(lang,"Loop range","تكرار جزء")).clicked(){self.loop_enabled = !self.loop_enabled;
                             if self.loop_enabled && self.loop_start_frame==1 && self.loop_end_frame<=1 {self.loop_end_frame=self.timeline_length;}
                             if self.is_playing {self.stop_playback();self.toggle_playback(now_time);}}
                     ui.separator();
@@ -9191,7 +9240,7 @@ impl eframe::App for StickApp {
                                 } else {
                                     tr(lang,"Lock FPS editing","اقفل تعديل الفريمات في الثانية")
                                 }).clicked() {
-                                self.config.timeline_fps_locked=!self.config.timeline_fps_locked;
+                                self.config.timeline_fps_locked = !self.config.timeline_fps_locked;
                                 self.config.save();
                             }
                         });
@@ -9421,7 +9470,7 @@ impl eframe::App for StickApp {
                                 let is_kf = !is_b && key.is_some();
                                 let marker = key.map(|fd| fd.timeline_marker).unwrap_or(FrameMarkerKind::Legacy);
                                 let eff = if is_b || outside { None } else { exposure };
-                                let has_d = eff.map_or(false, |fd| !fd.strokes.is_empty()
+                                let has_d = eff.is_some_and(|fd| !fd.strokes.is_empty()
                                     || !fd.media_items.is_empty() || !fd.text_items.is_empty()
                                     || !fd.symbol_instances.is_empty());
                                 let tw = eff.map(|fd| fd.tween_mode).unwrap_or(TweenMode::None);
@@ -9656,7 +9705,7 @@ impl eframe::App for StickApp {
                                              ui.close_menu();
                                          }
                                         if self.timeline_length>1 && !timeline_ops::owns_time(&self.project) {
-                                            let can_cut=!self.project.layers.iter().any(|l|l.locked);
+                                            let can_cut = !self.project.layers.iter().any(|l|l.locked);
                                             if ui.add_enabled(can_cut && self.online_session.is_none(),egui::Button::new(tr(lang,
                                                 "Remove this time across all tracks","حذف الزمن ده من كل الليرات والصوت")))
                                                 .on_disabled_hover_text(tr(lang,"Unlock all layers first","افتح قفل كل الليرات الأول")).clicked() {
@@ -10443,8 +10492,8 @@ impl eframe::App for StickApp {
                         if let Some(choice)=canvas_quick_menu::show_mode_menu(ctx,menu,&items,None) {
                             if choice!=usize::MAX {
                                 match choice {
-                                    0=>self.canvas_flip_h=!self.canvas_flip_h,
-                                    1=>self.canvas_flip_v=!self.canvas_flip_v,
+                                    0=>self.canvas_flip_h = !self.canvas_flip_h,
+                                    1=>self.canvas_flip_v = !self.canvas_flip_v,
                                     _=>{self.canvas_flip_h=false;self.canvas_flip_v=false;self.canvas_rotation_deg=0.0;}
                                 }
                                 self.play_sfx(SfxType::UiClick);
@@ -10484,7 +10533,7 @@ impl eframe::App for StickApp {
                                     self.canvas_quick_menu=None;
                                 }
                                 canvas_quick_menu::QuickMenuAction::ToggleShapeVector=>{
-                                    self.shape_vector_outline=!self.shape_vector_outline;
+                                    self.shape_vector_outline = !self.shape_vector_outline;
                                     self.play_sfx(SfxType::UiClick);
                                 }
                                 canvas_quick_menu::QuickMenuAction::Color(color)=>{
@@ -10493,7 +10542,7 @@ impl eframe::App for StickApp {
                                     self.canvas_quick_menu=None;
                                 }
                                 canvas_quick_menu::QuickMenuAction::ToggleBucketVector=>{
-                                    self.bucket_vector=!self.bucket_vector;
+                                    self.bucket_vector = !self.bucket_vector;
                                     self.play_sfx(SfxType::UiClick);
                                 }
                                 canvas_quick_menu::QuickMenuAction::CustomColor=>{
@@ -10899,7 +10948,7 @@ impl eframe::App for StickApp {
                                 let sample=forces.at(pos).map_or(pressure,|raw|stylus::response(raw,
                                     self.config.tablet_min_pressure,self.config.tablet_pressure_sensitivity));
                                 if sample<=0.001{continue;}
-                                self.extras.straight=!vector && ctx.input(|i|i.modifiers.shift);
+                                self.extras.straight = !vector && ctx.input(|i|i.modifiers.shift);
                                 if self.extras.straight && self.current_stroke.is_some(){
                                     self.constrain_line(point,sample);
                                 }else{self.append_freehand_sample(point, previous, sample, stabilization);}
@@ -10997,7 +11046,7 @@ impl eframe::App for StickApp {
                                         dilate_contract:self.bucket_dilate_contract,
                                         boundary_thickness:self.bucket_thickness,
                                     });
-                                let can_fill=!self.bucket_reference_all_layers
+                                let can_fill = !self.bucket_reference_all_layers
                                     && !self.bucket_reference_only
                                     && fallback.is_none()
                                     && fill_tools::can_fill_contour(
@@ -11509,7 +11558,6 @@ impl eframe::App for StickApp {
                 self.stabilized_cursor = None;
                 if let (Some(p0), Some(p1)) = (self.shape_drag_start.take(), self.shape_drag_current.take()) {
                     if p0.distance(p1) > 3.0 {
-                        self.save_undo_state();
                         let mut shape = build_geometric_stroke(self.selected_shape_kind, p0, p1, self.brush_color, self.shape_outline_size);
                         shape.opacity = self.shape_opacity;
                         shape.is_vector = self.shape_vector_outline;
@@ -11598,7 +11646,7 @@ impl eframe::App for StickApp {
                 if layer.is_pose_rig {
                     if layer.visible && self.project.pose_guide.visible {
                         pose_guide::draw_active(&paper_painter,&self.project.pose_guide,
-                            (stage_w,stage_h),&to_screen,
+                            (stage_w,stage_h),to_screen,
                             if self.pose_edit_mode && !layer.locked {self.pose_drag_joint}else{None});
                     }
                     continue;
@@ -11925,7 +11973,8 @@ impl eframe::App for StickApp {
                 });
                 let live=self.current_stroke.as_ref().or(shape.as_ref())
                     .filter(|_|self.pixel_selection.is_none() && self.editing_symbol_name.is_none());
-                session.update_ink(self.active_layer_idx,self.current_frame,live);
+                let key=self.project.layers.get(self.active_layer_idx).map_or(0,|l|l.room_key);
+                session.update_ink(self.active_layer_idx,key,self.current_frame,live);
                 for (preview,_) in session.sketches.values(){
                     preview.paint(&self.project,self.current_frame,&painter,scale,&to_screen);
                 }
@@ -12661,6 +12710,48 @@ mod tool_discovery_tests {
                 assert!(egui::containers::panel::PanelState::load(&ctx,egui::Id::new("tools_panel")).unwrap().size().x<=width+2.);
             }
         }
+    }
+
+    #[test]
+    fn cancelled_and_locked_input_preserves_undo_and_redo() {
+        let mut app=StickApp::new(&egui::Context::default());
+        app.config.sound_effects_enabled=false;
+        let dot=|app:&mut StickApp|app.append_freehand_sample(egui::pos2(25.,15.),None,1.,0.);
+        dot(&mut app);
+        app.finish_freehand_stroke(None,1.);
+        assert_eq!(app.undo_stack.len(),1);
+        app.undo();
+        dot(&mut app);
+        app.undo();
+        assert!(app.current_stroke.is_none());
+        assert_eq!(app.redo_stack.len(),1);
+        app.redo();
+        let n=app.undo_stack.len();
+        dot(&mut app);
+        app.project.layers[0].locked=true;
+        let before=app.project.clone();
+        app.finish_freehand_stroke(None,2.);
+        assert_eq!(app.project,before);
+        assert_eq!(app.undo_stack.len(),n);
+    }
+
+    #[test]
+    fn drawing_on_a_tween_preserves_the_intermediate_pose() {
+        let mut app=StickApp::new(&egui::Context::default());
+        let layer=&mut app.project.layers[0];
+        let first=layer.keyframes.entry(1).or_default();
+        first.motion_tween=true;
+        first.symbol_instances.push(serde_json::from_str(r#"{"symbol_name":"ball","x":0.0}"#).unwrap());
+        let mut last=first.clone();
+        last.symbol_instances[0].x=100.;
+        layer.keyframes.insert(11,last);
+        layer.exposure_end=11;
+        app.current_frame=6;
+        app.ensure_editable_keyframe();
+        let keys=&app.project.layers[0].keyframes;
+        assert_eq!(keys[&1].symbol_instances[0].x,0.);
+        assert_eq!(keys[&6].symbol_instances[0].x,50.);
+        assert_eq!(keys[&11].symbol_instances[0].x,100.);
     }
 
     #[test]

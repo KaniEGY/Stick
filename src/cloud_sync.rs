@@ -124,7 +124,7 @@ fn decode(s:&str)->String {
     }
     String::from_utf8_lossy(&out).to_string()
 }
-fn parameter<'a>(s:&'a str,key:&str)->Option<String> {
+fn parameter(s:&str,key:&str)->Option<String> {
     s.split('&').filter_map(|part|part.split_once('='))
         .find(|(k,_)|*k==key).map(|(_,v)|decode(v))
 }

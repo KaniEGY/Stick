@@ -24,6 +24,106 @@ pub fn identify(existing: &[Stroke], batch: &mut [Stroke]) {
 }
 
 impl Change {
+    /// The common room edit appends a pen stroke to one existing key, or
+    /// undoes that append. Compare borrowed fields so the cost of a single
+    /// stroke does not include copying every other frame in this layer.
+    pub(crate) fn tail(old: &crate::Layer, new: &crate::Layer) -> Option<Self> {
+        use crate::project::{FrameData, Layer};
+        let Layer {
+            name,
+            visible: _,
+            locked,
+            is_guide,
+            is_pose_rig,
+            is_reference,
+            xp_first_paint_rewarded: _,
+            opacity,
+            effect,
+            keyframes,
+            background,
+            room_key,
+            annotations,
+            exposure_end,
+        } = old;
+        if *room_key != new.room_key
+            || *name != new.name
+            || *locked != new.locked
+            || *is_guide != new.is_guide
+            || *is_pose_rig != new.is_pose_rig
+            || *is_reference != new.is_reference
+            || *opacity != new.opacity
+            || *effect != new.effect
+            || *background != new.background
+            || *exposure_end != new.exposure_end
+            || *annotations != new.annotations
+            || keyframes.len() != new.keyframes.len()
+        {
+            return None;
+        }
+        let mut edit = None;
+        for ((&frame, before), (&other, after)) in keyframes.iter().zip(&new.keyframes) {
+            if frame != other {
+                return None;
+            }
+            if before == after {
+                continue;
+            }
+            let FrameData {
+                timeline_marker: _,
+                strokes,
+                media_items,
+                symbol_instances,
+                text_items,
+                label,
+                motion_tween,
+                tween_mode,
+                easing,
+            } = before;
+            if edit.is_some()
+                || after.timeline_marker != FrameMarkerKind::Legacy
+                || *media_items != after.media_items
+                || *symbol_instances != after.symbol_instances
+                || *text_items != after.text_items
+                || *label != after.label
+                || *motion_tween != after.motion_tween
+                || *tween_mode != after.tween_mode
+                || *easing != after.easing
+            {
+                return None;
+            }
+            let adding = strokes.len() < after.strokes.len();
+            let (short, long) = if adding {
+                (strokes, &after.strokes)
+            } else {
+                (&after.strokes, strokes)
+            };
+            if !(1..=32).contains(&(long.len() - short.len())) || !long.starts_with(short) {
+                return None;
+            }
+            let marks = &long[short.len()..];
+            let mut last = short.iter().map(|s| s.ink_id).max().unwrap_or(0);
+            for s in marks {
+                if s.ink_id <= last {
+                    return None;
+                }
+                last = s.ink_id;
+            }
+            let delta = Self {
+                layer: 0,
+                frame,
+                add: if adding { marks.to_vec() } else { vec![] },
+                remove: if adding {
+                    vec![]
+                } else {
+                    marks.iter().map(|s| s.ink_id).collect()
+                },
+            };
+            delta.validate(old).ok()?;
+            edit = Some(delta);
+        }
+        edit
+    }
+
     // Only take the fast path if it reproduces the ENTIRE new document.
     // All other edits (including transforms) retain the generic diff.
     pub fn between(old: &AniProject, new: &AniProject) -> Option<Self> {
@@ -32,7 +132,8 @@ impl Change {
                 continue;
             }
             for (&frame, after) in &b.keyframes {
-                let before = a.exposure_at(frame)
+                let before = a
+                    .exposure_at(frame)
                     .map_or(&[][..], |(_, fd)| fd.strokes.as_slice());
                 let after = &after.strokes;
                 if before.len() == after.len() {
@@ -69,9 +170,9 @@ impl Change {
         None
     }
 
-    pub fn apply(&self, doc: &mut AniProject) -> Result<(), String> {
+    fn validate(&self, target: &crate::Layer) -> Result<(), String> {
         let Change {
-            layer,
+            layer: _,
             frame,
             add,
             remove,
@@ -92,8 +193,7 @@ impl Change {
         {
             return Err("Invalid ink edit".into());
         }
-        let target = doc.layers.get_mut(*layer).ok_or("Missing ink layer")?;
-        let prior = target.exposure_at(*frame).map(|(_,fd)|fd);
+        let prior = target.exposure_at(*frame).map(|(_, fd)| fd);
         let existing = prior.map_or(&[][..], |fd| fd.strokes.as_slice());
         if add.iter().enumerate().any(|(i, s)| {
             existing
@@ -105,7 +205,21 @@ impl Change {
         }) {
             return Err("Ambiguous ink edit".into());
         }
+        Ok(())
+    }
+
+    pub fn apply(&self, doc: &mut AniProject) -> Result<(), String> {
+        self.apply_at(doc, self.layer)
+    }
+
+    pub(crate) fn apply_at(&self, doc: &mut AniProject, index: usize) -> Result<(), String> {
+        let Self {
+            frame, add, remove, ..
+        } = self;
+        let target = doc.layers.get_mut(index).ok_or("Missing ink layer")?;
+        self.validate(target)?;
         if !target.keyframes.contains_key(frame) {
+            let prior = target.exposure_at(*frame).map(|(_, fd)| fd);
             let inherited = prior.cloned().unwrap_or_default();
             target.start_cell(*frame);
             target.keyframes.insert(*frame, inherited);

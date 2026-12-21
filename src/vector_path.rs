@@ -42,7 +42,7 @@ fn tangent(before: Point, at: Point, after: Point, segment: Point, segment_len: 
 /// oscillations are averaged while deliberate ~90°+ corners remain anchored.
 /// This mutates only Vector Pen input at commit time; geometric shapes and
 /// imported SVG control points are not passed through this function.
-pub fn smooth_freehand_nodes(points: &mut Vec<StrokePoint>, amount: f32) {
+pub fn smooth_freehand_nodes(points: &mut [StrokePoint], amount: f32) {
     if points.len() < 3 || points.len() > MAX_CONTROL_POINTS { return; }
     let amount=amount.clamp(0.0,0.75);
     if amount<=0.001 {return;}
@@ -53,8 +53,11 @@ pub fn smooth_freehand_nodes(points: &mut Vec<StrokePoint>, amount: f32) {
     let unique=points.len()-usize::from(closed);
     if unique<3{return;}
 
+    // Reuse the same scratch space for both smoothing passes.
+    let mut before = Vec::with_capacity(points.len());
     for _ in 0..2 {
-        let before=points.clone();
+        before.clear();
+        before.extend_from_slice(points);
         let range_start=if closed {0}else{1};
         let range_end=if closed {unique}else{unique-1};
         for i in range_start..range_end {

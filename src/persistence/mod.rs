@@ -60,7 +60,11 @@ pub(crate) fn validate_project_bounds(project: &AniProject) -> Result<(), String
         || pixels > crate::canvas_sizes::MAX_PIXELS
         || project.fps == 0 || project.total_frames == 0
         || project.layers.is_empty()
-        || project.layers.iter().any(|l|l.exposure_end>crate::timeline_ops::MAX_TIMELINE_FRAMES)
+        || project.total_frames > crate::timeline_ops::MAX_TIMELINE_FRAMES
+        || project.layers.iter().any(|l| l.end_frame() > crate::timeline_ops::MAX_TIMELINE_FRAMES
+            || l.annotations.keys().next_back().is_some_and(|&n| n > crate::timeline_ops::MAX_TIMELINE_FRAMES))
+        || project.audio_tracks.iter().any(|t| t.end_frame > crate::timeline_ops::MAX_TIMELINE_FRAMES
+            || t.start_frame == 0 || t.start_frame > t.end_frame)
     {
         return Err("أبعاد أو بيانات المشروع غير صالحة أو تتجاوز حدود الذاكرة الآمنة. لم يتم تعديل ملفك.".into());
     }
@@ -106,6 +110,12 @@ mod tests {
         p.width = 3840;
         p.height = 2160;
         assert!(validate_project_bounds(&p).is_ok());
+        p.total_frames = usize::MAX;
+        assert!(validate_project_bounds(&p).is_err());
+        p.total_frames = 1;
+        p.layers[0].keyframes.entry(usize::MAX).or_default();
+        assert!(validate_project_bounds(&p).is_err());
+        p.layers[0].keyframes.remove(&usize::MAX);
         p.fps = 0;
         assert!(validate_project_bounds(&p).is_err());
     }

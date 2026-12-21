@@ -1403,9 +1403,7 @@ fn import_sut_file(path:&Path)->Result<Vec<ImportedBrushDraft>,String>{
     let tables:Vec<String>={
         let mut st=con.prepare("SELECT name FROM sqlite_master WHERE type='table'").map_err(|e|e.to_string())?;
         let rows=st.query_map([],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?;
-        let mut names=Vec::new();
-        for row in rows { if let Ok(name)=row { names.push(name); } }
-        names
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e|format!("Clip Studio table list: {e}"))?
     };
     if !tables.iter().any(|x|x=="Variant"){return Err("Clip Studio file has no Variant table".into())}
 

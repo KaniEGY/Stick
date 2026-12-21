@@ -140,6 +140,7 @@ fn new_room_code() -> String {
     h.write_u128(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos());
     format!("{:08}", 10_000_000 + h.finish() % 90_000_000)
 }
+#[cfg(test)]
 pub fn find_room_by_code<'a>(rooms:&'a [RoomListing], code:&str) -> Option<&'a RoomListing> {
     let key = code.trim();
     if key.len()!=8 || !key.bytes().all(|b| b.is_ascii_digit()) { return None; }
@@ -1131,10 +1132,10 @@ impl OnlineSession {
         self.cursor_wake.get_or_init(setup);
     }
 
-    pub fn update_ink(&mut self,layer:usize,frame:usize,stroke:Option<&Stroke>){
+    pub fn update_ink(&mut self,layer:usize,key:u64,frame:usize,stroke:Option<&Stroke>){
         self.sketches.retain(|_,(_,t)|t.elapsed()<Duration::from_secs(3));
         let stroke=stroke.filter(|_|self.can_draw());
-        if let Some(preview)=self.sketch_sender.next(layer,frame,stroke,Instant::now()){
+        if let Some(preview)=self.sketch_sender.next(layer,key,frame,stroke,Instant::now()){
             if let Some(host)=&self.host {host.broadcast(&Packet::ArtistSketch{id:0,preview},None);}
             else if let Some(tx)=&self.outgoing {let _=tx.send(Packet::Sketch(preview));}
         }
@@ -1179,12 +1180,23 @@ impl OnlineSession {
         if owned_layers::protected(known){
             let user=self.member_id();
             if let Some(delta)=Delta::between(known,project,user,self.can_reorder())?{
+                let simple=delta.single_ink().map(|_|delta.clone());
                 if let Some(host)=&self.host{
                     let _gate=host.edit_order.lock().map_err(|_|"Room unavailable")?;
                     host.commit_layers(0,delta,true)?;
                 }else if let Some(tx)=&self.outgoing{
                     let (word,bytes)=packet_body(&Packet::Layers{user,delta}).map_err(|_|"Room edit exceeds packet limit")?;
                     tx.send(Packet::Encoded(word,Arc::from(bytes))).map_err(|_|"Room disconnected")?;
+                } else {return Err("Room disconnected".into());}
+                if let (Some(change),Some(previous))=(simple,baseline.as_mut()) {
+                    if change.apply(previous,user,true).is_ok() {
+                        previous.xp_credited_frames.clone_from(&project.xp_credited_frames);
+                        for (a,b) in previous.layers.iter_mut().zip(&project.layers) {
+                            a.xp_first_paint_rewarded=b.xp_first_paint_rewarded;
+                            a.visible=b.visible;
+                        }
+                        if previous==project {return Ok(());}
+                    }
                 }
             }
             *baseline=Some(project.clone());
@@ -1219,6 +1231,7 @@ impl OnlineSession {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn send_strokes(&self, layer: usize, frame: usize, strokes: Vec<Stroke>) {
         if !self.can_draw(){return;}
         if let Some(host) = &self.host {
@@ -2174,11 +2187,11 @@ mod succession {
             }
         };
         let active:Stroke=serde_json::from_str(r#"{"points":[{"x":2,"y":3,"pressure":1}]}"#).unwrap();
-        alice.online_session.as_mut().unwrap().update_ink(0,1,Some(&active));
+        alice.online_session.as_mut().unwrap().update_ink(0,0,1,Some(&active));
         wait(&host,|e|matches!(e,OnlineEvent::Sketch{preview:Some(_),..}))?;
         wait(bob.online_session.as_ref().unwrap(),|e|matches!(e,OnlineEvent::Sketch{preview:Some(_),..}))?;
         assert!(host.host.as_ref().unwrap().project.lock().unwrap().layers[0].keyframes[&1].strokes.is_empty());
-        alice.online_session.as_mut().unwrap().update_ink(0,1,None);
+        alice.online_session.as_mut().unwrap().update_ink(0,0,1,None);
         wait(&host,|e|matches!(e,OnlineEvent::Sketch{preview:None,..}))?;
         draw(&mut alice,1.);sync(&alice)?;expect(&mut bob,&[1.]);
         draw(&mut bob,2.);sync(&bob)?;expect(&mut alice,&[1.,2.]);

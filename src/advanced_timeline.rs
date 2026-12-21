@@ -190,7 +190,7 @@ pub fn render_ruler_cell(
     painter: &egui::Painter, rect: egui::Rect, frame: usize, fps: u32,
     current: bool, show_timecodes: bool,
 ) {
-    let major = frame == 1 || frame % 5 == 0;
+    let major = frame == 1 || frame.is_multiple_of(5);
     painter.rect_filled(rect, 0.0,
         if current { egui::Color32::from_rgb(81, 57, 29) }
         else { egui::Color32::from_rgb(36, 40, 49) });

@@ -391,6 +391,7 @@ impl PixelSelection {
 
     /// Zero out all pixels outside the mask. Intended for a temporary brush
     /// render buffer, not for the existing layer's original artwork.
+    #[cfg(test)]
     pub fn clip_paint(&self, rgba: &mut [u8]) -> bool {
         if !self.valid_pixels(rgba) { return false; }
         for (&selected, pixel) in self.selected.iter().zip(rgba.chunks_exact_mut(4)) {
@@ -401,6 +402,7 @@ impl PixelSelection {
 
     /// Apply a straight RGBA color to the selected pixels with source-over
     /// blending. This is a genuine raster fill on a premultiplied pixel layer.
+    #[cfg(test)]
     pub fn paint_color(&self, rgba: &mut [u8], color: [u8;4]) -> bool {
         if !self.valid_pixels(rgba) { return false; }
         let a = color[3];
@@ -422,6 +424,7 @@ impl PixelSelection {
     /// Move only selected pixels and move the selection with them. The source
     /// is copied before any destination write so overlapping translations are
     /// deterministic. Pixels outside the destination canvas are clipped.
+    #[cfg(test)]
     pub fn translate(&mut self, rgba: &mut [u8], dx: i32, dy: i32) -> bool {
         if !self.valid_pixels(rgba) { return false; }
         if dx == 0 && dy == 0 { return true; }
@@ -494,6 +497,7 @@ fn straight_rgba(pixel: &[u8]) -> [u8;4] {
     [un(pixel[0]), un(pixel[1]), un(pixel[2]), pixel[3]]
 }
 
+#[cfg(test)]
 fn source_over(dst: &mut [u8], src: &[u8]) {
     let inverse = 255 - src[3];
     for i in 0..4 {
