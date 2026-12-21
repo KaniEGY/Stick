@@ -22,6 +22,7 @@ mod input_sampling;
 mod updater;
 mod changelog;
 mod workspace;
+mod versions;
 mod export_audio;
 mod exporter;
 mod persistence;
@@ -1988,7 +1989,8 @@ struct StickApp {
     project_notice_body: String,
     next_recovery_check:f64,
     discard_pending:bool,
-    recovery_job: Option<std::sync::mpsc::Receiver<Result<(),String>>>,
+    recovery_job: Option<std::sync::mpsc::Receiver<versions::ResultStamp>>,
+    versions: versions::Browser,
     recovery_cache: Option<Vec<persistence::atomic_save::RecoveryEntry>>,
     export_audio_enabled: bool,
     export_progress: Arc<exporter::ExportProgress>,
@@ -2242,6 +2244,7 @@ impl StickApp {
             next_recovery_check:0.,
             discard_pending:false,
             recovery_job: None,
+            versions: Default::default(),
             recovery_cache: None,
             export_audio_enabled: true,
             export_progress: Default::default(),
@@ -5062,6 +5065,7 @@ impl StickApp {
     }
 
     fn replace_document(&mut self, project: AniProject) {
+        self.versions.last=None;
         self.extras.smudge.cancel();
         self.extras.clip=None;self.clipboard_frame=None;self.extras.straight=false;
         self.extras.picker_open=false;
@@ -8123,7 +8127,7 @@ impl eframe::App for StickApp {
                             if ui.button(tr(lang,"Save (Ctrl+S)","حفظ (Ctrl+S)")).clicked(){self.trigger_save();ui.close_menu();}
                             if ui.button(tr(lang,"Save As...","حفظ باسم...")).clicked(){self.trigger_save_as();ui.close_menu();}
                             if ui.button(tr(lang,"Open project...","فتح مشروع...")).clicked(){self.trigger_open_project();ui.close_menu();}
-                            if ui.button(tr(lang,"Recover project...","استعادة نسخة احتياطية...")).clicked(){self.show_recovery_dialog=true;ui.close_menu();}
+                            if ui.button(tr(lang,"Versions & recovery...","النسخ والاسترجاع...")).clicked(){self.show_recovery_dialog=true;ui.close_menu();}
                             if ui.button(tr(lang,"Project details","تفاصيل المشروع")).clicked(){self.show_project_details=true;ui.close_menu();}
                         });
                         ui.menu_button(tr(lang,"Import","استيراد"),|ui|{

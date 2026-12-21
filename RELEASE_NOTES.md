@@ -1,4 +1,4 @@
-# Stick 4.8.1
+# Stick 4.9.0
 
 **Stick من صنع هادي** · **Created by Hady** · [ابلكاش انميشن على يوتيوب](https://www.youtube.com/@%D8%A7%D8%A8%D9%84%D9%83%D8%A7%D8%B4-%D8%A7%D9%86%D9%85%D9%8A%D8%B4%D9%86)
 
@@ -6,28 +6,26 @@
 
 ### إيه الجديد؟
 
-- من الرئيسية اختار «تحديث البرنامج» على أجهزة الغرفة عشان الكل يستفيد من الإصلاحات. صيغة المشروع ٩ واتصال الغرف ١٢ زي الإصدار السابق.
-- وأنت بترسم اضغط Esc أو Ctrl+Z قبل ما ترفع إيدك عشان تلغي الخط أو الشكل من غير ما تخسر سجل الإعادة. Ctrl+S بيثبّت خط الفرشة ويحفظ المشروع.
-- من «الأعضاء والصوت» شغّل المايك عشان تشوف مستوى صوتك. شغّل السماعة عشان تظبط صوت الغرفة عندك من غير ما تغيّر الصوت عند حد تاني.
+- من القائمة اختار «المشروع» ثم «النسخ والاسترجاع». سمّي نسخة قبل تعديل كبير واضغط «حفظ نسخة». تقدر تبحث عنها بالاسم. النسخ دي مؤقتة لمدة ١٠ ساعات، فاحفظ المشروع نفسه بـ Ctrl+S.
+- لاسترجاع لير من نسخة قديمة، افتح مشروع أوفلاين واختار «الليرات» جنب النسخة واضغط «إضافة». اللير بيرجع فوق باقي الليرات وتقدر تتراجع بـ Ctrl+Z.
+- من «الأعضاء والصوت» شوف زمن الاتصال بالمضيف بالملّي ثانية. مع تشغيل السماعة، اسم المتحدث بيظهر جنبه «بيتكلم». استخدم «تحديث البرنامج» على أجهزة الغرفة عشان تشوف مؤشرات الاتصال.
 
 ### المشاكل اللي اتصلحت
 
-- الخطوط الطويلة بتكمل بعد حد النقاط مع الاحتفاظ بأهم الانحناءات وتغيّرات الضغط. الرسم بين مفتاحين بيبدأ من الوضع اللي شايفه على الكانفا.
-- إضافة خط والتراجع عنه على فريم موجود في الغرفة بقوا محتاجين نسخ بيانات أقل. المعاينة بتتبع اللير لو ترتيبه اتغيّر، وتقليل مدة لير زميلك مش بيحرّك القلم أثناء الرسم.
-- لو البحث عن الغرف رجع ناقص وفاضي، القائمة بتحتفظ بآخر نتيجة لحد ٣٠ ثانية. اتصلحت مشكلة رجوع الصورة الشخصية بعد حذفها، وبقى البرنامج بيتجاهل أحداث الجلسة القديمة بعد نقل الاستضافة.
-- البرنامج بيراجع محتوى المشروع بعد ضغطه وقبل استبدال النسخة القديمة. التصدير بيرفض اسم الملف لو امتداده غلط أو مستخدم في المشروع، وبيراجع طلب الإلغاء بعد كتابة البيانات على القرص.
+- الحفظ التلقائي بيتخطّى النسخ المتطابقة طالما النسخة السابقة سليمة وحديثة. النسخ اليدوية بتتحفظ حتى لو الرسم ما اتغيّرش.
+- مراجعة تطابق المشاريع بقت في الخلفية عند المضيف عشان فحص الغرفة ما يعطّلش استقبال الخطوط والصوت. طلبات الفحص المتزامنة بتشترك في قراءة واحدة.
+- استرجاع اللير بيحافظ على الفريمات والعلامات والرموز، حتى لو فيه رمز أحدث بنفس الاسم. صيغة الملفات واتصال الغرف متوافقين مع 4.8.
 
 ## English (US)
 
 ### What's new
 
-- Use Check for updates on all room devices to get the fixes. Project schema 9 and room protocol 12 are unchanged.
-- Press Esc or Ctrl+Z before releasing the pen to discard a stroke or shape and keep your redo history. Ctrl+S commits a freehand stroke before saving.
-- Open People & voice. Turn on the mic to see the input meter, or enable listening to adjust your own playback volume for this session.
+- Open Project → Versions & recovery. Name a version before a major change and select Save version. Search by name. These copies expire after 10 hours, so keep using Ctrl+S for permanent saves.
+- In an offline project, select Layers next to a version and choose Add. This restores a separate layer above the artwork. Ctrl+Z undoes the import.
+- People & voice shows round-trip time to the host. With speakers enabled, speaking indicators respond to decoded audio. Use Check for updates on all room computers to enable latency readings.
 
 ### Bugs fixed
 
-- Long strokes keep drawing at the point limit while retaining prominent turns and pressure changes. Drawing between keyframes starts from the visible interpolated pose.
-- Adding and undoing strokes on an existing room keyframe copies less data. Live strokes follow reordered layers. Shortening a remote track keeps an active pen in place.
-- An incomplete empty room scan retains previous results for up to 30 seconds. A pending import can no longer restore a removed portrait. Stale events after host handoff are discarded.
-- Stick checks the compressed project against the original before replacing a save. Exports reject incompatible extensions and imported source paths, and check cancellation again after flushing to disk.
+- Automatic recovery skips duplicate snapshots while a recent copy is still present and unchanged. Manual versions are always saved.
+- Hosts process periodic consistency checks in the background. Concurrent requests share a document scan, keeping the connection reader available for ink and audio.
+- Layer recovery keeps animation timing, markers and referenced symbols without replacing newer definitions. Project schema 9 and room protocol 12 remain compatible with 4.8.

@@ -150,7 +150,7 @@ impl StickApp {
     }
 
     pub(crate) fn periodic_recovery(&mut self,ctx:&egui::Context,now:f64) {
-        use std::sync::mpsc::{channel,TryRecvError};
+        use std::sync::mpsc::TryRecvError;
         if now>=self.next_recovery_check {
             self.next_recovery_check=now+60.;
             self.recovery_cache=None;
@@ -164,7 +164,15 @@ impl StickApp {
                 Err(TryRecvError::Disconnected)=>Err("Recovery worker stopped.".into()),
             };
             self.recovery_job=None;
-            if let Err(reason)=result {self.recovery_error(reason);}
+            match result {
+                Err(reason)=>self.recovery_error(reason),
+                Ok(stamp)=>{
+                    self.recovery_cache=None;
+                    if self.versions.manual {
+                        self.versions.notice=tr(self.config.lang,"Saved for 10 hours.","اتحفظت لمدة ١٠ ساعات.");
+                    } else {self.versions.last=Some(stamp);}
+                }
+            }
         }
         if !self.has_unsaved_changes {self.last_autosave_time=now;return;}
         if self.last_autosave_time<=0. {self.last_autosave_time=now;}
@@ -180,21 +188,10 @@ impl StickApp {
         self.last_autosave_time=now;
         let label=self.current_project_path.as_ref().and_then(|p|p.file_stem())
             .and_then(|n|n.to_str()).unwrap_or("unsaved_project").to_owned();
-        let snapshot=self.project.clone();
-        let wake=ctx.clone();
-        let (send,receive)=channel();
-        let job=std::thread::Builder::new().name("Stick recovery".into()).spawn(move||{
-            let result=persistence::atomic_save::write_recovery_snapshot(&snapshot,&label).map(|_|());
-            let _=send.send(result);
-            wake.request_repaint();
-        });
-        match job {
-            Ok(_)=>{self.recovery_job=Some(receive);ctx.request_repaint_after(Duration::from_secs(1));}
-            Err(e)=>self.recovery_error(e.to_string()),
-        }
+        self.queue_version(ctx,label,false);
     }
 
-    fn recovery_error(&mut self,reason:String) {
+    pub(crate) fn recovery_error(&mut self,reason:String) {
         self.project_notice_title="Stick".into();
         self.project_notice_body=format!("Auto-save failed. Save a copy manually.\nالحفظ التلقائي فشل. احفظ نسخة يدويًا.\n{reason}");
         self.show_project_notice=true;
@@ -202,7 +199,13 @@ impl StickApp {
 
     pub(crate) fn recovery_window(&mut self,ctx:&egui::Context,lang:AppLang) {
         if !self.show_recovery_dialog {self.recovery_cache=None;return;}
+        self.versions.poll();
+        let editor=matches!(self.workspace_mode,WorkspaceMode::AnimationStudio|WorkspaceMode::DrawingOnly);
+        let import=editor && self.online_session.is_none();
         let mut restore=None;
+        let mut inspect=None;
+        let mut save=None;
+        let mut take=None;
         let mut open=true;
         let mut close=ctx.input(|i|i.key_pressed(egui::Key::Escape));
         let entries=self.recovery_cache.get_or_insert_with(persistence::atomic_save::list_recovery_snapshots);
@@ -212,9 +215,13 @@ impl StickApp {
             .anchor(egui::Align2::CENTER_CENTER,[0.,0.]).show(ctx,|ui|{
                 room_ui::paragraph(ui,lang,"Independent copies expire after 10 hours. Save restored work as a project.",
                     "نسخ الاسترجاع بتتحذف بعد ١٠ ساعات. احفظ النسخة اللي رجّعتها كمشروع مستقل.",studio_ui::MINT);
+                save=crate::versions::version_controls(ui,&mut self.versions,lang,editor,self.recovery_job.is_some() || self.current_stroke.is_some() || self.shape_drag_start.is_some());
+                let query=self.versions.query.trim().to_lowercase().replace(' ',"_");
                 if entries.is_empty(){ui.label(tr(lang,"No recovery copies yet.","لسه مفيش نسخ استرجاع."));}
-                egui::ScrollArea::vertical().max_height(310.).show(ui,|ui|{
-                    for entry in entries.iter(){
+                egui::ScrollArea::vertical().id_salt("version_list").max_height((ctx.screen_rect().height()*0.29).clamp(90.,255.)).show(ui,|ui|{
+                    let mut found=false;
+                    for entry in entries.iter().filter(|e|e.file_name.to_lowercase().contains(&query)){
+                        found=true;
                         let minutes=now.saturating_sub(entry.timestamp_secs)/60;
                         let age=match minutes {
                             0=>tr(lang,"Just now","دلوقتي"),
@@ -224,6 +231,7 @@ impl StickApp {
                         };
                         ui.horizontal(|ui|{
                             if ui.button(tr(lang,"Restore","استرجاع")).clicked(){restore=Some(entry.path.clone());}
+                            if import && ui.button(tr(lang,"Layers","الليرات")).clicked(){inspect=Some(entry.path.clone());}
                             ui.vertical(|ui|{
                                 ui.label(egui::RichText::new(crate::fix_ar(&entry.file_name)).strong()).on_hover_text(entry.path.display().to_string());
                                 ui.small(format!("{age}    •    {} KB",entry.size_bytes.div_ceil(1024)));
@@ -231,9 +239,21 @@ impl StickApp {
                         });
                         ui.separator();
                     }
+                    if !found && !entries.is_empty(){ui.label(tr(lang,"No matches","مفيش نتيجة مطابقة"));}
                 });
+                if import {take=crate::versions::layers(ui,&self.versions,lang,(self.project.width,self.project.height));}
                 close|=ui.button(tr(lang,"Close","إغلاق")).clicked();
             });
+        if let Some(label)=save {self.queue_version(ctx,label,true);}
+        if let Some(path)=inspect {self.versions.load(ctx,&path);}
+        if let Some(index)=take {
+            if let Some((path,doc))=self.versions.selected.take(){
+                match self.import_version_layer(&doc,index){
+                    Ok(())=>close=true,
+                    Err(reason)=>{self.versions.notice=reason; self.versions.selected=Some((path,doc));}
+                }
+            }
+        }
         if let Some(path)=restore {
             close=true;
             match persistence::open_project_safe(&path) {
@@ -247,7 +267,7 @@ impl StickApp {
                 Err(e)=>{self.project_notice_title="Stick".into();self.project_notice_body=e;self.show_project_notice=true;}
             }
         }
-        if close || !open { self.show_recovery_dialog=false;self.recovery_cache=None; }
+        if close || !open { self.show_recovery_dialog=false;self.recovery_cache=None;self.versions.close(); }
     }
 
     pub(crate) fn pick_workspace_for_document(&mut self) {

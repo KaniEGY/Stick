@@ -13,12 +13,14 @@ use std::sync::atomic::AtomicU8;
 struct Levels {
     volume: AtomicU8,
     peak: AtomicU8,
+    talking: Mutex<HashMap<u64, Instant>>,
 }
 impl Default for Levels {
     fn default() -> Self {
         Self {
             volume: AtomicU8::new(85),
             peak: AtomicU8::new(0),
+            talking: Default::default(),
         }
     }
 }
@@ -33,6 +35,26 @@ impl Levels {
         let last = self.peak.load(Ordering::Relaxed);
         self.peak
             .store(value.max(last.saturating_sub(5)), Ordering::Relaxed);
+    }
+    // Mark only audible decoded blocks. Comfort noise and silence should
+    // not light up a participant. Keep no audio in this indicator.
+    fn mark_speech(&self, id: u64, block: &Block, now: Instant) {
+        let power = block.iter().map(|v| v * v).sum::<f32>() / SAMPLES as f32;
+        if !power.is_finite() || power < 0.0001 {
+            return;
+        }
+        if let Ok(mut active) = self.talking.try_lock() {
+            active.retain(|_, t| now.saturating_duration_since(*t) < Duration::from_millis(420));
+            if active.len() < MAX_MEMBERS + 1 || active.contains_key(&id) {
+                active.insert(id, now);
+            }
+        }
+    }
+    fn speaking(&self, id: u64, now: Instant) -> bool {
+        self.talking.lock().is_ok_and(|v| {
+            v.get(&id)
+                .is_some_and(|t| now.saturating_duration_since(*t) < Duration::from_millis(420))
+        })
     }
     fn gain(&self) -> f32 {
         self.volume.load(Ordering::Relaxed).min(100) as f32 / 100.
@@ -205,6 +227,7 @@ fn playback(rx: mpsc::Receiver<Audio>, active: &AtomicBool, levels: &Levels) -> 
         if let Some(t) = talkers.get_mut(&id) {
             let mut b = [0.; SAMPLES];
             if matches!(t.decoder.decode_float(&data, &mut b, false), Ok(SAMPLES)) {
+                levels.mark_speech(id, &b, when);
                 t.last = when;
                 if let Ok(mut q) = t.queue.lock() {
                     q.push(b);
@@ -420,6 +443,13 @@ impl Devices {
     }
 }
 impl OnlineSession {
+    pub(crate) fn speaking(&self, id: u64) -> bool {
+        if id == self.member_id() {
+            self.mic_level() >= 3
+        } else {
+            self.hearing() && self.devices.levels.speaking(id, Instant::now())
+        }
+    }
     pub(crate) fn mic_level(&self) -> u8 {
         if self.mic() {
             self.devices.levels.peak.load(Ordering::Relaxed)
@@ -480,6 +510,9 @@ impl OnlineSession {
         let mut state = self.devices.hear.lock().unwrap();
         state.store(false, Ordering::Release);
         self.devices.speaker.stop();
+        if let Ok(mut map) = self.devices.levels.talking.lock() {
+            map.clear();
+        }
         if !on {
             return;
         }
@@ -525,6 +558,17 @@ pub(super) fn test_bytes(body: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn speech_status_skips_silence_and_expires() {
+        let levels = Levels::default();
+        let now = Instant::now();
+        levels.mark_speech(3, &[0.; SAMPLES], now);
+        assert!(!levels.speaking(3, now));
+        levels.mark_speech(3, &[0.02; SAMPLES], now);
+        assert!(levels.speaking(3, now));
+        assert!(!levels.speaking(4, now));
+        assert!(!levels.speaking(3, now + Duration::from_millis(420)));
+    }
     #[test]
     fn volume_is_local_and_meter_recovers_from_loud_peaks() {
         let first = Levels::default();

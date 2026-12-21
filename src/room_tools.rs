@@ -164,6 +164,13 @@ impl Tools {
                             ui.separator();
                             ui.horizontal_wrapped(|ui| {
                                 ui.strong(fix_ar(&p.name));
+                                if let Some(ms)=s.ping_ms(who){
+                                    let color=if ms<100 {studio_ui::MINT} else if ms<220 {egui::Color32::from_rgb(245,186,79)} else {studio_ui::ROSE};
+                                    ui.colored_label(color,format!("{ms} ms")).on_hover_text(t("Round trip to host","زمن الذهاب والرجوع للمضيف"));
+                                }
+                                if !silent && s.speaking(who) {
+                                    ui.colored_label(studio_ui::MINT,t("Speaking","بيتكلم"));
+                                }
                                 if who == 0 {
                                     ui.small(t("Host", "مضيف"));
                                 }
