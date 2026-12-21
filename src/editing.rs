@@ -213,6 +213,7 @@ mod tests {
     fn mark_held_exposures_without_changing_another_layer() {
         let mut app = editor();
         app.project.total_frames = 8;
+        app.project.layers[0].exposure_end = 8;
         app.timeline_length = 8;
         app.project.layers.push(app.project.layers[0].clone());
         let other = app.project.layers[1].clone();

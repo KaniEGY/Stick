@@ -35,6 +35,7 @@ pub fn move_keyframe_with_push(
     }
     if source.frame==destination_frame{return Err("Choose another destination.");}
     if project.layers[source.layer].locked || project.layers[source.layer].is_perspective_guide(){return Err("Source layer is locked.");}
+    let end=project.layers[source.layer].end_frame();
     let Some(data)=project.layers[source.layer].keyframes.remove(&source.frame)
         else{return Err("Selection contains a held exposure, not a keyframe.");};
 
@@ -62,7 +63,8 @@ pub fn move_keyframe_with_push(
     if let Some(tag)=annotations.remove(&source.frame){annotations.insert(destination_frame,tag);}
     keys.insert(destination_frame,data);
     keys.entry(1).or_default();
-    project.total_frames=project.total_frames.max(destination_frame);
+    l.exposure_end=end.max(l.end_frame());
+    project.total_frames=project.total_frames.max(l.exposure_end);
     Ok(CelAddress{layer:source.layer,frame:destination_frame})
 }
 
@@ -126,13 +128,15 @@ pub fn relocate_keyframes(
         }
     }
     for (destination, frame_data) in targets.iter().copied().zip(content) {
-        project.layers[destination.layer].keyframes.insert(destination.frame, frame_data);
+        let layer=&mut project.layers[destination.layer];
+        layer.exposure_end=layer.exposure_end.max(destination.frame);
+        layer.keyframes.insert(destination.frame, frame_data);
     }
     if mode == RelocateMode::Move {
         // The project format expects an initial exposure anchor. Preserve it
         // even when moving the old frame-1 key to a later frame.
-        for layer in &mut project.layers {
-            layer.keyframes.entry(1).or_default();
+        for cell in selected {
+            project.layers[cell.layer].keyframes.entry(1).or_default();
         }
     }
     Ok(targets)
@@ -147,14 +151,16 @@ pub fn materialize_selected_exposures(project: &mut AniProject, selected: &[CelA
     for &cell in selected {
         let layer = project.layers.get(cell.layer).ok_or("Layer is missing.")?;
         if layer.locked || layer.is_perspective_guide() { return Err("A selected layer is locked or a managed guide."); }
-        if cell.frame == 0 || cell.frame > project.total_frames { return Err("Frame is outside the timeline."); }
+        if cell.frame == 0 || cell.frame > project.total_frames || cell.frame > layer.end_frame() {
+            return Err("Frame is outside this layer.");
+        }
         if !layer.keyframes.contains_key(&cell.frame) {
             let mut pose = project.evaluate_layer_at_frame(layer, cell.frame);
             pose.timeline_marker = FrameMarkerKind::CopiedPose;
             additions.push((cell, pose));
         }
         let next = CelAddress { layer: cell.layer, frame: cell.frame + 1 };
-        if isolate && next.frame <= project.total_frames && !addresses.contains(&next)
+        if isolate && next.frame <= layer.end_frame().min(project.total_frames) && !addresses.contains(&next)
             && !layer.keyframes.contains_key(&next.frame) {
             additions.push((next, project.evaluate_layer_at_frame(layer, next.frame)));
         }
@@ -260,6 +266,7 @@ mod tests {
     fn project() -> AniProject {
         let mut p=AniProject::default();
         p.total_frames=16;
+        p.layers[0].exposure_end = 16;
         p.layers[0].keyframes.insert(3,key("three"));
         p.layers[0].keyframes.insert(5,key("five"));
         let mut second=p.layers[0].clone();

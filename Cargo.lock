@@ -4,12 +4,13 @@ version = 4
 
 [[package]]
 name = "Stick"
-version = "4.7.1"
+version = "4.7.2"
 dependencies = [
  "arabic_reshaper",
  "base64 0.22.1",
  "blend",
  "brushkit-preview",
+ "cpal",
  "earcutr",
  "eframe",
  "egui",
@@ -17,6 +18,7 @@ dependencies = [
  "fontdue",
  "futures-util",
  "getrandom 0.2.17",
+ "gif",
  "image",
  "iroh",
  "keyring",

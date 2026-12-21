@@ -118,21 +118,18 @@ pub fn visit_round_marks(stroke: &Stroke, mut paint: impl FnMut(RoundMark, f32))
                     continue;
                 }
             }
-            if !stroke.is_vector && stroke.brush_preset == KritaBrushPreset::SmoothInk {
+            // Both renderers fit the constant-pressure centerline themselves.
+            if varying && !stroke.is_vector && stroke.brush_preset == KritaBrushPreset::SmoothInk {
                 let smoothed = smooth_ink_points(&stroke.points, width);
-                if varying {
-                    if has_risky_turn(&smoothed) {
-                        visit_pressure_dabs(&smoothed, width, |dab, _| paint(RoundMark::Dot(dab), flow));
-                        continue;
-                    }
-                    let outline = crate::stroke_geometry::pressure_outline(&smoothed, width);
-                    if !outline.is_empty() {
-                        paint(RoundMark::Outline(outline), flow);
-                        continue;
-                    }
+                if has_risky_turn(&smoothed) {
+                    visit_pressure_dabs(&smoothed, width, |dab, _| paint(RoundMark::Dot(dab), flow));
+                    continue;
                 }
-                // Constant-pressure Smooth Ink uses the fast round-joined line path.
-                // Canvas/export renderers substitute this preset's smoothed centerline.
+                let outline = crate::stroke_geometry::pressure_outline(&smoothed, width);
+                if !outline.is_empty() {
+                    paint(RoundMark::Outline(outline), flow);
+                    continue;
+                }
             }
             if !stroke.is_vector && stroke.brush_preset == KritaBrushPreset::ChiselMarker {
                 // Both renderers stroke this open centerline. Triangulating a
@@ -317,10 +314,14 @@ fn has_risky_turn(points: &[StrokePoint]) -> bool {
         let a=&w[0]; let b=&w[1]; let c=&w[2];
         let u=(b.x-a.x,b.y-a.y);
         let v=(c.x-b.x,c.y-b.y);
-        let lu=u.0.hypot(u.1); let lv=v.0.hypot(v.1);
-        if lu <= 0.001 || lv <= 0.001 { return false; }
-        let cos=(u.0*v.0+u.1*v.1)/(lu*lv);
-        cos < -0.10
+        // Most samples head forward. Test only actual reversals, without
+        // two square roots and a division for every overlapping triple.
+        let (ux,uy,vx,vy)=(u.0 as f64,u.1 as f64,v.0 as f64,v.1 as f64);
+        let dot=ux*vx+uy*vy;
+        if dot>=0. {return false;}
+        let uu=ux*ux+uy*uy;
+        let vv=vx*vx+vy*vy;
+        uu>1e-6 && vv>1e-6 && dot*dot>0.01*uu*vv
     })
 }
 /// Natural tapered nib: reduce width progressively over the first and last

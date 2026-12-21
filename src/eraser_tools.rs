@@ -234,6 +234,9 @@ mod tests {
             let mut app=crate::StickApp::new(&ctx);
             app.config.sound_effects_enabled=false;
             app.active_tool_ui=tool;
+            app.project.total_frames=2;
+            app.timeline_length=2;
+            app.project.layers[0].exposure_end=2;
             app.eraser_full_size=3.;
             app.vector_eraser_size=3.;
             let mut s=line(&[(10.,50.),(110.,50.)]);

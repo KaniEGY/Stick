@@ -1,6 +1,5 @@
 use crate::project::{AniProject, BrushTipShape};
-use image::codecs::gif::{GifEncoder, Repeat};
-use image::{Delay, Frame, ImageFormat, RgbaImage};
+use image::{ImageFormat, RgbaImage};
 use rayon::prelude::*;
 use std::fs;
 use std::io::{BufWriter, Cursor, Read, Write};
@@ -185,7 +184,7 @@ fn render_abortable(project:&AniProject,frame_idx:usize,transparent_bg:bool,bg_r
     // overlapping strokes in a layer are not individually dimmed again.
     for (index, layer) in project.layers.iter().enumerate().rev() {
         if progress.is_some_and(ExportProgress::cancelled){break;}
-        if !layer.visible || layer.is_guide || !include(index, layer) {
+        if !layer.visible || layer.is_guide || frame_idx > layer.end_frame() || !include(index, layer) {
             continue;
         }
         let layer_alpha = if layer.opacity.is_finite() {
@@ -572,9 +571,44 @@ fn pixmap_to_rgba_image(pixmap: &Pixmap) -> RgbaImage {
     RgbaImage::from_raw(w, h, raw_rgba).unwrap_or_else(|| RgbaImage::new(w, h))
 }
 
+fn motion_length(p:&AniProject,seconds:u32)->usize {
+    (p.fps.clamp(12,30)*seconds.clamp(1,30)) as usize
+}
+
+pub fn motion_visible(p:&AniProject,frame:usize)->bool {
+    p.layers.iter().filter(|l|l.visible && !l.is_guide && l.opacity>0.).any(|l|{
+        l.exposure_at(frame).is_some_and(|(_,cel)|cel.strokes.iter().any(crate::wiggle::active) ||
+            cel.symbol_instances.iter().filter_map(|i|p.library_symbols.get(&i.symbol_name))
+                .any(|sym|sym.strokes.iter().any(crate::wiggle::active)))
+    })
+}
+
+// Capture just the visible pose. The user's keys, audio, undo and layer ends stay untouched.
+fn motion_clip(p:&AniProject,frame:usize,seconds:u32)->Result<AniProject,String> {
+    if !motion_visible(p,frame){return Err("No moving brush on this frame / مفيش فرشة متحركة ظاهرة على الفريم ده".into());}
+    let total=motion_length(p,seconds);
+    let mut clip=AniProject{
+        width:p.width,height:p.height,fps:p.fps.clamp(12,30),total_frames:total,
+        background_color:p.background_color,background_transparent:p.background_transparent,
+        library_symbols:p.library_symbols.clone(),layers:Vec::new(),..Default::default()
+    };
+    for layer in p.layers.iter().filter(|l|l.visible && !l.is_guide && l.exposure_at(frame).is_some()){
+        let mut cel=p.evaluate_layer_at_frame(layer,frame);
+        cel.motion_tween=false;
+        cel.tween_mode=crate::project::TweenMode::None;
+        let mut copy=layer.clone();
+        copy.annotations.clear();
+        copy.keyframes=std::collections::BTreeMap::from([(1,cel)]);
+        copy.exposure_end=total;
+        clip.layers.push(copy);
+    }
+    Ok(clip)
+}
+
 #[derive(Clone,Copy)]
 pub enum Job {
     Video(VideoExportFormat),
+    Motion(VideoExportFormat,usize,u32),
     Image(ImageExportFormat,usize),
     Sheet,
     Lottie,
@@ -584,6 +618,7 @@ impl Job {
     pub fn units(self,p:&AniProject)->usize {
         match self{
             Self::Video(_)=>p.total_frames.max(1),
+            Self::Motion(_,_,seconds)=>motion_length(p,seconds),
             Self::Sheet=>p.total_frames.max(1)+1,
             Self::Image(..)=>2,
             Self::Lottie=>p.layers.len()+1,
@@ -591,7 +626,7 @@ impl Job {
     }
     pub fn ext(self)->&'static str {
         match self{
-            Self::Video(f)=>f.ext(),
+            Self::Video(f)|Self::Motion(f,..)=>f.ext(),
             Self::Image(f,_)=>f.ext(),
             Self::Sheet=>"png",
             Self::Lottie=>"json",
@@ -599,6 +634,11 @@ impl Job {
     }
     pub fn run(self,p:&AniProject,path:&Path,progress:&ExportProgress)->Result<(),String>{
         crate::persistence::validate_project_bounds(p)?;
+        if let Self::Motion(f,frame,seconds)=self {
+            progress.checkpoint(0)?;
+            let clip=motion_clip(p,frame,seconds)?;
+            return export_video_multi_format(&clip,path,f,p.background_color,progress);
+        }
         if let Self::Video(f)=self{return export_video_multi_format(p,path,f,p.background_color,progress);}
         staged_output(path,self.ext(),|temp|{
             progress.checkpoint(0)?;
@@ -606,7 +646,7 @@ impl Job {
                 Self::Image(f,frame)=>export_single_image_format(p,frame,temp,f,p.background_color,progress)?,
                 Self::Sheet=>{export_sprite_sheet(p,temp,progress)?;}
                 Self::Lottie=>export_lottie_json(p,temp,progress)?,
-                Self::Video(_)=>unreachable!(),
+                Self::Video(_)|Self::Motion(..)=>unreachable!(),
             }
             progress.checkpoint(self.units(p))
         })
@@ -857,34 +897,35 @@ fn gif_delay_ms(frame: usize, fps: u32) -> u32 {
 fn encode_gif(project: &AniProject, out_path: &Path, bg_rgba: [u8; 4],
               progress: &ExportProgress) -> Result<(), String> {
     let mut file = BufWriter::new(fs::File::create(out_path).map_err(|e| e.to_string())?);
-    let mut encoder = GifEncoder::new_with_speed(&mut file, 10);
-    encoder.set_repeat(Repeat::Infinite).map_err(|e| e.to_string())?;
-    let runs = export_frame_runs(project);
+    let w=u16::try_from(project.width).map_err(|_|"GIF width exceeds 65535")?;
+    let h=u16::try_from(project.height).map_err(|_|"GIF height exceeds 65535")?;
+    let mut encoder=gif::Encoder::new(&mut file,w,h,&[]).map_err(|e|e.to_string())?;
+    encoder.set_repeat(gif::Repeat::Infinite).map_err(|e|e.to_string())?;
+    let runs=export_frame_runs(project);
+    // Quantize and compress independent frames on the same bounded worker pool.
+    // The writer only has to emit them in order, including long held poses.
     for batch in runs.chunks(export_batch_size(project)) {
-        progress.checkpoint(batch[0].0 - 1)?;
-        let images: Vec<RgbaImage> = batch.par_iter().map(|&(frame, _)| {
-            let pix=progress.render(project,frame,false,bg_rgba);
-            RgbaImage::from_raw(pix.width(),pix.height(),pix.take()).unwrap()
+        progress.checkpoint(batch[0].0-1)?;
+        let ready: Result<Vec<_>,String>=batch.par_iter().map(|&(start,_)| {
+            let mut pix=progress.render(project,start,false,bg_rgba);
+            if progress.cancelled(){return Err("Export cancelled / تم إلغاء التصدير".into())}
+            let mut frame=gif::Frame::from_rgba_speed(w,h,pix.data_mut(),10);
+            frame.make_lzw_pre_encoded();
+            Ok(frame)
         }).collect();
-        for (img, &(start, repeats)) in images.into_iter().zip(batch) {
-            // A held drawing needs one GIF frame, split only at GIF's u16 delay limit.
-            let mut delay: u64 = (start..start + repeats)
-                .map(|f|u64::from(gif_delay_ms(f, project.fps))).sum();
-            if runs.len()==1 { delay=delay.max(10); }
-            let mut img=Some(img);
+        for (mut frame,&(start,repeats)) in ready?.into_iter().zip(batch) {
+            let mut delay:u64=(start..start+repeats).map(|f|u64::from(gif_delay_ms(f,project.fps))/10).sum();
+            if runs.len()==1 {delay=delay.max(1);}
             while delay>0 {
                 progress.checkpoint(start-1)?;
-                let ms=delay.min(u16::MAX as u64 * 10) as u32;
-                delay-=u64::from(ms);
-                let image=if delay==0 {img.take().unwrap()} else {img.as_ref().unwrap().clone()};
-                let frame=Frame::from_parts(image,0,0,Delay::from_numer_denom_ms(ms,1));
-                encoder.encode_frame(frame).map_err(|e| e.to_string())?;
-                if delay==0 {break;}
+                frame.delay=delay.min(u16::MAX as u64) as u16;
+                delay-=u64::from(frame.delay);
+                encoder.write_lzw_pre_encoded_frame(&frame).map_err(|e|e.to_string())?;
             }
-            progress.checkpoint(start + repeats - 1)?;
+            progress.checkpoint(start+repeats-1)?;
         }
     }
-    drop(encoder);
+    encoder.into_inner().map_err(|e|e.to_string())?;
     file.flush().map_err(|e|e.to_string())
 }
 
@@ -1113,6 +1154,7 @@ mod layer_opacity_tests {
         }).is_err());
         let mut project=project_with_solid_dab(1.);
         project.total_frames=24;
+        project.layers[0].exposure_end = 24;
         project.fps=24;
         let progress=ExportProgress::default();
         progress.cancel.store(true,std::sync::atomic::Ordering::Relaxed);
@@ -1203,6 +1245,7 @@ mod layer_opacity_tests {
     fn wiggle_speed_is_per_stroke_and_held_raster_frames_move() {
         let mut project=project_with_solid_dab(1.);
         project.total_frames=12;
+        project.layers[0].exposure_end = 12;
         let mut settings=crate::wiggle::Motion{rate:1.,percent:10,..Default::default()};
         let strokes=&mut project.layers[0].keyframes.get_mut(&1).unwrap().strokes;
         strokes[0].points=vec![StrokePoint{x:3.,y:24.,pressure:1.},StrokePoint{x:45.,y:24.,pressure:1.}];
@@ -1225,6 +1268,42 @@ mod layer_opacity_tests {
         assert_ne!(pixels(1),pixels(7));
         assert_eq!(pixels(1),pixels(1));
         assert_eq!(loaded.layers[0].keyframes[&1].strokes[0],old);
+    }
+
+    #[test]
+    fn motion_still_becomes_five_seconds_of_real_gif_frames() {
+        use image::AnimationDecoder;
+        let mut p=project_with_solid_dab(1.);
+        p.fps=12;
+        let s=&mut p.layers[0].keyframes.get_mut(&1).unwrap().strokes[0];
+        s.points=vec![StrokePoint{x:3.,y:24.,pressure:1.},StrokePoint{x:45.,y:24.,pressure:1.}];
+        s.brush_texture_id=Some(crate::wiggle::Motion{percent:10,..Default::default()}.descriptor());
+        let old=p.clone();
+        let path=std::env::temp_dir().join(format!("stick-motion-{}.gif",std::process::id()));
+        let job=Job::Motion(VideoExportFormat::GifInstant,1,5);
+        job.run(&p,&path,&ExportProgress::default()).unwrap();
+        let data=std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let frames=image::codecs::gif::GifDecoder::new(std::io::Cursor::new(data)).unwrap()
+            .into_frames().collect_frames().unwrap();
+        assert_eq!(frames.len(),60);
+        assert_eq!(frames.iter().map(|f|{let (n,d)=f.delay().numer_denom_ms();n/d}).sum::<u32>(),5000);
+        assert!(frames.iter().any(|f|f.buffer()!=frames[0].buffer()));
+        assert_eq!(p,old);
+        assert!(motion_clip(&p,2,5).is_err());
+        if find_ffmpeg_executable().is_some(){
+            let mp4=std::env::temp_dir().join(format!("stick-motion-{}.mp4",std::process::id()));
+            Job::Motion(VideoExportFormat::Mp4,1,5).run(&p,&mp4,&ExportProgress::default()).unwrap();
+            let decoded=crate::hidden_command(find_ffmpeg_executable().unwrap())
+                .args(["-loglevel","error","-i"]).arg(&mp4)
+                .args(["-an","-pix_fmt","rgb24","-f","rawvideo","pipe:1"]).output().unwrap();
+            std::fs::remove_file(mp4).unwrap();
+            assert!(decoded.status.success());
+            let frame_size=(p.width*p.height*3) as usize;
+            assert_eq!(decoded.stdout.len(),frame_size*60);
+            assert!(decoded.stdout.chunks_exact(frame_size).any(|frame|frame!=&decoded.stdout[..frame_size]));
+            assert_eq!(p,old);
+        }
     }
 
     fn center_alpha(project: &AniProject) -> u8 {
@@ -1412,6 +1491,7 @@ mod layer_opacity_tests {
     fn held_frames_reuse_render_without_changing_duration() {
         let mut project = project_with_solid_dab(1.0);
         project.total_frames = 12;
+        project.layers[0].exposure_end = 12;
         project.layers[0].keyframes.insert(5, crate::project::FrameData::default());
         assert_eq!(export_frame_runs(&project), vec![(1, 4), (5, 8)]);
         project.layers[0].keyframes.get_mut(&1).unwrap().motion_tween = true;

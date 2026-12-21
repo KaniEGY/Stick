@@ -197,7 +197,7 @@ fn convert_legacy_v1(leg: LegacyProjectV1, label: &str) -> Result<(AniProject, M
             kf_map.insert(1, FrameData::default());
         }
         max_len = max_len.max(kf_map.len());
-        converted_layers.push(Layer { room_key:0, annotations:Default::default(),
+        converted_layers.push(Layer { exposure_end:kf_map.len(), room_key:0, annotations:Default::default(),
             name: l.name,
             visible: l.visible,
             locked: l.locked,
@@ -258,7 +258,7 @@ fn migrate_step_by_step(mut proj: AniProject, from_schema: u32) -> Result<AniPro
                 if proj.layers.is_empty() {
                     let mut kf = std::collections::BTreeMap::new();
                     kf.insert(1, FrameData::default());
-                    proj.layers.push(Layer { room_key:0, annotations:Default::default(),
+                    proj.layers.push(Layer { exposure_end:1, room_key:0, annotations:Default::default(),
                         name: "Layer 1".to_string(),
                         visible: true,
                         locked: false,
@@ -310,6 +310,18 @@ fn migrate_step_by_step(mut proj: AniProject, from_schema: u32) -> Result<AniPro
             6 => {
                 // Embedded raster patches use the existing optional texture field.
                 current = 7;
+            }
+            7 => {
+                // Preserve the final hold of old documents, including intentional
+                // background holds. Future changes affect only the edited layer.
+                for layer in &mut proj.layers {
+                    if layer.exposure_end == 0 {
+                        layer.exposure_end = layer.keyframes.iter().next_back()
+                            .filter(|(_,fd)| fd.label == "__stick_image_end__")
+                            .map_or(proj.total_frames.max(1), |(&n,_)| n.saturating_sub(1).max(1));
+                    }
+                }
+                current = 8;
             }
             _ => {
                 return Err(format!("لا يوجد مسار تحويل معروف من الإصدار v{}.", current));

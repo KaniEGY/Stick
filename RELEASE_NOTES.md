@@ -1,4 +1,4 @@
-# Stick 4.7.1
+# Stick 4.7.2
 
 **Stick من صنع هادي** · **Created by Hady** · [ابلكاش انميشن على يوتيوب](https://www.youtube.com/@%D8%A7%D8%A8%D9%84%D9%83%D8%A7%D8%B4-%D8%A7%D9%86%D9%85%D9%8A%D8%B4%D9%86)
 
@@ -6,24 +6,30 @@
 
 ### إيه الجديد؟
 
-- في تحديث علامات الفريمات، اختار الفريم واضغط «علامات الفريمات» أو كليك يمين على الفريم واختار «تعديل علامات الفريمات».
-- اختار كيه رئيسي أو إنبتوين أو علامة مخصصة. اختار اللون من الطيف أو من ١٢ لون جاهز، وبعدها اضغط «تطبيق العلامة». البرنامج بيفتكر آخر لون طبّقته لكل نوع على جهازك.
-- لتغيير اللون مع الاحتفاظ بالاسم والشكل، حدّد الفريمات بالكنترول واضغط «اللون فقط». الفريمات من غير علامات بتفضل زي ما هي.
+- كل لير ليه آخر فريم مستقل في الرسم والأنيميشن، أوفلاين وأونلاين. حدّد اللير واستخدم F3 للمدّ، أو F6 وF7 للكيهات، أو «زوّد 24 فريم للّير».
+- لو عندك مدّ قديم، كليك يمين على آخر فريم عايزه في اللير واختار «إنهاء اللير هنا». لازم ميبقاش فيه كيهات أو علامات بعده. المشاريع القديمة بتفتح بنفس شكلها.
+- Ctrl+E بيفتح استوديو التصدير. لو فيه فرشة متحركة ظاهرة تقدر تحفظ حركة الفريم الحالي GIF أو MP4 من ثانية لـ٣٠ ثانية. المدة الافتراضية ٥ ثواني ومن غير صوت.
+- Tab بيخفي ويرجع الشريطين الجانبيين بحركة سلسة. كل شريط بيتحرك ناحية طرف الشاشة اللي جنبه.
+- من «إدارة الغرفة» يقدر المضيف يبدّل بين الرسم والأنيميشن، أو يختار «كمّل أوفلاين» لإنهاء الغرفة والاحتفاظ بالمشروع بسجل تراجع جديد. يقدر كمان يحذف لير بعد التأكيد. حذف لير شخص تاني نهائي داخل الغرفة.
+- من «الأعضاء والصوت» شغّل المايك والسماعة لو حابب. المضيف يقدر يعيّن مشرف، يكتم الصوت، يمنع الرسم أو يحظر مشارك من الغرفة بسبب ومدة. اتصال الشبكة المحلية غير مشفّر.
+- قبل التحديث احفظ نسخة مستقلة لو محتاج ترجع لإصدار قديم. الملفات المحفوظة بالإصدار ده بتستخدم تنسيق ٨. حدّثوا كل الأجهزة وافتحوا غرفة جديدة ببروتوكول ١٠.
 
 ### المشاكل اللي اتصلحت
 
-- منتقي اللون بقى داخل نافذة التعديل نفسها. أزرار التطبيق والإلغاء بتفضل في متناولك حتى لو احتجت تمرّر باقي الاختيارات على شاشة صغيرة.
-- فتح علامة موجودة بيعرض لونها وشكلها. جرّب اللون قبل التطبيق، أو اضغط «إلغاء» عشان تسيب المشروع زي ما هو. تقدر تتراجع عن تغيير المجموعة كلها بخطوة واحدة.
+- طول المشروع بيتبع أطول مسار. إضافة فريمات أو التراجع في لير مبقاش يمدّ باقي الليرات ولا يخلّي رسمها يظهر بعد نهايتها في التشغيل أو التصدير. التحديد المتعدد وأمر حذف الزمن من كل المسارات لسه شغّالين باختيارك.
+- البرنامج بيراجع تطابق المشروع في الخلفية كل دقيقة وبيصحّح اختلاف ليرات الآخرين من عند المضيف. تجهيز التعديلات للإرسال بيتم مرة واحدة لكل تعديل، وتجهيز فريمات GIF بيتم بالتوازي.
 
 ## English (US)
 
 ### What's new
 
-- Use Check for updates to install this fix. Select a cell and choose Frame marks, or right-click it and choose Edit frame marks.
-- Choose Key pose, In-between or Custom. Use the color field or one of 12 swatches and press Apply mark. Stick remembers the last applied color for each type on your device.
-- Ctrl-click several cells and choose Color only to preserve names and shapes. Unmarked cells stay empty.
+- Each layer now has an independent last frame, online and offline. F3, F6, F7 and +24 work on the selected layer. To shorten a legacy hold, right-click its last desired frame and choose End layer here. Later keys or marks prevent trimming.
+- Press Ctrl+E for Export Studio. If the frame contains a visible moving brush, save a silent GIF or MP4 of that pose for 1–30 seconds. The default is five seconds. Press Tab to hide or restore the sliding side panels.
+- Host controls can switch between drawing and animation, or end the room and continue offline with fresh undo history. Hosts can confirm deletion of another artist’s layer for everyone. This removal cannot be undone.
+- People & voice offers opt-in microphone and speaker controls. Hosts can appoint room moderators. Mute, drawing permissions, kicks and blocks with a reason and duration apply within this room. Direct LAN audio is unencrypted.
+- Save a separate copy before upgrading if you need an older editor. New saves use schema 8. Use Check for updates on every device and start a new room with protocol 10.
 
 ### Bugs fixed
 
-- The color picker is built into the editor. Apply and Cancel remain available while scrolling the options on small screens.
-- Editing a mark opens its saved color and shape. Preview changes without modifying your project, cancel to discard them or undo a batch in one step.
+- Playback and exports stop showing artwork at its layer end. Extending or undoing on one layer leaves other tracks intact. Existing files retain their previous holds on first open. Explicit multi-selection and offline all-track time removal remain available.
+- A background comparison checks for missing remote work every minute. Shared edits are encoded once for all recipients. GIF palette generation and compression now run in parallel.

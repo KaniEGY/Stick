@@ -18,6 +18,7 @@ pub enum FrameAction {
     BlankKeyframe,
     Duplicate,
     ExtendHold,
+    EndHoldHere,
     InsertEmpty,
 }
 
@@ -27,11 +28,14 @@ fn delete_time(project: &mut AniProject, frame: usize) {
     for index in 0..project.layers.len() {
         let layer = &project.layers[index];
         if layer.is_perspective_guide() {continue;}
-        let continued = (frame < project.total_frames
+        let end = layer.end_frame();
+        if frame > end { continue; }
+        let continued = (frame < end
             && layer.keyframes.contains_key(&frame)
             && !layer.keyframes.contains_key(&(frame + 1)))
         .then(|| project.evaluate_layer_at_frame(layer, frame + 1));
 
+        project.layers[index].exposure_end = end.saturating_sub(1).max(1);
         let tags=&mut project.layers[index].annotations;
         *tags=std::mem::take(tags).into_iter().filter(|(k,_)|*k!=frame).map(|(k,v)|(if k>frame{k-1}else{k},v)).collect();
         let keys = &mut project.layers[index].keyframes;
@@ -89,14 +93,18 @@ pub fn delete_cells(project:&mut AniProject, cells:&[crate::advanced_timeline::C
         if !(1..=duration).contains(&cell.frame) {return Err("Frame is outside the timeline.");}
         let layer=project.layers.get(cell.layer).ok_or("Layer is missing.")?;
         if layer.is_perspective_guide() {return Err("Use the perspective guide controls.");}
-        groups.entry(cell.layer).or_default().push(cell.frame);
+        if cell.frame <= layer.end_frame() {
+            groups.entry(cell.layer).or_default().push(cell.frame);
+        }
     }
     if groups.is_empty(){return Err("Select a frame first.");}
     let mut removed_time=Vec::new();
     for (index,mut removed) in groups {
         removed.sort_unstable();
         removed.dedup();
-        let remaining=duration-removed.len();
+        let old_end=project.layers[index].end_frame();
+        let remaining=old_end-removed.len();
+        project.layers[index].exposure_end=remaining.max(1);
         let shift=|key:usize| match removed.binary_search(&key) {
             Ok(_)=>None,
             Err(count)=>Some(key-count),
@@ -105,8 +113,7 @@ pub fn delete_cells(project:&mut AniProject, cells:&[crate::advanced_timeline::C
         *tags=std::mem::take(tags).into_iter().filter_map(|(k,v)|shift(k).map(|n|(n,v))).collect();
         let keys=&mut project.layers[index].keyframes;
         *keys=std::mem::take(keys).into_iter().filter_map(|(key,data)|{
-            // A media end sentinel can be one past the visible timeline.
-            if key>duration && (!single || remaining==0) {return Some((key,data));}
+            if key>old_end && remaining==0 {return None;}
             shift(key).map(|new_key|(new_key,data))
         }).collect();
         if single {
@@ -114,11 +121,10 @@ pub fn delete_cells(project:&mut AniProject, cells:&[crate::advanced_timeline::C
             project.xp_credited_frames=project.xp_credited_frames.iter()
                 .filter_map(|&f|shift(f)).collect();
             removed_time=removed;
-        } else if remaining>0 {
-            keys.insert(remaining+1, FrameData {timeline_marker:FrameMarkerKind::Blank,..Default::default()});
         }
         keys.entry(1).or_default();
     }
+    project.total_frames=project.content_end();
     Ok(removed_time)
 }
 
@@ -129,6 +135,7 @@ fn insert_cel(project: &mut AniProject, index: usize, frame: usize, action: Fram
     let duplicate = action == FrameAction::Duplicate;
     let at = if duplicate { frame + 1 } else { frame };
     let layer = &project.layers[index];
+    let end=layer.end_frame();
     let inserted = if duplicate {
         let mut data = project.evaluate_layer_at_frame(layer, frame);
         data.timeline_marker = FrameMarkerKind::CopiedPose;
@@ -138,7 +145,7 @@ fn insert_cel(project: &mut AniProject, index: usize, frame: usize, action: Fram
     };
     // A blank cel in a hold must occupy exactly one frame. If there is an
     // explicit key here already it will move intact and resume the exposure.
-    let resume = (!duplicate && !layer.keyframes.contains_key(&at))
+    let resume = (!duplicate && at<=end && !layer.keyframes.contains_key(&at))
         .then(|| project.evaluate_layer_at_frame(layer, frame));
 
     // Keep the preceding visible tween pose when the inserted key becomes the
@@ -155,6 +162,7 @@ fn insert_cel(project: &mut AniProject, index: usize, frame: usize, action: Fram
     let previous_pose = (tween_at_prior && layer.keyframes.keys().any(|&key| key > prior))
         .then(|| project.evaluate_layer_at_frame(layer, prior));
 
+    if at>end {project.layers[index].start_cell(at);}
     let tags=&mut project.layers[index].annotations;
     *tags=std::mem::take(tags).into_iter().map(|(k,v)|(if k>=at{k+1}else{k},v)).collect();
     let keys = &mut project.layers[index].keyframes;
@@ -169,7 +177,9 @@ fn insert_cel(project: &mut AniProject, index: usize, frame: usize, action: Fram
     if let Some(data) = previous_pose {
         keys.insert(prior, data);
     }
-    project.total_frames += 1;
+    let new_end=(end+1).max(at);
+    project.layers[index].exposure_end=new_end;
+    project.total_frames = project.total_frames.max(new_end);
 }
 
 pub fn apply_frame_edit(
@@ -197,14 +207,22 @@ pub fn apply_frame_edit(
         delete_time(project, frame);
         return Ok(());
     }
+    let end=layer.end_frame();
     if layer.locked && action != FrameAction::DeleteKeyframe {
         return Err("This layer is locked.");
     }
     match action {
+        FrameAction::EndHoldHere => {
+            if !layer.can_end_hold_at(frame) {
+                return Err("Choose a frame in the final hold, after all keys and marks.");
+            }
+            project.layers[layer_index].exposure_end=frame;
+            project.total_frames=project.content_end();
+        }
         FrameAction::ExtendHold => {
             // A hold is time, not a cloned FrameData. The preceding authored key
             // remains the only source for all newly exposed cells.
-            if project.total_frames >= MAX_TIMELINE_FRAMES
+            if end >= MAX_TIMELINE_FRAMES
                 || frame >= MAX_TIMELINE_FRAMES
                 || layer.keyframes.keys().any(|&key| key >= MAX_TIMELINE_FRAMES)
             {
@@ -217,10 +235,13 @@ pub fn apply_frame_edit(
                 .into_iter()
                 .map(|(key, data)| (if key > frame { key + 1 } else { key }, data))
                 .collect();
-            project.total_frames = project.total_frames.max(frame) + 1;
+            let new_end=end.max(frame)+1;
+            project.layers[layer_index].exposure_end=new_end;
+            project.total_frames=project.total_frames.max(new_end);
         }
         FrameAction::Duplicate | FrameAction::InsertEmpty => {
-            if project.total_frames >= MAX_TIMELINE_FRAMES
+            if end >= MAX_TIMELINE_FRAMES
+                || (action==FrameAction::Duplicate && frame>=MAX_TIMELINE_FRAMES)
                 || layer
                     .keyframes
                     .keys()
@@ -231,6 +252,7 @@ pub fn apply_frame_edit(
             insert_cel(project, layer_index, frame, action);
         }
         FrameAction::Clear | FrameAction::BlankKeyframe => {
+            project.layers[layer_index].start_cell(frame);
             project.layers[layer_index]
                 .keyframes
                 .insert(frame, FrameData { timeline_marker: FrameMarkerKind::Blank, ..Default::default() });
@@ -238,16 +260,17 @@ pub fn apply_frame_edit(
         FrameAction::Keyframe => {
             let mut data = project.evaluate_layer_at_frame(layer, frame);
             data.timeline_marker = FrameMarkerKind::CopiedPose;
+            project.layers[layer_index].start_cell(frame);
             project.layers[layer_index].keyframes.insert(frame, data);
         }
         FrameAction::DeleteKeyframe => {
-            let tags=&mut project.layers[layer_index].annotations;
-            *tags=std::mem::take(tags).into_iter().map(|(k,v)|(if k>frame{k+1}else{k},v)).collect();
             let keys = &mut project.layers[layer_index].keyframes;
             if keys.remove(&frame).is_none() {
                 return Err("There is no keyframe to delete here.");
             }
             keys.entry(1).or_default();
+            project.layers[layer_index].exposure_end=end;
+            project.layers[layer_index].annotations.remove(&frame);
         }
         FrameAction::DeleteFrame | FrameAction::DeleteLayerFrame => unreachable!(),
         FrameAction::Copy | FrameAction::Cut | FrameAction::Paste => {
@@ -267,6 +290,7 @@ mod tests {
         let mut app = crate::StickApp::new(&egui::Context::default());
         app.config.sound_effects_enabled = false;
         app.project.total_frames = 3;
+        app.project.layers[0].exposure_end = 3;
         app.timeline_length = 3;
         app.current_frame = 2;
         app.project.layers[0].keyframes.get_mut(&1).unwrap().label = "held".into();
@@ -341,6 +365,7 @@ mod tests {
     fn keyframe_copies_current_visible_content_without_removing_original() {
         let mut p = AniProject::default();
         p.total_frames = 12;
+        p.layers[0].exposure_end = 12;
         p.layers[0]
             .keyframes
             .get_mut(&1)
@@ -360,6 +385,7 @@ mod tests {
     fn clearing_a_frame_creates_an_empty_keyframe_here_only() {
         let mut p = AniProject::default();
         p.total_frames = 10;
+        p.layers[0].exposure_end = 10;
         p.layers[0]
             .keyframes
             .get_mut(&1)
@@ -375,6 +401,7 @@ mod tests {
     fn local_delete_on_locked_layer_preserves_other_layers_and_duration() {
         let mut p = AniProject::default();
         p.total_frames = 5;
+        p.layers[0].exposure_end = 5;
         p.layers[0].locked = true;
         p.layers[0].keyframes.insert(3, FrameData { label: "move".into(), ..Default::default() });
         p.layers.push(p.layers[0].clone());
@@ -384,13 +411,16 @@ mod tests {
         assert_eq!(p.layers[1], other);
         assert!(p.layers[0].locked);
         assert_eq!(p.layers[0].keyframes[&2].label, "move");
-        assert_eq!(p.layers[0].keyframes[&5].timeline_marker, FrameMarkerKind::Blank);
+        assert_eq!(p.layers[0].end_frame(),4);
+        assert!(p.layers[0].exposure_at(5).is_none());
+        assert!(!p.layers[0].keyframes.contains_key(&5));
     }
 
     #[test]
     fn deleting_time_shifts_all_layers_and_preserves_alignment() {
         let mut p = AniProject::default();
         p.total_frames = 10;
+        p.layers[0].exposure_end = 10;
         let mut another = p.layers[0].clone();
         another.keyframes.clear();
         another.keyframes.insert(5, FrameData::default());
@@ -406,6 +436,7 @@ mod tests {
     fn deleting_first_frame_preserves_the_second_frames_held_drawing() {
         let mut p = AniProject::default();
         p.total_frames = 4;
+        p.layers[0].exposure_end = 4;
         p.layers[0]
             .keyframes
             .get_mut(&1)
@@ -425,6 +456,7 @@ mod tests {
     fn locked_layer_rejects_changes_and_global_deletion() {
         let mut p = AniProject::default();
         p.total_frames = 10;
+        p.layers[0].exposure_end = 10;
         p.layers[0].locked = true;
         assert!(apply_frame_edit(&mut p, 0, 5, FrameAction::BlankKeyframe).is_err());
         assert!(apply_frame_edit(&mut p, 0, 5, FrameAction::DeleteFrame).is_err());
@@ -436,6 +468,7 @@ mod tests {
     fn a_keyframe_can_be_deleted_without_removing_timeline_time() {
         let mut p = AniProject::default();
         p.total_frames = 10;
+        p.layers[0].exposure_end = 10;
         p.layers[0].keyframes.insert(5, FrameData::default());
         apply_frame_edit(&mut p, 0, 5, FrameAction::DeleteKeyframe).unwrap();
         assert_eq!(p.total_frames, 10);
@@ -446,6 +479,7 @@ mod tests {
     fn duplicate_held_cel_preserves_all_content_and_moves_the_next_key() {
         let mut p = AniProject::default();
         p.total_frames = 4;
+        p.layers[0].exposure_end = 4;
         let mut content: FrameData = serde_json::from_value(serde_json::json!({
             "text_items": [{"content":"held"}], "media_items": [{"path":"sample.png"}],
             "symbol_instances": [{"symbol_name":"bird"}], "label":"original"
@@ -480,6 +514,7 @@ mod tests {
     fn extend_hold_does_not_clone_and_preserves_other_layers() {
         let mut p = AniProject::default();
         p.total_frames = 4;
+        p.layers[0].exposure_end = 4;
         p.layers[0].keyframes.get_mut(&1).unwrap().strokes.push(dab());
         p.layers[0].keyframes.insert(3, FrameData { label: "next".into(), ..Default::default() });
         p.layers.push(p.layers[0].clone());
@@ -518,6 +553,7 @@ mod tests {
         for at in [1, 3, 5] {
             let mut p = AniProject::default();
             p.total_frames = 5;
+            p.layers[0].exposure_end = 5;
             p.layers[0]
                 .keyframes
                 .get_mut(&1)
@@ -537,6 +573,7 @@ mod tests {
     fn inserted_empty_and_duplicate_have_distinct_persistent_markers() {
         let mut p = AniProject::default();
         p.total_frames = 3;
+        p.layers[0].exposure_end = 3;
         apply_frame_edit(&mut p, 0, 2, FrameAction::InsertEmpty).unwrap();
         assert_eq!(p.layers[0].keyframes[&2].timeline_marker, FrameMarkerKind::InsertedEmpty);
         apply_frame_edit(&mut p, 0, 2, FrameAction::Duplicate).unwrap();
@@ -555,10 +592,12 @@ mod tests {
             assert!(apply_frame_edit(&mut p, 0, 1, action).is_err());
             p.layers[0].locked = false;
             p.total_frames = MAX_TIMELINE_FRAMES;
+            p.layers[0].exposure_end = MAX_TIMELINE_FRAMES;
             assert!(apply_frame_edit(&mut p, 0, 1, action).is_err());
             assert_eq!(p.total_frames, MAX_TIMELINE_FRAMES);
             assert_eq!(p.layers[0].keyframes.len(), 2);
             p.total_frames = 2;
+            p.layers[0].exposure_end = 2;
         }
     }
 
@@ -566,6 +605,7 @@ mod tests {
     fn duplicate_uses_the_visible_tween_pose() {
         let mut p = AniProject::default();
         p.total_frames = 5;
+        p.layers[0].exposure_end = 5;
         for (key, x) in [(1, 0.0), (5, 20.0)] {
             let data = serde_json::from_value(serde_json::json!({
                 "symbol_instances":[{"symbol_name":"bird","x":x}],
@@ -589,6 +629,7 @@ mod tests {
     fn delete_time_keeps_mid_span_artwork_and_shifts_global_markers() {
         let mut p = AniProject::default();
         p.total_frames = 7;
+        p.layers[0].exposure_end = 7;
         p.layers[0].keyframes.insert(
             3,
             FrameData {
@@ -616,6 +657,7 @@ mod tests {
     fn removing_a_key_does_not_recreate_it_from_the_following_hold() {
         let mut p=AniProject::default();
         p.total_frames=8;
+        p.layers[0].exposure_end = 8;
         let keys=&mut p.layers[0].keyframes;
         keys.get_mut(&1).unwrap().label="original".into();
         keys.insert(3,FrameData{label:"remove".into(),..Default::default()});
@@ -632,6 +674,7 @@ mod tests {
         use crate::advanced_timeline::CelAddress;
         let mut p=AniProject::default();
         p.total_frames=8;
+        p.layers[0].exposure_end = 8;
         p.layers[0].keyframes.insert(7,FrameData{label:"later".into(),..Default::default()});
         p.layers.push(p.layers[0].clone());
         p.audio_tracks.push(serde_json::from_value(serde_json::json!({"start_frame":4,"end_frame":7})).unwrap());
@@ -653,6 +696,7 @@ mod tests {
         app.config.sound_effects_enabled=false;
         app.timeline_length=6;
         app.project.total_frames=6;
+        app.project.layers[0].exposure_end = 6;
         app.current_frame=5;
         app.loop_start_frame=3;
         app.loop_end_frame=6;
@@ -685,6 +729,7 @@ mod tests {
         app.config.sound_effects_enabled=false;
         app.timeline_length=5;
         app.project.total_frames=5;
+        app.project.layers[0].exposure_end = 5;
         app.current_frame=2;
         app.project.layers[0].keyframes.insert(3,FrameData{label:"next".into(),..Default::default()});
         let before=app.project.clone();
@@ -707,6 +752,7 @@ mod guide_deletion_tests {
     fn perspective_is_not_a_second_animation_track(){
         let mut p=AniProject::default();
         p.total_frames=6;
+        p.layers[0].exposure_end = 6;
         let mut guide=p.layers[0].clone();
         guide.name="Perspective Guide".into();
         guide.is_guide=true;
@@ -723,6 +769,7 @@ mod guide_deletion_tests {
     fn deleting_time_drops_covered_audio_not_the_neighbor(){
         let mut p=AniProject::default();
         p.total_frames=4;
+        p.layers[0].exposure_end = 4;
         for f in [3,4]{p.audio_tracks.push(serde_json::from_value(serde_json::json!({
             "start_frame":f,"end_frame":f,"name":format!("clip{f}")
         })).unwrap());}

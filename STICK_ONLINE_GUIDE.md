@@ -1,6 +1,6 @@
 # Stick Online — friends over the Internet and LAN
 
-Stick is **hosted on the creator's own computer**. In LAN mode it listens on TCP 47554 for collaborators and uses UDP 47553 to discover rooms. Protocol v9 carries document edits and live canvas pointers through the host.
+Stick is **hosted on the creator's own computer**. In LAN mode it listens on TCP 47554 for collaborators and uses UDP 47553 to discover rooms. Protocol v10 carries document edits and live canvas pointers through the host.
 
 While viewing the same frame, you see each artist's name and roster color beside their pointer. Each viewer can zoom, pan, rotate or flip the canvas independently. The pointer hides when the artist leaves the stage, switches frames or disconnects. Stick also hides a pointer after six seconds without a fresh position. Pointers exist only during the session.
 
@@ -12,17 +12,21 @@ While viewing the same frame, you see each artist's name and roster color beside
 
 ٣. اختار «إنشاء وإظهار الغرفة للجميع» أو «إنشاء غرفة بالدعوة فقط». لو الغرفة ظاهرة، الاسم والصورة ورابط الدعوة وحالة الغرفة بيتنشروا على خوادم عامة ممكن تحتفظ بيهم. لو مفيش كلمة سر أي حد يقدر يدخل. فوق اللوحة هتلاقي حالة النشر وزر نسخ رقم الغرفة. تقدر توقف الإعلان أو تظهر الغرفة تاني. إخفاء الغرفة مش بيلغي الروابط اللي اتبعتت قبل كده. بعد نقل الاستضافة المضيف الجديد يقدر يظهر الغرفة من نفس المكان.
 
-للدخول افتح «الغرف الموجودة». ابحث بالاسم أو برقم الغرفة المكوّن من ٨ أرقام. لو الإعلان مش ظاهر خلّي صاحبك يبعتلك الدعوة من فوق اللوحة والصق الرابط كله في البحث أو «انضمام لغرفة». اتأكد إنكم محدّثين البرنامج، وإن صاحبك اختار إنترنت لو أنتم على شبكات مختلفة. لو نسخة واحد منكم أقدم من ٤٫٧ احفظوا المشروع وحدّثوا وافتحوا غرفة جديدة.
+للدخول افتح «الغرف الموجودة». ابحث بالاسم أو برقم الغرفة المكوّن من ٨ أرقام. لو الإعلان مش ظاهر خلّي صاحبك يبعتلك الدعوة من فوق اللوحة والصق الرابط كله في البحث أو «انضمام لغرفة». اتأكد إنكم محدّثين البرنامج، وإن صاحبك اختار إنترنت لو أنتم على شبكات مختلفة. لو نسخة واحد منكم أقدم من ٤٫٧٫٢ احفظوا المشروع وحدّثوا وافتحوا غرفة جديدة.
 
 ٤. كل رسام يقدر يعدّل ليراته وفريماته ويحرّك ليراته فوق أو تحت باقي الليرات. زر العين وجلد البصل بيغيّروا العرض عندك بس. لو احتجت نسخة جديدة اضغط «تحديث من المضيف» بعد حفظ شغلك. من قائمة المضيف تقدر تغيّر اسم الضيف في الغرفة وتوقف أو تسمح بالرسم. لما تخرج من زر «مغادرة الغرفة» أقدم ضيف لسه متصل بيستلم الاستضافة. الضيوف الجدد هيحتاجوا دعوة جديدة.
 
 ٥. دعوات الإنترنت بتستخدم خوادم ربط خارجية، وممكن المشاركين يشوفوا عنوان جهازك. الاتصال المحلي المباشر غير مشفّر. لو الجهاز فصل فجأة مفيش ضمان لنقل الاستضافة، فاحفظ نسخة من شغلك.
 
-## Available rooms and layer ownership (4.7)
+٦. من «إدارة الغرفة» بدّل المود للجميع أو اختار «كمّل أوفلاين» عشان تنهي الجلسة من غير نقل استضافة. المضيف يقدر يحذف لير شخص تاني بعد تأكيد الحذف. استعمل «الأعضاء والصوت» لتعيين مشرف للغرفة أو للتحكم في الصوت والرسم والحظر. المشرف ممكن يكتم المضيف ويفك الكتم عن نفسه. محدش يقدر يشغّل مايك شخص تاني.
+
+٧. المايك والسماعة بيبدأوا مقفولين في كل جلسة. الصوت بيتنقل للمشاركين عن طريق المضيف ومش بيتسجل في المشروع. استخدم سماعات عشان تقلل الصدى. عشان الحظر، البرنامج بيخزّن قيمة عشوائية محلية وبيبعت معرّف مختلف لكل رقم غرفة. الحظر بيفضل للمدة المختارة أو لغاية ما الجلسة تنتهي. تغيير نسخة التثبيت ممكن يغيّر المعرّف.
+
+## Available rooms and layer ownership (4.7.2)
 
 Update everyone before joining. Public Internet rooms can be found by name or eight-digit ID, including Arabic digits. Invite-only rooms need a full link. The browser also checks LAN and Tailscale. Hosts can publish a running room, check whether a relay served the announcement, retry or stop listing above the canvas. After a transfer the new host chooses whether to publish again. When search is incomplete, paste the host's entire invitation into the search bar or Join room. Posting a visitor request via a link still requires host approval. Protect private work with a unique password.
 
-The host owns the initial project layers. Each incoming artist gets a separate layer and may add others. Only its owner may change a layer or its keys. Host controls can disable reordering independently from drawing. Visibility, playhead position and onion-skin preferences belong to each editor. Shared document properties such as frame rate and canvas dimensions are host controls. Use Reload from host to request a fresh snapshot. Save work locally before reloading. Ownership is session-specific and rejoining without a handoff creates a new identity.
+The host owns the initial project layers. Each incoming artist gets a separate layer and may add others. Each layer has its own duration. A 4-frame layer does not extend a 1-frame neighbor. Only the owner can edit its keys. The host can confirm removal of a layer for everyone. A consistency check runs every minute and requests a corrective snapshot on mismatch. It retains personal work, undo and local visibility. Host controls can switch the whole room between Drawing and Animation. Continue offline ends the room without handing it off, keeps the current project and starts a fresh offline undo history. Host controls can disable reordering independently from drawing. Visibility, playhead position and onion-skin preferences belong to each editor. Shared document properties such as frame rate and canvas dimensions are host controls. Use Reload from host to request a fresh snapshot. Save work locally before reloading. Ownership is session-specific and rejoining without a handoff creates a new identity.
 
 The browser retries after 12 seconds on an empty or failed search and otherwise refreshes every 24 seconds while open. Announcements expire after 105 seconds. Cached results may briefly outlive them. Stopping an announcement leaves previously shared invitations valid.
 
@@ -30,7 +34,13 @@ The public announcement includes the Iroh invitation, title, ID, mode, optional 
 
 Visible pen and line previews use up to 96 sample points and refresh up to 25 times a second. They are transient. The final stroke syncs on release. Selections and symbol editing send only the committed edit. Personal undo preserves other artists’ current work. A full resync resets undo history.
 
-## Internet invitation (Stick 4.7)
+## People & voice
+
+Microphone and playback both start off. Enabling the microphone sends live mono audio through the host to room participants, including viewers. It is not stored in the project. Wear headphones. Direct LAN connections are unencrypted. Muting stops transmission. Lifting a mute does not turn a microphone back on.
+
+The host can grant or revoke a moderator role in this session. Moderators may mute the host, unmute themselves and manage ordinary guests’ voice and drawing access. They may remove guests or block rejoining for a duration or the rest of the room. Blocks include a reason and apply only to this room. A random installation value in Stick/room_alias.bin generates a pseudonym specific to the room code. This is a best-effort rejoin restriction, not a verified account identity. Reinstalling or using another device may change it. Blocks transfer with a normal handoff. The new host chooses moderators again.
+
+## Internet invitation (Stick 4.7.2)
 
 1. Both people save their work and update Stick. The host chooses **Online → Create room → Internet**. Set a name, capacity and an optional password (at least four characters when set). Choose **Create and list publicly** or **Create invite-only room**.
 2. Wait for **Copy internet invite** above the canvas. Send that text privately to trusted friends and send the password separately. Choose **Join Room**, paste the entire invite and enter the password if required. An unlisted Internet room needs an invitation.
@@ -77,7 +87,7 @@ Stick is provider-neutral here. If an external service gives the host a reachabl
 - TCP **47554** carries all edits and the joining snapshot.
 - UDP **47553** advertises rooms using LAN broadcast or unicast to visible Tailscale peers.
 - Two instances on the same PC can test `127.0.0.1:47554`.
-- Everyone in the room needs a protocol v9 build. Update together when moving from earlier builds.
+- Everyone in the room needs a protocol v10 build. Update together when moving from earlier builds.
 
 ## Troubleshooting
 

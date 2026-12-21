@@ -32,10 +32,7 @@ impl Change {
                 continue;
             }
             for (&frame, after) in &b.keyframes {
-                let before = a
-                    .keyframes
-                    .range(..=frame)
-                    .next_back()
+                let before = a.exposure_at(frame)
                     .map_or(&[][..], |(_, fd)| fd.strokes.as_slice());
                 let after = &after.strokes;
                 if before.len() == after.len() {
@@ -96,11 +93,7 @@ impl Change {
             return Err("Invalid ink edit".into());
         }
         let target = doc.layers.get_mut(*layer).ok_or("Missing ink layer")?;
-        let prior = target
-            .keyframes
-            .range(..=*frame)
-            .next_back()
-            .map(|(_, fd)| fd);
+        let prior = target.exposure_at(*frame).map(|(_,fd)|fd);
         let existing = prior.map_or(&[][..], |fd| fd.strokes.as_slice());
         if add.iter().enumerate().any(|(i, s)| {
             existing
@@ -113,9 +106,9 @@ impl Change {
             return Err("Ambiguous ink edit".into());
         }
         if !target.keyframes.contains_key(frame) {
-            target
-                .keyframes
-                .insert(*frame, prior.cloned().unwrap_or_default());
+            let inherited = prior.cloned().unwrap_or_default();
+            target.start_cell(*frame);
+            target.keyframes.insert(*frame, inherited);
         }
         let fd = target.keyframes.get_mut(frame).unwrap();
         fd.timeline_marker = FrameMarkerKind::Legacy;

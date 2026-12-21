@@ -9,11 +9,11 @@ pub fn runs(project: &AniProject) -> Vec<(usize, usize)> {
     let end = total.saturating_add(1);
     let mut boundaries = BTreeMap::<usize, i32>::from([(1, 0), (end, 0)]);
     for layer in project.layers.iter().filter(|l| l.visible && !l.is_guide) {
-        let mut keys = layer.keyframes.range(1..).peekable();
+        // A static last pose stops even if no other layer has a key there.
+        let end = layer.end_frame().min(total).saturating_add(1);
+        boundaries.entry(end).or_default();
+        let mut keys = layer.keyframes.range(1..end).peekable();
         while let Some((&start, cel)) = keys.next() {
-            if start > total {
-                break;
-            }
             let next = keys.peek().map(|&(&k, _)| k);
             let tween = next.is_some() && (cel.motion_tween || cel.tween_mode != TweenMode::None);
             let moving = tween
@@ -54,6 +54,7 @@ mod tests {
     fn overlapping_animation_tracks_stop_at_their_own_boundaries() {
         let mut p = AniProject::default();
         p.total_frames = 20000;
+        p.layers[0].exposure_end = 20000;
         p.layers.push(p.layers[0].clone());
         for (i, a, b) in [(0, 500, 503), (1, 502, 505)] {
             let layer = &mut p.layers[i];

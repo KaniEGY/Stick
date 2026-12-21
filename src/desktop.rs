@@ -53,6 +53,37 @@ pub fn gold(style: &mut egui::Style) {
 pub fn dock_cap(ctx: &egui::Context) -> f32 {
     (ctx.screen_rect().width() * 0.20).max(1.)
 }
+/// Keep content at its real width throughout the slide. Animating a separate
+/// panel avoids writing a half-closed width back to the user's layout.
+pub fn sliding_dock(ctx:&egui::Context,left:bool,open:bool,initial:f32,paint:impl FnOnce(&mut egui::Ui)) {
+    let key=if left {"tools_panel"} else {"right_panel"};
+    let id=egui::Id::new(key);
+    let t=ctx.animate_bool_with_time(id.with("slide"),open,0.19);
+    if t<=0. {return;}
+    let cap=dock_cap(ctx);
+    let min=if left {94f32} else {168f32};
+    let min=min.min(cap);
+    let panel=|id:egui::Id|if left {egui::SidePanel::left(id)}else{egui::SidePanel::right(id)};
+    if t>=1. {
+        let real=if left {egui::SidePanel::left(key)} else {egui::SidePanel::right(key)};
+        real.resizable(true).width_range(min..=cap).default_width(initial.min(cap)).show(ctx,|ui|paint(&mut dock_contents(ui)));
+        return;
+    }
+    let width=egui::containers::panel::PanelState::load(ctx,id).map_or(initial,|s|s.rect.width()).clamp(min,cap);
+    panel(id.with("sliding")).resizable(false).exact_width((width*t).max(1.)).show(ctx,|ui|{
+        let visible=ui.available_rect_before_wrap();
+        ui.allocate_rect(visible,egui::Sense::hover());
+        let mut full=visible;
+        let hidden=width*(1.-t);
+        if left {full.min.x-=hidden;} else {full.max.x+=hidden;}
+        let mut child=ui.new_child(egui::UiBuilder::new().max_rect(full).layout(egui::Layout::top_down(egui::Align::Min)));
+        child.set_clip_rect(visible.intersect(ui.clip_rect()));
+        child.disable();
+        child.set_opacity(t);
+        paint(&mut child);
+    });
+}
+
 // SidePanel grows to its children's minimum width. Isolate those measurements
 // so a long translation or a stale saved width can't consume the stage.
 pub fn dock_contents(ui: &mut egui::Ui) -> egui::Ui {
@@ -291,6 +322,28 @@ mod tests {
         config.vip_build.push_str(".other");
         assert!(!config.vip());
         assert!(!valid_code(""));
+    }
+    #[test]
+    fn rails_slide_in_opposite_directions_and_return_to_saved_sizes(){
+        let ctx=egui::Context::default();
+        let run=|time:f64,open:bool|{
+            let mut rects=Vec::new();
+            let _=ctx.run(egui::RawInput{time:Some(time),screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,vec2(1500.,900.))),..Default::default()},|ctx|{
+                for left in [true,false]{
+                    sliding_dock(ctx,left,open,230.,|ui|rects.push(ui.max_rect()));
+                }
+            });
+            rects
+        };
+        let full=run(0.,true);
+        assert_eq!(full.len(),2);
+        let _=run(0.05,false);
+        let half=run(0.12,false);
+        assert_eq!(half.len(),2);
+        assert!(half[0].left()<full[0].left() && half[1].right()>full[1].right());
+        assert!(run(0.6,false).is_empty());
+        let _=run(0.7,true);
+        assert_eq!(run(1.2,true),full);
     }
     #[test]
     fn dock_shrinks_after_resize_even_with_oversized_contents() {

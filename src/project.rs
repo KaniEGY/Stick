@@ -4,7 +4,7 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
-pub const PROJECT_SCHEMA_VERSION: u32 = 7;
+pub const PROJECT_SCHEMA_VERSION: u32 = 8;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 pub enum KritaBrushPreset {
@@ -524,9 +524,47 @@ pub struct Layer {
     pub room_key:u64,
     #[serde(default)]
     pub annotations:std::collections::BTreeMap<usize,crate::frame_tags::Mark>,
+    /// Last exposed frame, inclusive. Old projects are initialized once on load.
+    #[serde(default)]
+    pub exposure_end: usize,
 }
 
 impl Layer {
+    /// The blank marker that trims an image sits *after* its last visible cell.
+    pub fn end_frame(&self) -> usize {
+        let last = self.keyframes.iter().next_back().map_or(1, |(&n, fd)| {
+            if fd.label == "__stick_image_end__" { n.saturating_sub(1) } else { n }
+        });
+        self.exposure_end.max(last).max(1)
+    }
+
+    /// Shorten a trailing hold without dropping any authored keys or marks.
+    pub fn can_end_hold_at(&self, frame:usize) -> bool {
+        !self.is_guide && !self.locked && frame>0 && frame<self.end_frame()
+            && self.keyframes.keys().next_back().is_none_or(|&k|k<=frame)
+            && self.annotations.keys().next_back().is_none_or(|&k|k<=frame)
+    }
+
+    pub fn exposure_at(&self, frame: usize) -> Option<(usize, &FrameData)> {
+        if frame > self.end_frame() { return None; }
+        self.keyframes.range(..=frame).next_back().map(|(&k,fd)| (k,fd))
+    }
+
+    /// Starting new artwork beyond a layer's end must not fill the intervening
+    /// gap with its old pose. Only the explicit hold command extends that pose.
+    pub fn start_cell(&mut self, frame: usize) {
+        let end = self.end_frame();
+        if frame <= end { return; }
+        if frame > end + 1 && self.keyframes.range(..=end).next_back().is_some_and(|(_, f)|
+            !f.strokes.is_empty() || !f.media_items.is_empty() || !f.symbol_instances.is_empty()
+                || !f.text_items.is_empty()) {
+            self.keyframes.entry(end+1).or_insert_with(|| FrameData {
+                timeline_marker: FrameMarkerKind::Blank, ..Default::default()
+            });
+        }
+        self.exposure_end = frame;
+    }
+
     /// Reserved non-exporting editor guide. No serialized schema change is
     /// needed, so older projects can still be opened without conversion.
     pub fn is_perspective_guide(&self)->bool {
@@ -672,7 +710,7 @@ impl Default for AniProject {
             pose_guide: crate::pose_guide::PoseGuide::default(),
             fps: 24,
             total_frames: 1,
-            layers: vec![Layer { room_key:0, annotations:Default::default(),
+            layers: vec![Layer { exposure_end:1, room_key:0, annotations:Default::default(),
                 name: "Layer 1".to_string(),
                 visible: true,
                 locked: false,
@@ -693,6 +731,13 @@ impl Default for AniProject {
 }
 
 impl AniProject {
+    /// Project length governs playback and the ruler, never implicit holds.
+    pub fn content_end(&self) -> usize {
+        self.layers.iter().filter(|l| !l.is_guide).map(Layer::end_frame)
+            .chain(self.audio_tracks.iter().map(|t| t.end_frame))
+            .max().unwrap_or(1).max(1)
+    }
+
     pub fn evaluate_layer_at_frame(&self, layer: &Layer, frame: usize) -> FrameData {
         self.layer_frame_view(layer, frame).into_owned()
     }
@@ -701,13 +746,8 @@ impl AniProject {
     /// interpolated tween needs an owned, freshly evaluated drawing.
     pub fn layer_frame_view<'a>(&self, layer: &'a Layer, frame: usize) -> std::borrow::Cow<'a, FrameData> {
         use std::borrow::Cow;
-        let prev_k = match layer.keyframes.range(..=frame).next_back().map(|(&k,_)|k) {
-            Some(k) => k,
-            None => return Cow::Owned(FrameData::default()),
-        };
-        let prev_fd = match layer.keyframes.get(&prev_k) {
-            Some(fd) => fd,
-            None => return Cow::Owned(FrameData::default()),
+        let Some((prev_k, prev_fd)) = layer.exposure_at(frame) else {
+            return Cow::Owned(FrameData::default());
         };
 
         let effective_tween = if prev_fd.tween_mode != TweenMode::None {
@@ -994,8 +1034,12 @@ pub fn import_adobe_animate_project(path: &Path) -> Result<AniProject, String> {
         if node.tag_name().name() == "DOMLayer" {
             let l_name = node.attribute("name").unwrap_or("Animate_Layer").to_string();
             let mut kf_map = std::collections::BTreeMap::new();
+            let mut exposure_end = 1;
             for frame_node in node.descendants().filter(|n| n.tag_name().name() == "DOMFrame") {
-                let idx = frame_node.attribute("index").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) + 1;
+                let idx = frame_node.attribute("index").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).saturating_add(1);
+                let duration = frame_node.attribute("duration").and_then(|v|v.parse::<usize>().ok()).unwrap_or(1).max(1);
+                exposure_end = exposure_end.max(idx.saturating_add(duration-1));
+                if exposure_end > crate::timeline_ops::MAX_TIMELINE_FRAMES { return Err("Layer exceeds the timeline limit".into()); }
                 let mut fd = FrameData::default();
                 for edge in frame_node.descendants().filter(|n| n.tag_name().name() == "Edge") {
                     if let Some(edges_str) = edge.attribute("edges") {
@@ -1020,7 +1064,7 @@ pub fn import_adobe_animate_project(path: &Path) -> Result<AniProject, String> {
             if kf_map.is_empty() {
                 kf_map.insert(1, FrameData::default());
             }
-            imported_layers.push(Layer { room_key:0, annotations:Default::default(),
+            imported_layers.push(Layer { exposure_end, room_key:0, annotations:Default::default(),
                 name: l_name,
                 visible: true,
                 locked: false,
@@ -1036,7 +1080,7 @@ pub fn import_adobe_animate_project(path: &Path) -> Result<AniProject, String> {
     }
 
     if !imported_layers.is_empty() {
-        let max_f = imported_layers.iter().flat_map(|l| l.keyframes.keys().copied()).max().unwrap_or(1);
+        let max_f = imported_layers.iter().map(Layer::end_frame).max().unwrap_or(1);
         proj.layers = imported_layers;
         proj.total_frames = max_f;
     }
@@ -1230,6 +1274,7 @@ mod layer_frame_view_tests {
     fn held_frames_borrow_the_authored_key_and_empty_frames_are_owned() {
         let mut project = AniProject::default();
         project.total_frames = 10;
+        project.layers[0].exposure_end = 10;
         let layer = &mut project.layers[0];
         layer.keyframes.get_mut(&1).unwrap().label = "source".into();
         let layer = &project.layers[0];
@@ -1245,6 +1290,7 @@ mod layer_frame_view_tests {
     fn real_tweens_are_owned_but_endpoints_and_trailing_holds_are_borrowed() {
         let mut project = AniProject::default();
         project.total_frames = 10;
+        project.layers[0].exposure_end = 10;
         let layer = &mut project.layers[0];
         layer.keyframes.get_mut(&1).unwrap().tween_mode = TweenMode::Classic;
         layer.keyframes.insert(5, FrameData::default());

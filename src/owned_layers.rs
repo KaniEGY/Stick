@@ -219,7 +219,7 @@ impl Delta {
             return Err("Missing room layout".into());
         }
         for l in &self.created {
-            if l.keyframes
+            if !(1..=20000).contains(&l.exposure_end) || l.keyframes
                 .keys()
                 .chain(l.annotations.keys())
                 .any(|k| !(1..=20000).contains(k))
@@ -245,6 +245,7 @@ impl Delta {
             project_sync::apply_edits(&mut doc, ops)?;
             if doc.layers.len() != 1
                 || doc.layers[0].room_key != *key
+                || !(1..=20000).contains(&doc.layers[0].exposure_end)
                 || doc.layers[0]
                     .annotations
                     .keys()
@@ -282,19 +283,10 @@ impl Delta {
                 place(&mut p.layers, next, user);
             }
         }
-        if self.duration > 0 {
-            let end = p
-                .layers
-                .iter()
-                .filter_map(|l| l.keyframes.keys().next_back())
-                .max()
-                .copied()
-                .unwrap_or(1);
-            p.total_frames = if user == 0 {
-                self.duration.max(end)
-            } else {
-                self.duration.max(p.total_frames)
-            };
+        // Derive playback length from the merged layers, never from the
+        // sender's possibly stale view of another artist's duration.
+        if self.duration > 0 || self.layout.is_some() || !self.edits.is_empty() || !self.globals.is_empty() {
+            p.total_frames = p.content_end().min(crate::timeline_ops::MAX_TIMELINE_FRAMES);
         }
         Ok(())
     }
@@ -365,7 +357,7 @@ pub fn personal(current: &AniProject, past: &mut AniProject, user: u64, reorder:
         past.layers = layers;
     }
     past.onion_skin = current.onion_skin.clone();
-    past.total_frames = past.total_frames.max(current.total_frames);
+    past.total_frames = past.content_end();
 }
 
 impl crate::StickApp {

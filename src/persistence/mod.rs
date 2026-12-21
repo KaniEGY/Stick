@@ -60,6 +60,7 @@ pub(crate) fn validate_project_bounds(project: &AniProject) -> Result<(), String
         || pixels > crate::canvas_sizes::MAX_PIXELS
         || project.fps == 0 || project.total_frames == 0
         || project.layers.is_empty()
+        || project.layers.iter().any(|l|l.exposure_end>crate::timeline_ops::MAX_TIMELINE_FRAMES)
     {
         return Err("أبعاد أو بيانات المشروع غير صالحة أو تتجاوز حدود الذاكرة الآمنة. لم يتم تعديل ملفك.".into());
     }

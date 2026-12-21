@@ -465,21 +465,18 @@ impl StickApp {
                                     "Applies to new strokes only",
                                     "الإعدادات للخطوط الجديدة بس",
                                 ));
-                                if self.timeline_length == 1
+                                if self.project.layers.get(self.active_layer_idx).is_some_and(|l|l.end_frame()==1 && !l.is_guide)
                                     && self.workspace_mode == WorkspaceMode::AnimationStudio
                                     && !self.view_only()
                                     && ui
                                         .button(tr(
                                             lang,
                                             "Extend to 2 seconds",
-                                            "مدّ المشهد لثانيتين",
+                                            "مدّ اللير لثانيتين",
                                         ))
                                         .clicked()
                                 {
-                                    self.save_undo_state();
-                                    self.commit_timeline_duration(
-                                        (self.project.fps.clamp(1, 240) * 2) as usize,
-                                    );
+                                    self.extend_layer_tail((self.project.fps.clamp(1,240)*2) as usize - 1);
                                     self.loop_end_frame = self.timeline_length;
                                     self.has_unsaved_changes = true;
                                 }
