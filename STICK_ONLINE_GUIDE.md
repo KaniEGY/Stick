@@ -1,6 +1,6 @@
 # Stick Online — friends over the Internet and LAN
 
-Stick is **hosted on the creator's own computer**. In LAN mode it listens on TCP 47554 for collaborators and uses UDP 47553 to discover rooms. Protocol v11 carries document edits and live canvas pointers through the host.
+Stick is **hosted on the creator's own computer**. In LAN mode it listens on TCP 47554 for collaborators and uses UDP 47553 to discover rooms. Protocol v12 carries document edits and live canvas pointers through the host.
 
 While viewing the same frame, you see each artist's name and roster color beside their pointer. Each viewer can zoom, pan, rotate or flip the canvas independently. The pointer hides when the artist leaves the stage, switches frames or disconnects. Stick also hides a pointer after six seconds without a fresh position. Pointers exist only during the session.
 
@@ -26,7 +26,7 @@ While viewing the same frame, you see each artist's name and roster color beside
 
 ٩. تغيير الصورة الشخصية أو إزالتها بيحدّث الصورة الصغيرة في الغرفة. لو اخترت إخفاء الصورة قبل الدخول، صورتك مش هتتشارك. لو البرنامج قفل فجأة، شوف لو فيه ملف باسم %LOCALAPPDATA%\Stick\last-crash.txt. ده سجل محلي فيه رقم الإصدار ومكان الخطأ ووقته، وبيفضل على جهازك.
 
-## Available rooms and layer ownership (4.7.3)
+## Available rooms and layer ownership (4.8.0)
 
 Update everyone before joining. Public Internet rooms can be found by name or eight-digit ID, including Arabic digits. Invite-only rooms need a full link. The browser also checks LAN and Tailscale. Hosts can publish a running room, check whether a relay served the announcement, retry or stop listing above the canvas. After a transfer the new host chooses whether to publish again. When search is incomplete, paste the host's entire invitation into the search bar or Join room. Posting a visitor request via a link still requires host approval. Protect private work with a unique password.
 
@@ -46,7 +46,7 @@ After an update, reactivate the star and use **People & voice → Request room a
 
 The host can grant or revoke a moderator role in this session. Moderators may mute the host, unmute themselves and manage ordinary guests’ voice and drawing access. They may remove guests or block rejoining for a duration or the rest of the room. Blocks include a reason and apply only to this room. A random installation value in Stick/room_alias.bin generates a pseudonym specific to the room code. This is a best-effort rejoin restriction, not a verified account identity. Reinstalling or using another device may change it. Blocks transfer with a normal handoff. The new host chooses moderators again.
 
-## Internet invitation (Stick 4.7.3)
+## Internet invitation (Stick 4.8.0)
 
 1. Both people save their work and update Stick. The host chooses **Online → Create room → Internet**. Set a name, capacity and an optional password (at least four characters when set). Choose **Create and list publicly** or **Create invite-only room**.
 2. Wait for **Copy internet invite** above the canvas. Send that text privately to trusted friends and send the password separately. Choose **Join Room**, paste the entire invite and enter the password if required. An unlisted Internet room needs an invitation.
@@ -93,7 +93,7 @@ Stick is provider-neutral here. If an external service gives the host a reachabl
 - TCP **47554** carries all edits and the joining snapshot.
 - UDP **47553** advertises rooms using LAN broadcast or unicast to visible Tailscale peers.
 - Two instances on the same PC can test `127.0.0.1:47554`.
-- Everyone in the room needs a protocol v11 build. Update together when moving from earlier builds.
+- Everyone in the room needs a protocol v12 build. Update together and reopen the room. Earlier clients cannot decode Bristle and Linen in live strokes or project snapshots.
 
 ## Troubleshooting
 

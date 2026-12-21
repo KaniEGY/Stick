@@ -27,7 +27,8 @@ const DISCOVER_REQUEST: &[u8] = b"STICK_STUDIO_LAN_DISCOVER_V1";
 // decode these packets, so reject them at Hello.
 // v10 carries explicit layer ends. Older clients would extend all tracks on playback.
 // v11 transports Opus packets, avatar changes and role requests.
-pub const PROTOCOL: u16 = 11;
+// v12 peers understand the new brush variants in previews, edits and snapshots.
+pub const PROTOCOL: u16 = 12;
 const MAX_PACKET: usize = 8 * 1024 * 1024;
 const MAX_MEMBERS: usize = 12;
 const MAX_FRAME: usize = 20_000;
@@ -70,7 +71,7 @@ impl RoomListing {
     }
     // The previous protocol can be shown with an update hint, never joined.
     pub fn displayable(&self)->bool{
-        if matches!(self.protocol,8..=10){
+        if (8..PROTOCOL).contains(&self.protocol){
             let mut old=self.clone();old.protocol=PROTOCOL;old.valid()
         }else{self.valid()}
     }
@@ -1492,7 +1493,7 @@ mod tests {
         assert!(reply(&room).is_none());
         room.address=format!("iroh-0-{}",iroh::SecretKey::from_bytes(&[8;32]).public());
         assert_eq!(reply(&room).unwrap().address,room.address);
-        for version in [8,9,10] {
+        for version in [8,9,10,11] {
             room.protocol=version;
             assert!(reply(&room).is_some() && !room.valid());
         }

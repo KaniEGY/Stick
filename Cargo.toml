@@ -2,7 +2,7 @@
 name = "Stick"
 authors = ["Hady (هادي)"]
 repository = "https://github.com/KaniEGY/Stick"
-version = "4.7.3"
+version = "4.8.0"
 edition = "2021"
 build = "build.rs"
 
@@ -43,11 +43,20 @@ flate2 = "1.0"
 rusqlite = { version = "0.32", features = ["bundled"] }
 blend = "0.9"
 
+bytemuck = "1.25"
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+libloading = "0.8"
+windows-sys = { version = "0.59", features = ["Win32_Foundation","Win32_UI_Input_Pointer","Win32_UI_WindowsAndMessaging","Win32_UI_Shell","Win32_Graphics_Gdi","Win32_System_LibraryLoader"] }
+
 [build-dependencies]
 winres = "0.1"
 image = "0.25"
 
 [dev-dependencies]
+pollster = "0.4"
+naga = { version = "22.1", features = ["wgsl-in"] }
 # Test the room-directory transport without using public relays.
 tokio-tungstenite = "0.26"
 futures-util = { version = "0.3", features = ["sink"] }

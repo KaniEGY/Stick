@@ -430,7 +430,7 @@ impl PreparedBrushGeometry {
     }
 }
 
-fn geometry_hash(stroke: &Stroke) -> u64 {
+pub(crate) fn geometry_hash(stroke: &Stroke) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     stroke.base_width.to_bits().hash(&mut h);
     stroke.is_vector.hash(&mut h);
@@ -447,7 +447,7 @@ fn geometry_hash(stroke: &Stroke) -> u64 {
 
 // Equality is checked after hashing, so a collision cannot substitute
 // unrelated artwork. Bit equality also preserves signed zero semantics.
-fn same_geometry(a: &Stroke, b: &Stroke) -> bool {
+pub(crate) fn same_geometry(a: &Stroke, b: &Stroke) -> bool {
     a.base_width.to_bits() == b.base_width.to_bits()
         && a.is_vector == b.is_vector && a.brush_preset == b.brush_preset
         && a.tip_shape == b.tip_shape && a.points.len() == b.points.len()
@@ -584,8 +584,11 @@ fn draw_stroke_impl<F: Fn(egui::Pos2) -> egui::Pos2>(
     }
 
     if let Some(texture) = crate::texture_brush::TextureBrush::for_stroke(stroke) {
-        texture.preview(painter, stroke, [c[0],c[1],c[2],eff_alpha], |x,y|
-            to_screen(egui::pos2(x+ox,y+oy)));
+        let rgba=[c[0],c[1],c[2],eff_alpha];
+        let map=|x,y|to_screen(egui::pos2(x+ox,y+oy));
+        if !crate::texture_brush::gpu::preview(texture,painter,stroke,rgba,map,cache) {
+            texture.preview(painter,stroke,rgba,map);
+        }
         return;
     }
 

@@ -4,7 +4,7 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
-pub const PROJECT_SCHEMA_VERSION: u32 = 8;
+pub const PROJECT_SCHEMA_VERSION: u32 = 9;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 pub enum KritaBrushPreset {
@@ -29,6 +29,8 @@ pub enum KritaBrushPreset {
     Velvet,
     Mist,
     SoftShade,
+    Bristle,
+    Linen,
 }
 
 impl Default for KritaBrushPreset {
@@ -38,7 +40,7 @@ impl Default for KritaBrushPreset {
 }
 
 impl KritaBrushPreset {
-    pub const MENU: [(Self, &'static str, &'static str); 19] = [
+    pub const MENU: [(Self, &'static str, &'static str); 21] = [
         (Self::GPenInk, "2D Pen", "قلم عادي"),
         (Self::Watercolor, "Watercolor", "مائية"),
         (Self::ChiselMarker, "Marker", "ماركر"),
@@ -58,6 +60,8 @@ impl KritaBrushPreset {
         (Self::Velvet, "Velvet Ink", "حبر مخملي"),
         (Self::Mist, "Mist", "ضباب ناعم"),
         (Self::SoftShade, "Soft Shade", "تظليل ناعم"),
+        (Self::Bristle, "Bristle", "شعيرات جافة"),
+        (Self::Linen, "Linen", "نسيج الكتان"),
     ];
 
     pub fn label(&self) -> &'static str {
@@ -80,6 +84,8 @@ impl KritaBrushPreset {
             Self::Velvet => "Velvet Ink • حبر بحافة ناعمة",
             Self::Mist => "Mist • رذاذ خفيف واسع",
             Self::SoftShade => "Soft Shade • تظليل متدرج بالضغط",
+            Self::Bristle => "Bristle • شعيرات بتتبع اتجاه إيدك",
+            Self::Linen => "Linen • تظليل بنسيج الكتان",
             Self::SketchBrush => "Sketch Brush (فرشة اسكتش طبيعية عريضة بخامة ورق خفيفة)",
         }
     }
@@ -105,6 +111,8 @@ impl KritaBrushPreset {
             Self::Velvet => 0.9,
             Self::Mist => 0.35,
             Self::SoftShade => 0.6,
+            Self::Bristle => 0.92,
+            Self::Linen => 0.78,
         }
     }
 }
@@ -1160,7 +1168,7 @@ mod brush_tip_compat_tests {
         let json=serde_json::to_string(&KritaBrushPreset::GraphitePencil).unwrap();
         let restored:KritaBrushPreset=serde_json::from_str(&json).unwrap();
         assert_eq!(restored,KritaBrushPreset::GraphitePencil);
-        assert_eq!(KritaBrushPreset::MENU.len(),19);
+        assert_eq!(KritaBrushPreset::MENU.len(),21);
         assert_eq!(KritaBrushPreset::MENU[15].0,KritaBrushPreset::SketchBrush);
         assert_eq!(KritaBrushPreset::Velvet as u8,16);
         assert!(KritaBrushPreset::MENU.iter().any(|(preset,_,ar)|

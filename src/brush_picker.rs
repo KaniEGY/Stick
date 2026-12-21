@@ -181,6 +181,10 @@ impl StickApp {
                         }
                     },
                 );
+                if ui.checkbox(&mut self.config.gpu_brushes,
+                    tr(lang, "GPU textured brushes", "تسريع فرش الخامات بكارت الشاشة")).changed() {
+                    self.config.save();
+                }
                 let mut drawing_assist_changed = false;
                 drawing_assist_changed |= ui
                     .checkbox(

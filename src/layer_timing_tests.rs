@@ -186,3 +186,30 @@ fn concurrent_lengths_converge_in_either_order_and_undo_preserves_peer_hold() {
     assert_eq!(ends(&b), [1, 5]);
     assert_eq!(b.total_frames, 5);
 }
+
+#[test]
+fn v8_holds_and_new_texture_brushes_round_trip() {
+    use crate::project::KritaBrushPreset;
+    let raw=br#"{"magic":"STICK_STUDIO_PROJECT","schema_version":8,"project":{"schema_version":8,
+        "total_frames":15,"layers":[{"exposure_end":2,"keyframes":{"1":{"strokes":[{"brush_preset":"Velvet"}]}}}]}}"#;
+    let read = |bytes: &[u8]| {
+        persistence::migration::decode_and_migrate(
+            persistence::sniff::sniff_project_bytes(bytes).unwrap(),
+        )
+        .unwrap()
+    };
+    let (mut p, report) = read(raw);
+    assert!(report.was_migrated);
+    assert_eq!(p.layers[0].end_frame(), 2);
+    let strokes = &mut p.layers[0].keyframes.get_mut(&1).unwrap().strokes;
+    assert_eq!(strokes[0].brush_preset, KritaBrushPreset::Velvet);
+    for preset in [KritaBrushPreset::Bristle, KritaBrushPreset::Linen] {
+        let mut stroke = strokes[0].clone();
+        stroke.brush_preset = preset;
+        strokes.push(stroke);
+    }
+    let bytes = persistence::atomic_save::serialize_and_compress_project(&p).unwrap();
+    let (round_trip, report) = read(&bytes);
+    assert_eq!(p, round_trip);
+    assert!(!report.was_migrated);
+}

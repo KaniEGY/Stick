@@ -323,6 +323,8 @@ fn migrate_step_by_step(mut proj: AniProject, from_schema: u32) -> Result<AniPro
                 }
                 current = 8;
             }
+            // v9 adds Bristle and Linen. Preserve all v8 brush IDs and holds.
+            8 => current = 9,
             _ => {
                 return Err(format!("لا يوجد مسار تحويل معروف من الإصدار v{}.", current));
             }

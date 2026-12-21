@@ -17,6 +17,7 @@ mod custom_brush;
 mod stroke_geometry;
 mod sculpt_tools;
 mod stylus;
+mod pen_input;
 mod input_sampling;
 mod updater;
 mod changelog;
@@ -38,6 +39,7 @@ mod vector_path;
 mod timeline_ops;
 mod timeline_navigation;
 mod timeline_render;
+mod timeline_view;
 mod timeline_styles;
 mod advanced_timeline;
 mod profile;
@@ -869,6 +871,10 @@ struct AppConfig {
     symmetry_axis_guide: bool,
     #[serde(default = "default_true_val")]
     tablet_pressure_enabled: bool,
+    #[serde(default)]
+    pen_backend: pen_input::Backend,
+    #[serde(default = "default_true_val")]
+    gpu_brushes: bool,
     #[serde(default = "default_tablet_pressure_sensitivity")]
     tablet_pressure_sensitivity: f32,
     #[serde(default = "default_tablet_min_pressure")]
@@ -1095,6 +1101,8 @@ impl Default for AppConfig {
             ui_style_preset: 0,
             symmetry_axis_guide: false,
             tablet_pressure_enabled: true,
+            pen_backend: Default::default(),
+            gpu_brushes: true,
             tablet_pressure_sensitivity: 1.0,
             tablet_min_pressure: 0.02,
             autosave_interval_minutes: 5,
@@ -2160,6 +2168,7 @@ struct StickApp {
     new_symbol_name: String,
     allow_close: bool,
     current_stroke: Option<Stroke>,
+    pen_input: pen_input::Input,
     stylus_tracker: TouchPressureTracker,
     texture_cache: HashMap<String, egui::TextureHandle>,
     layer_preview_cache: HashMap<usize, LayerPreviewCacheEntry>,
@@ -2412,6 +2421,7 @@ impl StickApp {
             new_symbol_name: "Symbol_1".to_string(),
             allow_close: false,
             current_stroke: None,
+            pen_input: Default::default(),
             stylus_tracker: TouchPressureTracker::default(),
             texture_cache: HashMap::new(),
             layer_preview_cache: HashMap::new(),
@@ -6306,6 +6316,8 @@ impl StickApp {
 
 impl eframe::App for StickApp {
     fn on_exit(&mut self){
+        self.pen_input=Default::default();
+        texture_brush::gpu::begin(None,false);
         let _=self.departure.finish();
         self.stop_playback();
         self.leave_online_session();
@@ -6317,6 +6329,7 @@ impl eframe::App for StickApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let lang = self.config.lang;
+        texture_brush::gpu::begin(_frame.wgpu_render_state(),self.config.gpu_brushes);
         if self.workspace_mode!=WorkspaceMode::InstallerSetup { self.startup_check(ctx); }
         self.poll_online_events(ctx);
         self.poll_departure(ctx);
@@ -6586,11 +6599,15 @@ impl eframe::App for StickApp {
         let opacity_gesture_down=ctx.input(|i|
             is_hold_shortcut_active(i,&self.config.opacity_gesture_key));
 
-        // Best-effort tablet pressure delivered by egui Touch events.
+        let focused=ctx.input(|i|i.focused);
+        if !focused {self.stylus_tracker.reset();}
+        let native_events=self.pen_input.poll(_frame, self.config.pen_backend,
+            ctx.pixels_per_point(),focused,pointer_pos,pointer_down);
+        // Only one source supplies pressure for each input frame.
         // A pressure-capable pen that reports zero/missing pressure on lift
         // stays at zero for that contact instead of becoming a 100% mouse dab.
         let raw_drawing_pressure =
-            ctx.input(|i| self.stylus_tracker.update(&i.events, pointer_pos, pointer_down));
+            ctx.input(|i| self.stylus_tracker.update(if native_events.is_empty(){&i.events}else{&native_events}, pointer_pos, pointer_down && focused));
         let pressure_available = self.stylus_tracker.pressure_is_available();
         let drawing_pressure = if self.config.tablet_pressure_enabled && pressure_available {
             stylus::response(raw_drawing_pressure,self.config.tablet_min_pressure,self.config.tablet_pressure_sensitivity)
@@ -6960,6 +6977,9 @@ impl eframe::App for StickApp {
                             ("Redo", "إعادة", "Ctrl+Y"),
                             ("Command Palette", "لوحة الأوامر", "Ctrl+K"),
                             ("Fullscreen", "ملء الشاشة", "F10"),
+                            ("Select a range on one layer", "تحديد نطاق في نفس اللير", "Shift + Click"),
+                            ("Previous / next frame mark", "العلامة السابقة أو التالية", "Alt + Left / Right"),
+                            ("First / last frame", "أول أو آخر فريم", "Home / End"),
                             ("Extend current frame", "مد الفريم", self.config.extend_frame_key.as_str()),
                             ("Keyframe", "فريم مفتاحي", self.config.insert_keyframe.as_str()),
                             ("Blank Keyframe", "فريم مفتاحي فارغ", self.config.insert_blank_kf.as_str()),
@@ -8203,6 +8223,29 @@ impl eframe::App for StickApp {
                 ui.strong(tr(lang, "Graphics tablet pen", "إعدادات قلم الجرافيك تابلت"));
                 ui.separator();
                 let mut tablet_changed = false;
+                #[cfg(windows)]
+                {
+                    use pen_input::Backend;
+                    let before=self.config.pen_backend;
+                    egui::ComboBox::from_id_salt("pressure_backend")
+                        .selected_text(match before {
+                            Backend::Auto=>"Windows Ink (Auto)", Backend::Wintab=>"WinTab", Backend::System=>"egui"
+                        }).show_ui(ui,|ui|{
+                            for (mode,name) in [(Backend::Auto,"Windows Ink (Auto)"),(Backend::Wintab,"WinTab"),(Backend::System,"egui")]{
+                                ui.selectable_value(&mut self.config.pen_backend,mode,name);
+                            }
+                        });
+                    if before!=self.config.pen_backend {
+                        self.stylus_tracker.reset();
+                        tablet_changed=true;
+                    }
+                    if before==Backend::Wintab && self.pen_input.source()!="WinTab" && focused {
+                        ui.small(tr(lang,"WinTab unavailable. Using fallback input.","تعريف WinTab مش متاح، شغّلنا البديل."));
+                    }
+                }
+                let force=if pressure_available {raw_drawing_pressure} else {0.};
+                let source=if native_events.is_empty() && ctx.input(|i|i.events.iter().any(|e|matches!(e,egui::Event::Touch{force:Some(_),..}))) {"egui"} else {self.pen_input.source()};
+                ui.add(egui::ProgressBar::new(force).text(format!("{source}   {:.0}%",force*100.)));
                 tablet_changed |= ui.checkbox(&mut self.config.tablet_pressure_enabled,
                     tr(lang, "Enable pressure sensitivity", "تشغيل حساسية ضغط القلم")).changed();
                 tablet_changed |= ui.add(egui::Slider::new(
@@ -9019,7 +9062,18 @@ impl eframe::App for StickApp {
                     self.config.save();
                 }
 
-                let mut jump = None;
+                let mut jump = if !typing_in_textbox && !self.show_shortcuts_dialog && self.current_stroke.is_none() && !pointer_down {
+                    ctx.input(|i|{
+                        if i.modifiers.is_none() && i.key_pressed(egui::Key::Home){return Some(1);}
+                        if i.modifiers.is_none() && i.key_pressed(egui::Key::End){return Some(self.timeline_length);}
+                        if !i.modifiers.alt || i.modifiers.ctrl || i.modifiers.shift {return None;}
+                        let back=i.key_pressed(egui::Key::ArrowLeft);
+                        if !back && !i.key_pressed(egui::Key::ArrowRight){return None;}
+                        let layer=self.project.layers.get(self.active_layer_idx)?;
+                        let (prev,next)=timeline_navigation::neighbors(&layer.annotations,self.current_frame,self.timeline_length);
+                        if back{prev}else{next}
+                    })
+                }else{None};
                 let controls_h=(ui.available_height()-86.).max(36.);
                 egui::ScrollArea::vertical().id_salt("timeline_controls").auto_shrink([false,true])
                     .max_height(controls_h).show(ui,|ui| {
@@ -9221,8 +9275,8 @@ impl eframe::App for StickApp {
                 let cols = self.timeline_length.max(30);
                 if !self.advanced_selected_cels.is_empty() && ui.available_height()>94. {
                     let count=self.advanced_selected_cels.len();
-                    ui.small(tr(lang,&format!("{count} selected  •  Ctrl+click to add  •  Drag to move  •  Alt+drag to copy"),
-                        &format!("المحدد {count}  •  Ctrl لإضافة فريم  •  اسحب للنقل  •  Alt مع السحب للنسخ")));
+                    ui.small(tr(lang,&format!("{count} selected  •  Shift+click range  •  Ctrl+click toggle  •  Alt+drag copy"),
+                        &format!("المحدد {count}  •  Shift لتحديد نطاق  •  Ctrl لإضافة فريم  •  Alt مع السحب للنسخ")));
                 }
                 let mut scroller = egui::ScrollArea::both().id_salt("timeline_frame_scroller")
                     .drag_to_scroll(false);
@@ -9282,7 +9336,14 @@ impl eframe::App for StickApp {
                         ui.allocate_space(egui::vec2(
                             (cols-last_frame) as f32*cell_w,header_h));
                     });
-                    for (l_idx, layer) in self.project.layers.iter().enumerate() {
+                    let stride=row_h+ui.spacing().item_spacing.y;
+                    let rows=timeline_view::visible(ui.cursor().top(),ui.clip_rect(),stride,
+                        self.project.layers.len(),self.timeline_cel_drag.is_some());
+                    let selected_set=(self.advanced_selected_cels.len()>32).then(||
+                        self.advanced_selected_cels.iter().copied().collect::<std::collections::HashSet<_>>());
+                    timeline_view::skip(ui,rows.start,stride);
+                    for l_idx in rows.clone() {
+                        let layer=&self.project.layers[l_idx];
                         ui.horizontal(|ui| {
                             studio_ui::track_label(ui,egui::vec2(label_w, row_h), |ui| {
                                 ui.horizontal(|ui| {
@@ -9383,7 +9444,8 @@ impl eframe::App for StickApp {
                                 let (cr, cresp) = ui.allocate_exact_size(
                                     egui::vec2(cell_w,row_h),egui::Sense::click_and_drag());
                                 let address=advanced_timeline::CelAddress{layer:l_idx,frame:f};
-                                let selected_key=self.advanced_selected_cels.contains(&address);
+                                let selected_key=selected_set.as_ref().map_or_else(||
+                                    self.advanced_selected_cels.contains(&address),|set|set.contains(&address));
                                 let cell = self.config.timeline_cell_color;
                                 let accent = self.config.ui_accent_color;
                                 let bg = if self.active_layer_idx == l_idx && self.current_frame == f {
@@ -9454,7 +9516,11 @@ impl eframe::App for StickApp {
                                     timeline_cell_clicked = true;
                                     let extend=ui.input(|input|input.modifiers.shift||input.modifiers.ctrl);
                                     if !is_b {
-                                        if extend {
+                                        if ui.input(|i|i.modifiers.shift && !i.modifiers.ctrl){
+                                            let anchor=self.advanced_selected_cels.first().copied().unwrap_or(
+                                                advanced_timeline::CelAddress{layer:self.active_layer_idx,frame:self.current_frame});
+                                            timeline_view::select_span(&mut self.advanced_selected_cels,anchor,address);
+                                        }else if extend {
                                             if let Some(index)=self.advanced_selected_cels
                                                 .iter().position(|&k|k==address) {
                                                 self.advanced_selected_cels.remove(index);
@@ -9608,15 +9674,10 @@ impl eframe::App for StickApp {
                                 (cols-last_frame) as f32*cell_w,row_h));
                         });
                     }
-                    // Imported still images behave like editable timeline clips:
-                    // body drag moves the exposure, left/right grips trim its visible range.
-                    for (image_layer,layer) in self.project.layers.iter().enumerate() {
-                        if !Self::media_layer_is_import_only(layer) {continue;}
-                        let Some((image_start,image_end))=
-                            Self::image_layer_range(layer,self.timeline_length) else {continue};
-                        let has_image=layer.keyframes.values().any(|data|
-                            data.media_items.iter().any(|m|m.media_type==MediaType::Image));
-                        if !has_image {continue;}
+                    timeline_view::skip(ui,self.project.layers.len()-rows.end,stride);
+                    let bands=timeline_view::media(&self.project.layers,self.timeline_length);
+                    for (image_layer,image_start,image_end) in bands.images {
+                        let layer=&self.project.layers[image_layer];
                         ui.horizontal(|ui| {
                             studio_ui::track_label(ui,egui::vec2(label_w,row_h),|ui| {
                                 let active=self.active_layer_idx==image_layer
@@ -9721,8 +9782,8 @@ impl eframe::App for StickApp {
 
                     // Imported videos get a dedicated clip lane while their decoded
                     // frames remain stored in the existing video layer for compatibility.
-                    for (video_layer, layer) in self.project.layers.iter().enumerate() {
-                        let Some((video_start,video_end))=Self::video_layer_range(layer) else {continue};
+                    for (video_layer,video_start,video_end) in bands.videos {
+                        let layer=&self.project.layers[video_layer];
                         ui.horizontal(|ui| {
                             studio_ui::track_label(ui,egui::vec2(label_w,row_h),|ui| {
                                 let active=self.active_layer_idx==video_layer
@@ -10821,7 +10882,7 @@ impl eframe::App for StickApp {
                     .clamp(0.0, if vector { 0.70 } else { 0.75 });
                 let pressure = if vector { 1.0 } else { drawing_pressure };
                 let forces=if !vector && self.config.tablet_pressure_enabled {
-                    ctx.input(|i|stylus::ContactForces::read(&i.events))
+                    ctx.input(|i|stylus::ContactForces::read(if native_events.is_empty(){&i.events}else{&native_events}))
                 }else{Default::default()};
                 let mut captured = continued_contact;
                 let mut previous = self.last_pointer_pos.map(to_stage);
@@ -12464,6 +12525,7 @@ mod tool_discovery_tests {
         assert_eq!(StickApp::video_layer_range(&layer),Some((5,8)));
         assert!(StickApp::move_video_layer(&mut layer,20,100));
         assert_eq!(StickApp::video_layer_range(&layer),Some((20,23)));
+        assert_eq!(timeline_view::media(std::slice::from_ref(&layer),100).videos,vec![(0,20,23)]);
         assert_eq!(layer.keyframes.len(),4);
     }
 
@@ -12479,6 +12541,7 @@ mod tool_discovery_tests {
         assert_eq!(StickApp::image_layer_range(&layer,30),Some((3,30)));
         assert!(StickApp::set_image_layer_end(&mut layer,12,30));
         assert_eq!(StickApp::image_layer_range(&layer,30),Some((3,12)));
+        assert_eq!(timeline_view::media(std::slice::from_ref(&layer),30).images,vec![(0,3,12)]);
         assert!(layer.keyframes.get(&3).is_some_and(|f|!f.media_items.is_empty()));
         assert!(layer.keyframes.get(&13).is_some_and(|f|f.media_items.is_empty()));
     }

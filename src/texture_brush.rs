@@ -6,6 +6,9 @@ use eframe::egui;
 use std::sync::OnceLock;
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
+#[path = "gpu_brush.rs"]
+pub(crate) mod gpu;
+
 const SIZE: usize = 32;
 const AREA: usize = SIZE * SIZE;
 
@@ -26,6 +29,8 @@ pub enum TextureBrush {
     Velvet,
     Mist,
     SoftShade,
+    Bristle,
+    Linen,
 }
 
 impl TextureBrush {
@@ -42,6 +47,8 @@ impl TextureBrush {
             KritaBrushPreset::Velvet => Some(Self::Velvet),
             KritaBrushPreset::Mist => Some(Self::Mist),
             KritaBrushPreset::SoftShade => Some(Self::SoftShade),
+            KritaBrushPreset::Bristle => Some(Self::Bristle),
+            KritaBrushPreset::Linen => Some(Self::Linen),
             KritaBrushPreset::SoftAirbrush => Some(Self::Airbrush),
             KritaBrushPreset::SketchPencil => Some(Self::Sketch),
             KritaBrushPreset::GraphitePencil => Some(Self::Graphite),
@@ -57,7 +64,8 @@ impl TextureBrush {
     }
 
     fn mask(self, tip: BrushTipShape) -> &'static [u8; AREA] {
-        static MASKS: [OnceLock<[u8; AREA]>; 90] = [const { OnceLock::new() }; 90];
+        const N: usize = (TextureBrush::Linen as usize + 1) * 6;
+        static MASKS: [OnceLock<[u8; AREA]>; N] = [const { OnceLock::new() }; N];
         MASKS[self as usize * 6 + tip as usize].get_or_init(|| self.make_mask(tip))
     }
 
@@ -121,6 +129,20 @@ impl TextureBrush {
                 _ => ((inside-0.04)*8.0-grain*0.65).clamp(0.0,1.0),
             };
             let ink = match self {
+                // Coherent rows of hairs follow the stroke tangent. Sparse bundles
+                // leave parallel breaks even where several dabs overlap.
+                Self::Bristle => {
+                    let hair=noise(y as u32 + 123_005);
+                    let bundle=noise((y/3) as u32 + 77_991);
+                    let density=if hair<0.27 {0.025} else {0.15+0.67*hair};
+                    density*(0.55+0.45*bundle)*(1.-u*u)*(0.62+0.38*grain)
+                }
+                Self::Linen => {
+                    let warp=(u*27.).cos();
+                    let weft=(v*27.).cos();
+                    let crossing=(warp*weft+1.)*0.5;
+                    (0.09+0.64*crossing*crossing)*(0.64+0.36*grain)
+                }
                 Self::Velvet | Self::Mist | Self::SoftShade => 1.,
                 Self::Watercolor => {
                     let paper=noise((x*19+y*23+10_007) as u32);
@@ -212,6 +234,8 @@ impl TextureBrush {
         // brush diameter for smooth media. Our old universal 24%-diameter
         // spacing exposed individual stamps on pencils/chalk/dry media.
         match self {
+            Self::Bristle => 0.13,
+            Self::Linen => 0.23,
             Self::Velvet | Self::Mist | Self::SoftShade => 0.15,
             Self::Airbrush => 0.12,
             Self::Watercolor => 0.16,
@@ -234,6 +258,7 @@ impl TextureBrush {
             Self::SketchBrush => 0.54,
             Self::Dry | Self::Chalk | Self::Charcoal | Self::Pastel => 0.48,
             Self::Watercolor => 0.35,
+            Self::Bristle => 0.62,
             _ => 0.0,
         }
     }
@@ -246,6 +271,7 @@ impl TextureBrush {
         };
         let (preset_wide,preset_tall)=match self {
             Self::Watercolor=>(1.18,1.10),
+            Self::Bristle=>(0.68,1.24),
             Self::Marker=>(1.28,0.62),
             Self::Mist=>(2.15,2.15),
             Self::SoftShade=>(1.55,1.55),
@@ -299,7 +325,7 @@ impl TextureBrush {
                 remembered_dir=Some([sx,sy]);
             }
             let (sin, cos) = ((variation - 0.5) * jitter).sin_cos();
-            let (tx, ty) = if self == Self::Calligraphy {
+            let (tx, ty) = if matches!(self,Self::Calligraphy|Self::Linen) {
                 (1.0,0.0)
             } else {(sx * cos - sy * sin, sx * sin + sy * cos)};
             let radius_scale=match self {
@@ -310,6 +336,8 @@ impl TextureBrush {
             };
             let r = dab.radius*radius_scale;
             let flow=match self {
+                Self::Bristle=>(0.18+0.60*pressure)*(0.83+0.17*variation),
+                Self::Linen=>0.12+0.53*pressure.powf(1.2),
                 Self::Velvet=>0.18+0.36*pressure,
                 Self::Mist=>0.035+0.095*pressure,
                 Self::SoftShade=>0.04+0.25*pressure.powf(1.4),
@@ -460,6 +488,7 @@ mod tests {
     fn all_textured_brush_families_have_distinct_real_masks() {
         let variants=[
             TextureBrush::Velvet,TextureBrush::Mist,TextureBrush::SoftShade,
+            TextureBrush::Bristle,TextureBrush::Linen,
             TextureBrush::Watercolor,TextureBrush::Marker,TextureBrush::Airbrush,
             TextureBrush::Sketch,TextureBrush::Graphite,TextureBrush::Dry,
             TextureBrush::Chalk,TextureBrush::Charcoal,TextureBrush::Pastel,
@@ -485,6 +514,8 @@ mod tests {
             (TextureBrush::SoftSketch, KritaBrushPreset::SoftSketchPencil),
             (TextureBrush::Graphite, KritaBrushPreset::GraphitePencil),
             (TextureBrush::Dry, KritaBrushPreset::DryBrush),
+            (TextureBrush::Bristle, KritaBrushPreset::Bristle),
+            (TextureBrush::Linen, KritaBrushPreset::Linen),
             (TextureBrush::Chalk, KritaBrushPreset::Chalk),
             (TextureBrush::Charcoal, KritaBrushPreset::Charcoal),
             (TextureBrush::Pastel, KritaBrushPreset::SoftPastel),

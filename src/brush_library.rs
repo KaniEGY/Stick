@@ -14,8 +14,8 @@ fn group(preset:Preset)->usize {
     match preset {
         GPenInk | Fineliner | SmoothInk | TaperedPen | Calligraphy => 1,
         SketchPencil | GraphitePencil | SoftSketchPencil | SketchBrush => 2,
-        ChiselMarker | Watercolor | SoftAirbrush | DryBrush | Velvet | Mist | SoftShade => 3,
-        Chalk | Charcoal | SoftPastel => 4,
+        ChiselMarker | Watercolor | SoftAirbrush | DryBrush | Velvet | Mist | SoftShade | Bristle => 3,
+        Chalk | Charcoal | SoftPastel | Linen => 4,
     }
 }
 
@@ -76,6 +76,7 @@ impl Library {
         let width=match preset {
             Preset::Fineliner=>2.0,
             Preset::Watercolor | Preset::SoftAirbrush | Preset::ChiselMarker | Preset::Velvet | Preset::SoftShade | Preset::Mist=>12.0,
+            Preset::Bristle | Preset::Linen=>19.0,
             Preset::GraphitePencil | Preset::SketchPencil=>4.0,
             _=>7.0,
         };

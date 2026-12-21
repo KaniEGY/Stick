@@ -4,12 +4,13 @@ version = 4
 
 [[package]]
 name = "Stick"
-version = "4.7.3"
+version = "4.8.0"
 dependencies = [
  "arabic_reshaper",
  "base64 0.22.1",
  "blend",
  "brushkit-preview",
+ "bytemuck",
  "cpal",
  "earcutr",
  "eframe",
@@ -22,10 +23,14 @@ dependencies = [
  "image",
  "iroh",
  "keyring",
+ "libloading",
  "libwebp-sys",
+ "naga",
  "netwatch",
  "nostr-sdk",
  "opus",
+ "pollster 0.4.0",
+ "raw-window-handle",
  "rayon",
  "rfd",
  "rmp-serde",
@@ -40,6 +45,7 @@ dependencies = [
  "tokio-tungstenite",
  "unicode-bidi",
  "ureq",
+ "windows-sys 0.59.0",
  "winres",
  "zip 2.6.1",
  "zstd",

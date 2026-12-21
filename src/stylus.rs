@@ -1,9 +1,4 @@
-//! Read pressure samples forwarded by the current egui backend.
-//!
-//! egui 0.29 exposes `Event::Touch { force }`, but NOT pressure for plain
-//! mouse-pointer events. On a Windows tablet this is therefore best-effort:
-//! if the window backend does not forward pen pressure, the brush remains
-//! fully usable as a mouse with pressure 1.0.
+//! Pressure samples from the native tablet bridge or egui touch events.
 //! We do not guess pressure from cursor speed or synthesize pen hardware data.
 
 use eframe::egui;
