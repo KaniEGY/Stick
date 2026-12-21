@@ -209,6 +209,25 @@ fn corner_preserving_smooth(
     result
 }
 
+// Skip redundant samples in exceptionally dense tablet input. Only combine
+// forward, collinear runs of equal pressure. Keep turns and pressure changes.
+fn thin_long_trace(points:&[StrokePoint])->Vec<StrokePoint>{
+    let mut out=Vec::<StrokePoint>::with_capacity(points.len().min(12_000));
+    for p in points{
+        if out.len()>=2{
+            let a=&out[out.len()-2];
+            let b=&out[out.len()-1];
+            if a.pressure==b.pressure && b.pressure==p.pressure {
+                let (ax,ay)=(f64::from(b.x)-f64::from(a.x),f64::from(b.y)-f64::from(a.y));
+                let (bx,by)=(f64::from(p.x)-f64::from(b.x),f64::from(p.y)-f64::from(b.y));
+                if ax*by==ay*bx && ax*bx+ay*by>=0. {out.pop();}
+            }
+        }
+        out.push(p.clone());
+    }
+    out
+}
+
 fn raster_curve_fit(
     points:&[StrokePoint],
     width:f32,
@@ -217,7 +236,8 @@ fn raster_curve_fit(
     tolerance_scale:f32,
 )->Vec<StrokePoint>{
     const MAX_SAMPLES:usize=24_000;
-    if points.len()<3 || points.len()>12_000 || !width.is_finite() || width<=0.0 {
+    if points.len()>12_000 {return thin_long_trace(points);}
+    if points.len()<3 || !width.is_finite() || width<=0.0 {
         return points.to_vec();
     }
     let nodes=corner_preserving_smooth(points,width,weight,passes,tolerance_scale);
@@ -243,6 +263,12 @@ fn raster_curve_fit(
     // raster attribute and is interpolated independently. This gives raster ink
     // a vector-like centerline without turning the saved stroke into vectors.
     let spacing=(width*0.12).clamp(0.75,2.5);
+    // Reserve every original knot before distributing extra samples. An early
+    // long segment must never spend the budget for the remainder of the line.
+    let wanted=|a:&StrokePoint,b:&StrokePoint| ((distance(a,b)/spacing).ceil() as usize).clamp(1,24)-1;
+    let budget=MAX_SAMPLES-nodes.len();
+    let extra=if nodes.len()<=MAX_SAMPLES/24 {0}else{nodes.windows(2).map(|w|wanted(&w[0],&w[1])).sum::<usize>()};
+    let mut carry=0;
     let mut out=Vec::with_capacity((nodes.len()*3).min(MAX_SAMPLES));
     out.push(nodes[0].clone());
     for i in 0..nodes.len()-1 {
@@ -255,9 +281,14 @@ fn raster_curve_fit(
         let chord=(d.x-b.x,d.y-b.y);
         let m0=tangent(a,b,d,chord,len);
         let m1=tangent(b,d,e,chord,len);
-        let steps=((len/spacing).ceil() as usize).clamp(1,24);
+        let n=wanted(b,d);
+        let steps=if extra<=budget {1+n}else{
+            carry+=n*budget;
+            let steps=1+carry/extra;
+            carry%=extra;
+            steps
+        };
         for j in 1..=steps {
-            if out.len()>=MAX_SAMPLES {break}
             if j==steps {
                 out.push(d.clone());
                 continue;
@@ -279,12 +310,10 @@ fn raster_curve_fit(
                 pressure:b.pressure+(d.pressure-b.pressure)*t,
             });
         }
-        if out.len()>=MAX_SAMPLES {break}
     }
     if let Some(last)=nodes.last() {
-        if out.last().is_none_or(|p|(p.x-last.x).hypot(p.y-last.y)>0.01)
-            && out.len()<MAX_SAMPLES
-        {out.push(last.clone());}
+        if out.last()!=Some(last){out.push(last.clone());}
+        debug_assert!(out.len()<=MAX_SAMPLES);
     }
     out
 }
@@ -789,6 +818,22 @@ mod tests {
         let mut outlines=0;
         visit_round_marks(&s,|mark,_|if matches!(mark,RoundMark::Outline(_)){outlines+=1});
         assert_eq!(outlines,1);
+    }
+
+    #[test]
+    fn long_tablet_lines_keep_their_tail_pressure_and_turns(){
+        let zigzag:Vec<_>=(0..12000).map(|i|point(i as f32,(i%2) as f32*80.,i as f32/12000.)).collect();
+        let fitted=smooth_freehand_points(&zigzag,2.);
+        assert_eq!(fitted.len(),24000);
+        assert_eq!(fitted.last(),zigzag.last());
+        assert!(fitted.windows(2).all(|w|w[0].pressure<=w[1].pressure));
+        let mut dense:Vec<_>=(0..50000).map(|i|point(i as f32,20.,0.5)).collect();
+        dense[333].pressure=1.;
+        dense.push(point(20.,20.,0.5));
+        let reduced=smooth_freehand_points(&dense,2.);
+        assert!(reduced.contains(&dense[333]) && reduced.contains(&dense[49999]));
+        assert_eq!(reduced.last(),dense.last());
+        assert!(reduced.len()<12);
     }
 
     #[test]

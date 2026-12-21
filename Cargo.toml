@@ -2,7 +2,7 @@
 name = "Stick"
 authors = ["Hady (هادي)"]
 repository = "https://github.com/KaniEGY/Stick"
-version = "4.7.2"
+version = "4.7.3"
 edition = "2021"
 build = "build.rs"
 
@@ -23,6 +23,8 @@ rayon = "1.10"
 roxmltree = "0.20"
 rodio = "0.19"
 cpal = "0.15.3"
+opus = "0.4.0"
+libwebp-sys = "0.14.5"
 gif = "0.14.2"
 rfd = "0.15"
 image = "0.25"

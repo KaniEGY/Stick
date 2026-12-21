@@ -39,7 +39,13 @@ fn stroke_touched(s:&Stroke,c:(f32,f32),radius:f32)->bool {
     if s.points.len()==1 {
         return !outside(&s.points[0],c,hit_sq);
     }
-    s.points.windows(2).any(|w| distance_sq_segment(&w[0],&w[1],c)<=hit_sq)
+    let (left,right,top,bottom)=(c.0-hit,c.0+hit,c.1-hit,c.1+hit);
+    s.points.windows(2).any(|w| {
+        let (a,b)=(&w[0],&w[1]);
+        if (a.x<left && b.x<left) || (a.x>right && b.x>right)
+            || (a.y<top && b.y<top) || (a.y>bottom && b.y>bottom) {return false;}
+        distance_sq_segment(a,b,c)<=hit_sq
+    })
 }
 
 /// Full eraser: remove an entire object when any part of its stroke passes
@@ -76,27 +82,29 @@ fn split_stroke(mut s:Stroke,c:(f32,f32),radius:f32)->Vec<Stroke> {
     };
     for pair in points.windows(2) {
         let (a,b)=(&pair[0],&pair[1]);
-        let dx=b.x-a.x;
-        let dy=b.y-a.y;
+        // At most two roots in increasing order. The cross product avoids
+        // subtracting near-equal large values on long, almost tangent strokes.
+        let mut cuts=[0.0_f32,1.0,1.0,1.0];
+        let mut next=1;
+        let dx=f64::from(b.x)-f64::from(a.x);
+        let dy=f64::from(b.y)-f64::from(a.y);
         let len_sq=dx*dx+dy*dy;
-        let mut cuts=vec![0.0_f32,1.0_f32];
         if len_sq>1e-10 {
-            let fx=a.x-c.0;
-            let fy=a.y-c.1;
-            let dot=fx*dx+fy*dy;
-            let disc=dot*dot-len_sq*(fx*fx+fy*fy-radius_sq);
+            let fx=f64::from(a.x)-f64::from(c.0);
+            let fy=f64::from(a.y)-f64::from(c.1);
+            let cross=fx*dy-fy*dx;
+            let disc=f64::from(radius_sq)*len_sq-cross*cross;
             if disc>=0.0 && disc.is_finite() {
+                let dot=fx*dx+fy*dy;
                 let root=disc.sqrt();
                 for t in [(-dot-root)/len_sq,(-dot+root)/len_sq] {
-                    if t>0.00001 && t<0.99999 {cuts.push(t);}
+                    let t=t as f32;
+                    if t>cuts[next-1] && t<1.0 {cuts[next]=t;next+=1;}
                 }
             }
         }
-        cuts.sort_by(f32::total_cmp);
-        cuts.dedup_by(|a,b|(*a-*b).abs()<0.00001);
-        for window in cuts.windows(2) {
+        for window in cuts[..=next].windows(2) {
             let (t0,t1)=(window[0],window[1]);
-            if t1-t0<=0.00001 {continue;}
             let mid=lerp(a,b,(t0+t1)*0.5);
             if outside(&mid,c,radius_sq) {
                 let start=lerp(a,b,t0);
@@ -123,9 +131,11 @@ fn split_stroke(mut s:Stroke,c:(f32,f32),radius:f32)->Vec<Stroke> {
 /// vertex is near the cursor. Retain legitimate one-point dabs.
 pub fn erase_partial(strokes:&mut Vec<Stroke>,center:(f32,f32),radius:f32)->bool {
     if !center.0.is_finite()||!center.1.is_finite()||!radius.is_finite()||radius<=0.0{return false;}
+    // Most moves miss every stroke. Leave that vector and its capacity alone.
+    let Some(first)=strokes.iter().position(|s|crate::raster_patch::is_patch(s) || stroke_touched(s,center,radius)) else{return false};
     let mut changed=false;
-    let mut output=Vec::with_capacity(strokes.len());
-    for s in strokes.drain(..) {
+    let mut output=Vec::with_capacity(strokes.len()-first);
+    for s in strokes.drain(first..) {
         if crate::raster_patch::is_patch(&s) {
             let (piece,edited)=crate::raster_patch::erase_circle(s,center,radius);
             changed|=edited;
@@ -137,7 +147,7 @@ pub fn erase_partial(strokes:&mut Vec<Stroke>,center:(f32,f32),radius:f32)->bool
             output.push(s);
         }
     }
-    *strokes=output;
+    strokes.append(&mut output);
     changed
 }
 
@@ -210,6 +220,20 @@ mod tests {
         assert_eq!(strokes.len(),2);
         assert!((strokes[0].points.last().unwrap().x-40.).abs()<0.1);
         assert!((strokes[1].points.first().unwrap().x-60.).abs()<0.1);
+    }
+    #[test]
+    fn partial_eraser_keeps_the_pressure_and_position_of_a_thin_cut_on_a_long_line(){
+        let far=line(&[(0.,100.),(16000.,100.)]);
+        let mut path=line(&[(0.,0.),(16000.,0.)]);
+        path.points[0].pressure=0.;
+        let mut strokes=vec![far.clone(),path,far.clone()];
+        assert!(erase_partial(&mut strokes,(12000.,2.99),1.));
+        assert_eq!(strokes.len(),4);
+        assert_eq!((&strokes[0],&strokes[3]),(&far,&far));
+        let a=strokes[1].points.last().unwrap();
+        let b=&strokes[2].points[0];
+        assert!((a.x-11999.755).abs()<0.003 && (b.x-12000.245).abs()<0.003);
+        assert!(a.pressure<0.75 && b.pressure>0.75);
     }
     #[test]
     fn erasers_leave_distant_stroke_unchanged() {

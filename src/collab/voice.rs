@@ -1,39 +1,47 @@
-//! Opt-in voice. The input callback only feeds a bounded queue. Neither
-//! microphone nor speakers are opened automatically when a room is entered.
+//! Opus VoIP, mono, 20 ms. Audio is optional and never saved to a document.
+//! Only the capture worker encodes, and only the playback worker decodes.
+//! The device callbacks never wait for a network read or a codec.
 use super::*;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use opus::{Application, Bitrate, Channels, Decoder, Encoder, Signal};
+use std::collections::VecDeque;
 
-const RATE: u32 = 12000;
-const SAMPLES: usize = 480; // 40 ms mono. Log companding keeps each block at 480 bytes.
-const SIZE: usize = 640;
+const RATE: u32 = 24000;
+const SAMPLES: usize = 480;
+const MAX_BYTES: usize = 240;
+type Block = [f32; SAMPLES];
+type Audio = (u64, Vec<u8>, Instant);
+fn parse(body: &str) -> Option<Vec<u8>> {
+    if body.is_empty() || body.len() > MAX_BYTES * 4 / 3 {
+        return None;
+    }
+    let payload = B64.decode(body).ok()?;
+    (opus::packet::get_nb_channels(&payload).ok()? == Channels::Mono
+        && opus::packet::get_nb_samples(&payload, RATE).ok()? == SAMPLES)
+        .then_some(payload)
+}
 pub(super) fn valid(body: &str) -> bool {
-    body.len() == SIZE
-        && body
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
-}
-fn pack(x: f32) -> u8 {
-    let a = x.clamp(-1., 1.);
-    ((a.signum() * (255. * a.abs()).ln_1p() / 256f32.ln()) * 127.).round() as i8 as u8
-}
-fn unpack(b: u8) -> f32 {
-    let x = (b as i8 as f32 / 127.).clamp(-1., 1.);
-    x.signum() * (256f32.powf(x.abs()) - 1.) / 255.
+    parse(body).is_some()
 }
 
-type Audio = (u64, [u8; SAMPLES], Instant);
+fn encoder() -> Result<Encoder, opus::Error> {
+    let mut enc = Encoder::new(RATE, Channels::Mono, Application::Voip)?;
+    enc.set_signal(Signal::Voice)?;
+    enc.set_bitrate(Bitrate::Bits(36000))?;
+    enc.set_complexity(6)?;
+    enc.set_vbr(true)?;
+    enc.set_dtx(true)?;
+    Ok(enc)
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Speaker(Arc<Mutex<Option<mpsc::SyncSender<Audio>>>>);
 impl Speaker {
     pub(super) fn play(&self, id: u64, body: &str) {
-        if !valid(body) {
-            return;
-        }
         if let Some(tx) = self.0.lock().unwrap().as_ref() {
-            let mut buf = [0; SAMPLES];
-            if B64.decode_slice(body, &mut buf) == Ok(SAMPLES) {
-                let _ = tx.try_send((id, buf, Instant::now()));
+            if let Some(data) = parse(body) {
+                let _ = tx.try_send((id, data, Instant::now()));
             }
         }
     }
@@ -42,70 +50,224 @@ impl Speaker {
     }
 }
 
+// A fixed-rate continuous source per speaker. Starting a new short-lived sink
+// for every packet can restart resampling and clip syllables at packet edges.
+#[derive(Default)]
+struct Jitter {
+    started: bool,
+    waiting: u8,
+    pending: VecDeque<Block>,
+}
+impl Jitter {
+    fn push(&mut self, b: Block) {
+        if self.pending.len() == 8 {
+            self.pending.pop_front();
+        }
+        self.pending.push_back(b);
+    }
+    fn take(&mut self) -> Block {
+        // Give even a final short word a bounded wait during silence/DTX.
+        if !self.started && !self.pending.is_empty() && self.pending.len() < 3 && self.waiting < 3 {
+            self.waiting += 1;
+            return [0.; SAMPLES];
+        }
+        self.waiting = 0;
+        if let Some(block) = self.pending.pop_front() {
+            self.started = true;
+            block
+        } else {
+            self.started = false;
+            [0.; SAMPLES]
+        }
+    }
+}
+struct Output {
+    queue: Arc<Mutex<Jitter>>,
+    block: Block,
+    index: usize,
+}
+impl Iterator for Output {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        if self.index >= SAMPLES {
+            self.block = self
+                .queue
+                .try_lock()
+                .map(|mut q| q.take())
+                .unwrap_or([0.; SAMPLES]);
+            self.index = 0;
+        }
+        let v = self.block[self.index];
+        self.index += 1;
+        Some(v)
+    }
+}
+impl rodio::Source for Output {
+    fn current_frame_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> u16 {
+        1
+    }
+    fn sample_rate(&self) -> u32 {
+        RATE
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
+struct Talker {
+    _sink: rodio::Sink,
+    decoder: Decoder,
+    queue: Arc<Mutex<Jitter>>,
+    last: Instant,
+}
 fn playback(rx: mpsc::Receiver<Audio>, active: &AtomicBool) -> Result<(), String> {
     let (_stream, handle) = rodio::OutputStream::try_default().map_err(|e| e.to_string())?;
-    let mut sinks: HashMap<u64, rodio::Sink> = HashMap::new();
+    let mut talkers: HashMap<u64, Talker> = HashMap::new();
     while active.load(Ordering::Acquire) {
-        let Ok((id, data, time)) = rx.recv() else {
-            break;
+        let item = rx.recv_timeout(Duration::from_millis(250));
+        talkers.retain(|_, t| t.last.elapsed() < Duration::from_secs(2));
+        let (id, data, when) = match item {
+            Ok(x) => x,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => break,
         };
-        if time.elapsed() > Duration::from_millis(180) {
+        if when.elapsed() > Duration::from_millis(160) {
             continue;
         }
-        if !sinks.contains_key(&id) {
-            sinks.retain(|_, s| !s.empty());
-            if sinks.len() > MAX_MEMBERS {
+        if !talkers.contains_key(&id) {
+            if talkers.len() > MAX_MEMBERS {
                 continue;
             }
             let sink = rodio::Sink::try_new(&handle).map_err(|e| e.to_string())?;
-            sink.set_volume(0.75);
-            sinks.insert(id, sink);
+            let decoder = Decoder::new(RATE, Channels::Mono).map_err(|e| e.to_string())?;
+            let queue = Arc::new(Mutex::new(Jitter::default()));
+            sink.set_volume(0.85);
+            sink.append(Output {
+                queue: queue.clone(),
+                block: [0.; SAMPLES],
+                index: SAMPLES,
+            });
+            talkers.insert(
+                id,
+                Talker {
+                    _sink: sink,
+                    decoder,
+                    queue,
+                    last: when,
+                },
+            );
         }
-        let sink = &sinks[&id];
-        if sink.len() < 3 {
-            sink.append(rodio::buffer::SamplesBuffer::new(
-                1,
-                RATE,
-                data.into_iter().map(unpack).collect::<Vec<_>>(),
-            ));
+        if let Some(t) = talkers.get_mut(&id) {
+            let mut b = [0.; SAMPLES];
+            if matches!(t.decoder.decode_float(&data, &mut b, false), Ok(SAMPLES)) {
+                t.last = when;
+                if let Ok(mut q) = t.queue.lock() {
+                    q.push(b);
+                }
+            }
         }
     }
     Ok(())
 }
 
-#[derive(Default)]
+// A rational clock carries fractional positions between callbacks, including
+// at 44.1 kHz. Normalized windowed sinc suppresses foldover on downsampling.
+const TAPS: usize = 32;
+const PHASES: usize = 128;
 struct Sampler {
-    phase: u32,
-    sum: f32,
-    count: u32,
-    buf: Vec<u8>,
-    peak: f32,
-    hang: u8,
+    phase: u64,
+    input: u32,
+    coeff: Vec<[f32; TAPS]>,
+    history: [f32; TAPS],
+    at: usize,
+    buf: Block,
+    used: usize,
 }
 impl Sampler {
-    fn feed(&mut self, x: f32, rate: u32, tx: &mpsc::SyncSender<Vec<u8>>) {
-        self.sum += x;
-        self.count += 1;
-        self.phase += RATE;
-        if self.phase < rate {
-            return;
+    fn new(input: u32) -> Self {
+        let cutoff = (RATE as f64 / input as f64).min(1.) * 0.90;
+        let coeff = (0..PHASES)
+            .map(|phase| {
+                let mut row = [0.; TAPS];
+                let mut sum = 0.;
+                for (i, c) in row.iter_mut().enumerate() {
+                    let x = i as f64 - (TAPS / 2 - 1) as f64 - phase as f64 / PHASES as f64;
+                    let t = std::f64::consts::PI * x;
+                    let sinc = if x.abs() < 1e-9 {
+                        cutoff
+                    } else {
+                        (t * cutoff).sin() / t
+                    };
+                    *c = (sinc * (0.5 + 0.5 * (2. * t / TAPS as f64).cos())) as f32;
+                    sum += *c;
+                }
+                for c in &mut row {
+                    *c /= sum;
+                }
+                row
+            })
+            .collect();
+        Self {
+            phase: 0,
+            input,
+            coeff,
+            history: [0.; TAPS],
+            at: 0,
+            buf: [0.; SAMPLES],
+            used: 0,
         }
-        self.phase -= rate;
-        let value = self.sum / self.count as f32;
-        self.sum = 0.;
-        self.count = 0;
-        self.peak = self.peak.max(value.abs());
-        self.buf.push(pack(value));
-        if self.buf.len() == SAMPLES {
-            if self.peak > 0.006 {
-                self.hang = 6;
+    }
+    fn feed(&mut self, x: f32, tx: &mpsc::SyncSender<Block>) {
+        self.at = (self.at + TAPS - 1) % TAPS;
+        self.history[self.at] = if x.is_finite() { x.clamp(-1., 1.) } else { 0. };
+        self.phase += u64::from(RATE);
+        while self.phase >= u64::from(self.input) {
+            self.phase -= u64::from(self.input);
+            let row = &self.coeff[(self.phase * PHASES as u64 / u64::from(RATE)) as usize];
+            self.buf[self.used] = row
+                .iter()
+                .enumerate()
+                .map(|(i, c)| c * self.history[(self.at + i) % TAPS])
+                .sum::<f32>()
+                .clamp(-1., 1.);
+            self.used += 1;
+            if self.used == SAMPLES {
+                let _ = tx.try_send(self.buf);
+                self.used = 0;
             }
-            if self.hang > 0 {
-                self.hang -= 1;
-                let _ = tx.try_send(self.buf.clone());
-            }
-            self.buf.clear();
-            self.peak = 0.;
+        }
+    }
+}
+
+// Permit short bursts after Wi-Fi jitter instead of discarding every packet
+// arriving less than one frame after its predecessor.
+pub(super) struct Budget {
+    at: Instant,
+    credit: f32,
+}
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            at: Instant::now(),
+            credit: 10.,
+        }
+    }
+}
+impl Budget {
+    pub(super) fn allow(&mut self, now: Instant) -> bool {
+        self.take(now, 55.)
+    }
+    pub(super) fn take(&mut self, now: Instant, rate: f32) -> bool {
+        self.credit =
+            (self.credit + now.saturating_duration_since(self.at).as_secs_f32() * rate).min(10.);
+        self.at = now;
+        if self.credit < 1. {
+            false
+        } else {
+            self.credit -= 1.;
+            true
         }
     }
 }
@@ -113,15 +275,15 @@ fn open<T: cpal::SizedSample + Copy + 'static>(
     device: &cpal::Device,
     cfg: &cpal::StreamConfig,
     convert: fn(T) -> f32,
-    tx: mpsc::SyncSender<Vec<u8>>,
+    tx: mpsc::SyncSender<Block>,
     failed: Arc<AtomicBool>,
 ) -> Result<cpal::Stream, String> {
-    let mut sampler = Sampler::default();
     let rate = cfg.sample_rate.0;
     let channels = usize::from(cfg.channels);
-    if !(RATE..=384000).contains(&rate) || channels == 0 {
+    if !(8000..=384000).contains(&rate) || channels == 0 {
         return Err("Unsupported microphone rate".into());
     }
+    let mut sampler = Sampler::new(rate);
     device
         .build_input_stream(
             cfg,
@@ -129,7 +291,6 @@ fn open<T: cpal::SizedSample + Copy + 'static>(
                 for frame in input.chunks_exact(channels) {
                     sampler.feed(
                         frame.iter().copied().map(convert).sum::<f32>() / channels as f32,
-                        rate,
                         &tx,
                     );
                 }
@@ -146,11 +307,23 @@ fn record(active: &AtomicBool, running: &AtomicBool, send: impl Fn(String)) -> R
         .default_input_device()
         .ok_or("No microphone / مفيش مايك")?;
     let conf = dev.default_input_config().map_err(|e| e.to_string())?;
-    let (tx, rx) = mpsc::sync_channel(3);
+    let (tx, rx) = mpsc::sync_channel(6);
+    let mut enc = encoder().map_err(|e| e.to_string())?;
     let err = Arc::new(AtomicBool::new(false));
     let cfg = conf.config();
     let stream = match conf.sample_format() {
         cpal::SampleFormat::F32 => open(&dev, &cfg, |v: f32| v, tx, err.clone()),
+        cpal::SampleFormat::F64 => open(&dev, &cfg, |v: f64| v as f32, tx, err.clone()),
+        cpal::SampleFormat::I32 => {
+            open(&dev, &cfg, |v: i32| v as f32 / 2147483648., tx, err.clone())
+        }
+        cpal::SampleFormat::U32 => open(
+            &dev,
+            &cfg,
+            |v: u32| v as f32 / 2147483648. - 1.,
+            tx,
+            err.clone(),
+        ),
         cpal::SampleFormat::I16 => open(&dev, &cfg, |v: i16| v as f32 / 32768., tx, err.clone()),
         cpal::SampleFormat::U16 => {
             open(&dev, &cfg, |v: u16| v as f32 / 32768. - 1., tx, err.clone())
@@ -167,7 +340,13 @@ fn record(active: &AtomicBool, running: &AtomicBool, send: impl Fn(String)) -> R
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(data) if active.load(Ordering::Acquire) && running.load(Ordering::Acquire) => {
-                send(B64.encode(data))
+                let mut buf = [0; MAX_BYTES];
+                let size = enc
+                    .encode_float(&data, &mut buf)
+                    .map_err(|e| e.to_string())?;
+                if size > 1 {
+                    send(B64.encode(&buf[..size]));
+                }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             _ => {}
@@ -259,32 +438,141 @@ pub(super) fn test_receiver(session: &OnlineSession) -> mpsc::Receiver<Audio> {
     rx
 }
 #[cfg(test)]
+pub(super) fn test_voice() -> String {
+    let pcm: Block = std::array::from_fn(|i| (i as f32 * 0.12).sin() * 0.25);
+    B64.encode(
+        encoder()
+            .unwrap()
+            .encode_vec_float(&pcm, MAX_BYTES)
+            .unwrap(),
+    )
+}
+#[cfg(test)]
+pub(super) fn test_bytes(body: &str) -> Vec<u8> {
+    parse(body).unwrap()
+}
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn voice_resamples_checks_bounds_drops_silence_and_never_queues_unbounded_audio() {
-        let mut sampler = Sampler::default();
-        let (tx, rx) = mpsc::sync_channel(2);
-        for _ in 0..48000 {
-            sampler.feed(0., 48000, &tx);
+    fn opus_roundtrip_keeps_one_second_and_pitch_at_device_rates() {
+        use rodio::Source;
+        for input in [8000u32, 16000, 24000, 44100, 48000, 96000] {
+            let (tx, rx) = mpsc::sync_channel(60);
+            let mut capture = Sampler::new(input);
+            for n in 0..input {
+                capture.feed(
+                    0.55 * (std::f32::consts::TAU * 440. * n as f32 / input as f32).sin(),
+                    &tx,
+                );
+            }
+            let packets = rx.try_iter().collect::<Vec<_>>();
+            assert_eq!(packets.len(), 50);
+            let mut enc = encoder().unwrap();
+            let mut dec = Decoder::new(RATE, Channels::Mono).unwrap();
+            let mut decoded = Vec::new();
+            let mut size = 0;
+            for packet in packets {
+                let bytes = enc.encode_vec_float(&packet, MAX_BYTES).unwrap();
+                size += bytes.len();
+                let raw = parse(&B64.encode(bytes)).unwrap();
+                let mut frame = [0.; SAMPLES];
+                assert_eq!(dec.decode_float(&raw, &mut frame, false).unwrap(), SAMPLES);
+                decoded.extend_from_slice(&frame);
+            }
+            let source = Output {
+                queue: Default::default(),
+                block: [0.; SAMPLES],
+                index: SAMPLES,
+            };
+            assert_eq!(decoded.len(), source.sample_rate() as usize);
+            let count = decoded[4800..]
+                .windows(2)
+                .filter(|pair| pair[0] < 0. && pair[1] >= 0.)
+                .count();
+            let hz = count as f32 / 0.8;
+            eprintln!(
+                "Capture {input} Hz: decoded {} samples, measured {hz:.2} Hz, {size} bytes",
+                decoded.len()
+            );
+            assert!((hz - 440.).abs() <= 4.0);
+            assert!(size < 10000);
         }
-        assert!(rx.try_recv().is_err());
-        for i in 0..44100 {
-            sampler.feed((i as f32 * 0.02).sin(), 44100, &tx);
+    }
+    #[test]
+    fn stereo_output_preserves_pitch_at_the_device_clock() {
+        for rate in [44100u32, 48000, 96000] {
+            let queue = Arc::new(Mutex::new(Jitter::default()));
+            let source = Output {
+                queue: queue.clone(),
+                block: [0.; SAMPLES],
+                index: SAMPLES,
+            };
+            let mut enc = encoder().unwrap();
+            let mut decoder = Decoder::new(RATE, Channels::Mono).unwrap();
+            let enqueue = |n: usize, enc: &mut Encoder, decoder: &mut Decoder| {
+                let input: Block = std::array::from_fn(|i| {
+                    0.5 * (std::f32::consts::TAU * 440. * (n * SAMPLES + i) as f32 / RATE as f32)
+                        .sin()
+                });
+                let packet = enc.encode_vec_float(&input, MAX_BYTES).unwrap();
+                let mut b = [0.; SAMPLES];
+                decoder.decode_float(&packet, &mut b, false).unwrap();
+                queue.lock().unwrap().push(b);
+            };
+            for i in 0..4 {
+                enqueue(i, &mut enc, &mut decoder);
+            }
+            let mut out = rodio::source::UniformSourceIterator::<_, f32>::new(source, 2, rate);
+            let mut wave = Vec::new();
+            for n in 4..54 {
+                enqueue(n, &mut enc, &mut decoder);
+                for _ in 0..rate / 50 {
+                    let left = out.next().unwrap();
+                    assert_eq!(out.next(), Some(left));
+                    wave.push(left);
+                }
+            }
+            assert_eq!(wave.len(), rate as usize);
+            let hz = wave[rate as usize / 5..]
+                .windows(2)
+                .filter(|p| p[0] < 0. && p[1] >= 0.)
+                .count() as f32
+                / 0.8;
+            eprintln!("Stereo output {rate} Hz: measured {hz:.2} Hz");
+            assert!((hz - 440.).abs() <= 4.);
         }
-        assert_eq!(rx.try_iter().count(), 2);
-        let speaker = Speaker::default();
-        let (out, play) = mpsc::sync_channel(1);
-        *speaker.0.lock().unwrap() = Some(out);
-        speaker.play(1, "bad");
-        assert!(play.try_recv().is_err());
-        let body = B64.encode([pack(0.35); SAMPLES]);
-        speaker.play(7, &body);
-        speaker.play(9, &body);
-        let (id, buf, _) = play.try_recv().unwrap();
-        assert_eq!(id, 7);
-        assert!((unpack(buf[0]) - 0.35).abs() < 0.01);
-        assert!(play.try_recv().is_err());
-        speaker.stop();
+    }
+    #[test]
+    fn continuous_playout_prefills_then_drains_and_bounds_jitter() {
+        let mut out = Output {
+            queue: Default::default(),
+            block: [0.; SAMPLES],
+            index: SAMPLES,
+        };
+        let queue = out.queue.clone();
+        for i in 1..=2 {
+            queue.lock().unwrap().push([i as f32; SAMPLES]);
+        }
+        assert!(out.by_ref().take(SAMPLES).all(|v| v == 0.));
+        queue.lock().unwrap().push([3.; SAMPLES]);
+        for i in 1..=3 {
+            assert!(out.by_ref().take(SAMPLES).all(|v| v == i as f32));
+        }
+        assert_eq!(out.next(), Some(0.));
+        let mut short = Jitter::default();
+        short.push([0.2; SAMPLES]);
+        assert!((0..4).any(|_| short.take()[0] == 0.2));
+        for _ in 0..200 {
+            queue.lock().unwrap().push([1.; SAMPLES]);
+        }
+        assert_eq!(queue.lock().unwrap().pending.len(), 8);
+        let start = Instant::now();
+        let mut budget = Budget::default();
+        assert!((0..6).all(|_| budget.allow(start)));
+        assert!((0..10).any(|_| !budget.allow(start)));
+        assert!(budget.allow(start + Duration::from_millis(20)));
+        assert!(!valid("bad"));
+        assert!(!valid(&"A".repeat(640)));
     }
 }

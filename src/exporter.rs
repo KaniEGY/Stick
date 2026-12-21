@@ -671,6 +671,8 @@ fn write_png(path:&Path,w:u32,h:u32,data:&[u8],progress:&ExportProgress)->Result
     output.flush().map_err(|e|e.to_string())
 }
 
+mod native_webp;
+
 fn export_single_image_format(
     project: &AniProject,
     frame_idx: usize,
@@ -688,6 +690,15 @@ fn export_single_image_format(
         return write_png(out_path,pixmap.width(),pixmap.height(),bytes,progress);
     }
     let img_buf = pixmap_to_rgba_image(&pixmap);
+    if format==ImageExportFormat::Webp{
+        if let Some(bytes)=native_webp::encode(&img_buf,&progress.cancel){
+            progress.checkpoint(1)?;
+            let mut out=CheckedWriter{file:BufWriter::new(fs::File::create(out_path).map_err(|e|e.to_string())?),progress};
+            for block in bytes.chunks(128*1024){out.write_all(block).map_err(|e|e.to_string())?;}
+            return out.flush().map_err(|e|e.to_string());
+        }
+        progress.checkpoint(1)?;
+    }
     let dyn_img = image::DynamicImage::ImageRgba8(img_buf);
 
     match format {
@@ -981,7 +992,7 @@ fn encode_video(project:&AniProject, output_path:&Path, format:VideoExportFormat
     // Stream raw frames directly to the encoder: no intermediate PNG
     // compression/decompression, no temporary frame directory.
     let mut cmd = crate::hidden_command(&ffmpeg_bin);
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo",
+    cmd.args(["-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "rawvideo",
         "-pixel_format", "rgba", "-video_size", &size, "-framerate", &fps,
         "-i", "pipe:0"]);
     crate::export_audio::configure(&mut cmd,&project.audio_tracks,project.total_frames,
@@ -1001,6 +1012,7 @@ fn encode_video(project:&AniProject, output_path:&Path, format:VideoExportFormat
             }
             cmd.args(["-pix_fmt", "yuv420p", "-colorspace", "bt709",
                 "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]);
+            if matches!(format,VideoExportFormat::Mp4|VideoExportFormat::Mov){cmd.args(["-movflags","+faststart"]);}
             if format == VideoExportFormat::Mov { cmd.args(["-f", "mov"]); }
         }
         VideoExportFormat::Avi => {
@@ -1588,12 +1600,25 @@ mod encoder_tests {
         fs::remove_file(file).unwrap();
     }
     #[test]
+    fn lossless_native_webp_preserves_every_rgba_byte(){
+        let input=image::RgbaImage::from_fn(101,79,|x,y|image::Rgba([x as u8,y as u8,233,(x*y) as u8]));
+        let cancel=std::sync::atomic::AtomicBool::new(false);
+        let bytes=native_webp::encode(&input,&cancel).unwrap();
+        let decoded=image::load_from_memory_with_format(&bytes,ImageFormat::WebP).unwrap().into_rgba8();
+        assert_eq!(decoded,input);
+        assert!(native_webp::encode(&image::RgbaImage::new(16384,1),&cancel).is_none());
+        cancel.store(true,std::sync::atomic::Ordering::Release);
+        assert!(native_webp::encode(&input,&cancel).is_none());
+    }
+    #[test]
     fn installed_ffmpeg_exports_and_cancels_in_flight(){
         if find_ffmpeg_executable().is_none(){return;}
         let file=std::env::temp_dir().join(format!("stick-{}-stream.mp4",std::process::id()));
         let mut doc=AniProject{width:320,height:180,total_frames:12,..Default::default()};
         Job::Video(VideoExportFormat::Mp4).run(&doc,&file,&ExportProgress::default()).unwrap();
         let old=fs::read(&file).unwrap();assert_eq!(&old[4..8],b"ftyp");
+        let atom=|name:&[u8]|old.windows(4).position(|id|id==name).unwrap();
+        assert!(atom(b"moov")<atom(b"mdat"));
         doc.total_frames=19000;
         let progress=ExportProgress::default();
         std::thread::scope(|scope|{

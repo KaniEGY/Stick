@@ -8,6 +8,10 @@ fn main() {
     println!("cargo:rerun-if-changed=src/creator.rs");
     println!("cargo:rerun-if-changed=assets/stick.png");
     if std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() == "windows" {
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref()==Ok("msvc") {
+            // Keep headroom for the editor, file chooser and nested rendering calls.
+            println!("cargo:rustc-link-arg-bin=Stick=/STACK:8388608");
+        }
         use image::codecs::ico::{IcoEncoder, IcoFrame};
         let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("stick.ico");
         let frames: Vec<_> = [16, 24, 32, 48, 64, 128, 256].into_iter().map(|n|

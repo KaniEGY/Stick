@@ -14,6 +14,7 @@ pub(crate) enum Action {
     Moderator(bool),
     Mute(bool),
     Draw(bool),
+    Reorder(bool),
     Kick,
     Block { seconds: u64, reason: String },
 }
@@ -96,7 +97,8 @@ impl HostShared {
             return Err("Member left".into());
         }
         match action {
-            Action::Moderator(enabled) if actor == 0 && id != 0 && !peers[&id].2.visitor => {
+            Action::Moderator(enabled) if actor == 0 && id != 0 => {
+                let _ = peers[&id].0.send(Packet::Decision(enabled));
                 if enabled {
                     rules.moderators.insert(id);
                 } else {
@@ -109,6 +111,11 @@ impl HostShared {
                 } else {
                     rules.muted.remove(&id);
                 }
+            }
+            Action::Reorder(enabled)
+                if id != 0 && actor != id && (actor == 0 || !rules.moderators.contains(&id)) =>
+            {
+                peers.get_mut(&id).unwrap().1.can_reorder = enabled;
             }
             Action::Draw(enabled)
                 if id != 0 && actor != id && (actor == 0 || !rules.moderators.contains(&id)) =>
@@ -188,6 +195,16 @@ impl HostShared {
 }
 
 impl OnlineSession {
+    pub(crate) fn request_moderator(&self) -> Result<(), String> {
+        if self.is_host || self.member_id() == u64::MAX {
+            return Err("Join a room first".into());
+        }
+        self.outgoing
+            .as_ref()
+            .ok_or("Offline")?
+            .send(Packet::AskModerator)
+            .map_err(|_| "Offline".into())
+    }
     pub(crate) fn moderate(&self, id: u64, action: Action) -> Result<(), String> {
         if let Some(host) = &self.host {
             return host.moderate(0, id, action);

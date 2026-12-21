@@ -8,7 +8,11 @@ pub fn runs(project: &AniProject) -> Vec<(usize, usize)> {
     let total = project.total_frames.max(1);
     let end = total.saturating_add(1);
     let mut boundaries = BTreeMap::<usize, i32>::from([(1, 0), (end, 0)]);
-    for layer in project.layers.iter().filter(|l| l.visible && !l.is_guide) {
+    for layer in project
+        .layers
+        .iter()
+        .filter(|l| l.visible && !l.is_guide && (!l.opacity.is_finite() || l.opacity > 0.))
+    {
         // A static last pose stops even if no other layer has a key there.
         let end = layer.end_frame().min(total).saturating_add(1);
         boundaries.entry(end).or_default();
@@ -50,6 +54,23 @@ pub fn runs(project: &AniProject) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transparent_animation_does_not_force_repainting_a_held_background() {
+        let mut p = AniProject {
+            total_frames: 20000,
+            ..Default::default()
+        };
+        p.layers[0].exposure_end = 20000;
+        let mut hidden = p.layers[0].clone();
+        hidden.opacity = 0.;
+        hidden.keyframes.entry(1).or_default().motion_tween = true;
+        hidden.keyframes.entry(19999).or_default();
+        p.layers.push(hidden);
+        assert_eq!(runs(&p), vec![(1, 20000)]);
+        p.layers[1].opacity = 0.5;
+        assert_eq!(runs(&p).len(), 19999);
+    }
+
     #[test]
     fn overlapping_animation_tracks_stop_at_their_own_boundaries() {
         let mut p = AniProject::default();

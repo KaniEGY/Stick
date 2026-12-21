@@ -9,7 +9,7 @@ pub struct RoomView {
     pub avatars:std::collections::HashMap<u64,egui::TextureHandle>,
     hide_avatar:bool,
     invite_only:bool,
-    cover:String,
+    pub(crate) cover:String,
     covers:std::collections::HashMap<String,egui::TextureHandle>,
     query:String,
     selected:String,
@@ -238,16 +238,8 @@ impl StickApp {
     }
 
     pub(crate) fn publish_avatar(&self){
-        use base64::Engine;
         let Some(session)=&self.online_session else{return};
-        let mut data=String::new();
-        if !self.room_view.hide_avatar {
-            if let Some(image)=self.user_profile.avatar_path.as_deref().and_then(crate::decode_bounded_avatar){
-                let n=collab::AVATAR_SIZE as u32;
-                let pixels=image.resize_to_fill(n,n,image::imageops::FilterType::Triangle).to_rgba8();
-                data=base64::engine::general_purpose::STANDARD.encode(pixels.as_raw());
-            }
-        }
+        let data=if self.room_view.hide_avatar {String::new()}else{self.pictures.thumb.clone()};
         session.share_avatar(data);
     }
 
@@ -269,6 +261,7 @@ impl StickApp {
     fn room_action(&mut self,creating:bool,visit:bool)->Result<(),String>{
         let (name,level)=self.room_artist();
         let lang=self.config.lang;
+        if self.pictures.busy() || self.departure.busy(){return Err(tr(lang,"Please wait a moment.","استنى لحظة لحد ما نخلّص."));}
         let pass=if visit {String::new()}else{self.online_password.clone()};
         if creating {
             let title=self.online_room_name.trim().to_owned();
@@ -382,18 +375,13 @@ impl StickApp {
             paragraph(ui,lang,"Room name","اسم الغرفة",SKY);
             ui.add(egui::TextEdit::singleline(&mut self.online_room_name).char_limit(48).desired_width(f32::INFINITY));
             ui.horizontal(|ui|{
-                use base64::Engine;
                 self.room_view.thumbnail(ui,&self.room_view.cover.clone());
-                if ui.button(label("Room picture","صورة الغرفة")).clicked(){
-                    if let Some(path)=rfd::FileDialog::new().add_filter("Image",&["png","webp","jpg","jpeg"]).pick_file(){
-                        if let Some(img)=path.to_str().and_then(crate::decode_bounded_avatar){
-                            let n=collab::AVATAR_SIZE as u32;
-                            let bytes=img.resize_to_fill(n,n,image::imageops::FilterType::Triangle).to_rgba8();
-                            self.room_view.cover=base64::engine::general_purpose::STANDARD.encode(bytes.as_raw());
-                        }else{self.online_message=label("Invalid image","الصورة غير صالحة");}
+                if self.pictures.busy(){ui.spinner();}else{
+                    if ui.button(label("Room picture","صورة الغرفة")).clicked(){
+                        self.choose_picture(ui.ctx(),crate::portrait::Kind::Cover);
                     }
+                    if !self.room_view.cover.is_empty() && ui.button(label("Remove","إزالة")).clicked(){self.room_view.cover.clear();}
                 }
-                if !self.room_view.cover.is_empty() && ui.button(label("Remove","إزالة")).clicked(){self.room_view.cover.clear();}
             });
             if self.online_internet{
                 ui.horizontal_wrapped(|ui|{
@@ -604,6 +592,35 @@ mod tests{
         view.accept_search(Some(scan()));
         view.accept_search(Some(crate::room_directory::Search{rooms:vec![],responding:2,total:2}));
         assert!(view.public.is_empty() && !view.partial && !view.directory_failed);
+    }
+    #[test]
+    fn replacing_a_live_avatar_does_not_leave_a_dangling_texture_or_modify_the_project(){
+        use base64::Engine;
+        let ctx=egui::Context::default();
+        let mut app=StickApp::new(&ctx);
+        let doc=app.project.clone();
+        let mut live=std::collections::HashSet::new();
+        for index in 0..60{
+            let photo=if index%3==2 {String::new()}else{
+                base64::engine::general_purpose::STANDARD.encode([index;collab::AVATAR_SIZE*collab::AVATAR_SIZE*4])
+            };
+            let p=Participant{id:7,name:"فنان".into(),level:1,color:[50,90,180],can_draw:true,can_reorder:true,avatar:photo};
+            let frame=ctx.run(Default::default(),|ctx|{
+                app.room_roster(ctx,vec![p.clone()]);
+                egui::CentralPanel::default().show(ctx,|ui|avatar(ui,&p,&app.room_view.avatars));
+            });
+            for (id,_) in frame.textures_delta.set{live.insert(id);}
+            for primitive in ctx.tessellate(frame.shapes,frame.pixels_per_point){
+                if let egui::epaint::Primitive::Mesh(mesh)=primitive.primitive{
+                    assert!(live.contains(&mesh.texture_id));
+                }
+            }
+            for id in frame.textures_delta.free{live.remove(&id);}
+            assert!(live.len()<=2);
+            assert_eq!(app.room_view.avatars.len(),usize::from(index%3!=2));
+        }
+        assert_eq!(app.project,doc);
+        assert!(!app.allow_close);
     }
     #[test]
     fn forms_render_in_both_languages(){

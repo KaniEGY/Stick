@@ -250,6 +250,7 @@ impl StickApp {
                     ui.separator();
                     if self.config.vip() {
                         ui.label(tr(lang, "Gold style enabled", "الواجهة الدهبية مفعّلة"));
+                        ui.label(tr(lang,"Open People & voice inside the room and request admin access from the host.","جوه الغرفة افتح الأعضاء والصوت واطلب صلاحيات الأدمن من المضيف."));
                         if ui
                             .button(tr(lang, "Turn off VIP", "إلغاء وضع VIP"))
                             .clicked()

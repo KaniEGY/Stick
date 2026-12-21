@@ -8,6 +8,8 @@ use egui::{Context, Ui};
 #[derive(Default)]
 pub(crate) struct Tools {
     pub offline: bool,
+    requests: std::collections::VecDeque<u64>,
+    sent: Option<std::time::Instant>,
     block: Option<(u64, String)>,
     reason: String,
     amount: u32,
@@ -16,12 +18,35 @@ pub(crate) struct Tools {
     error: String,
 }
 impl Tools {
+    pub fn request(&mut self, id: u64) {
+        if id != 0 && self.requests.len() < 64 && !self.requests.contains(&id) {
+            self.requests.push_back(id);
+        }
+    }
+    pub fn decision(&mut self, lang: AppLang, yes: bool) {
+        self.sent = None;
+        self.error.clear();
+        self.notice = Some(if yes {
+            tr(
+                lang,
+                "You can now moderate this room from People & voice.",
+                "بقيت أدمن الغرفة. افتح الأعضاء والصوت للتحكم في الأعضاء.",
+            )
+        } else {
+            tr(
+                lang,
+                "The host declined or revoked room access.",
+                "المضيف رفض الطلب أو سحب صلاحيات الإشراف.",
+            )
+        });
+    }
     pub fn button(
         &mut self,
         ui: &mut Ui,
         lang: AppLang,
         s: &OnlineSession,
         people: &[Participant],
+        vip: bool,
     ) {
         let t = |en: &str, ar: &str| tr(lang, en, ar);
         let id = s.member_id();
@@ -73,6 +98,30 @@ impl Tools {
                     "Everyone in the room can hear an open mic. Use headphones.",
                     "كل الموجودين يقدروا يسمعوا المايك المفتوح. يفضّل تستخدم سماعات.",
                 ));
+                if admin {
+                    ui.colored_label(
+                        studio_ui::MINT,
+                        t("Room admin • active", "أدمن الغرفة • الصلاحيات مفعّلة"),
+                    );
+                } else if !s.is_host && vip {
+                    let pending = self.sent.is_some_and(|when| when.elapsed().as_secs() < 30);
+                    if pending {
+                        ui.label(t("Waiting for the host…", "مستني موافقة المضيف…"));
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_secs(1));
+                    } else if ui
+                        .button(t("Request room admin access", "طلب صلاحيات الأدمن"))
+                        .clicked()
+                    {
+                        match s.request_moderator() {
+                            Ok(()) => {
+                                self.sent = Some(std::time::Instant::now());
+                                self.error.clear();
+                            }
+                            Err(e) => self.error = e,
+                        }
+                    }
+                }
                 if !self.error.is_empty() {
                     ui.colored_label(studio_ui::ROSE, &self.error);
                 }
@@ -135,6 +184,16 @@ impl Tools {
                                         .clicked()
                                     {
                                         action = Some((who, Action::Draw(!p.can_draw)));
+                                    }
+                                    if ui
+                                        .small_button(if p.can_reorder {
+                                            t("Lock layer order", "منع ترتيب الليرات")
+                                        } else {
+                                            t("Allow layer order", "سماح بترتيب الليرات")
+                                        })
+                                        .clicked()
+                                    {
+                                        action = Some((who, Action::Reorder(!p.can_reorder)));
                                     }
                                     if ui.small_button(t("Kick", "طرد")).clicked() {
                                         action = Some((who, Action::Kick));
@@ -266,6 +325,32 @@ impl StickApp {
         let Some(s) = &self.online_session else {
             return;
         };
+        if s.is_host {
+            self.room_tools.requests.retain(|&id| {
+                !s.rules.moderators.contains(&id)
+                    && self.online_participants.iter().any(|p| p.id == id)
+            });
+            if let Some(&id) = self.room_tools.requests.front() {
+                if let Some(p) = self.online_participants.iter().find(|p| p.id == id) {
+                    let mut choice = None;
+                    egui::Window::new(t("Admin request","طلب صلاحيات الأدمن")).id("room_role".into()).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER,[0.,0.]).show(ctx,|ui|{
+                        ui.set_width(350.);
+                        ui.strong(format!("#{}  {}",id,fix_ar(&p.name)));
+                        ui.label(t("Allow this person to mute anyone, restrict drawing or layer order and remove or block members in this room?","تسمح للعضو ده بكتم أي شخص ومنع الرسم وترتيب الليرات والطرد والحظر من الغرفة دي؟"));
+                        ui.horizontal(|ui|{
+                            if ui.button(t("Decline","رفض")).clicked(){choice=Some(false);}
+                            if ui.button(t("Grant access","تفعيل الصلاحيات")).clicked(){choice=Some(true);}
+                        });
+                    });
+                    if let Some(allow) = choice {
+                        self.room_tools.requests.pop_front();
+                        if let Err(e) = s.moderate(id, Action::Moderator(allow)) {
+                            self.room_tools.notice = Some(e);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(e) = s.audio_error() {
             self.room_tools.error = e.clone();
             self.status_message = e;

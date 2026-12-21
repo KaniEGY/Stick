@@ -138,7 +138,7 @@ pub fn host(running:Arc<AtomicBool>,link:Invite,standby:Option<Standby>,
         return tx.send(service).map_err(|_|"Guest endpoint unavailable".into());
     }
     let rt=runtime()?;
-    thread::Builder::new().name("Stick Internet room".into()).spawn(move ||{
+    thread::Builder::new().stack_size(8*1024*1024).name("Stick Internet room".into()).spawn(move ||{
         rt.block_on(async move {
             tokio::select! {
                 _=stopped(running)=>{},
@@ -170,7 +170,7 @@ pub fn dial(target:&str,running:Arc<AtomicBool>,standby:Standby)->Result<(TcpStr
     let (tx,rx)=std::sync::mpsc::channel();
     let (promote,promotion)=tokio::sync::oneshot::channel();
     *standby.0.lock().map_err(|_|"Internet session busy")?=Some(promote);
-    thread::Builder::new().name("Stick Internet guest".into()).spawn(move ||{
+    thread::Builder::new().stack_size(8*1024*1024).name("Stick Internet guest".into()).spawn(move ||{
         rt.block_on(async move {
             let result=tokio::select! {
                 _=stopped(running)=>return,

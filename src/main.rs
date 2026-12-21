@@ -44,7 +44,9 @@ mod profile;
 mod artist_card;
 mod project;
 mod room_ui;
+mod portrait;
 mod room_tools;
+mod room_lifecycle;
 mod room_directory;
 mod wiggle;
 mod desktop;
@@ -1332,20 +1334,6 @@ fn decode_bounded_avatar(path: &str) -> Option<image::DynamicImage> {
     }).ok().flatten()
 }
 
-fn load_artist_avatar(ctx: &egui::Context, path: Option<&str>) -> Option<egui::TextureHandle> {
-    let mut rgba = decode_bounded_avatar(path?)?.resize_to_fill(128, 128, image::imageops::FilterType::Triangle).to_rgba8();
-    for y in 0..128 {
-        for x in 0..128 {
-            let dx = x as f32 - 63.5;
-            let dy = y as f32 - 63.5;
-            if dx * dx + dy * dy > 63.0 * 63.0 {
-                rgba.get_pixel_mut(x, y).0[3] = 0;
-            }
-        }
-    }
-    let color_image = egui::ColorImage::from_rgba_unmultiplied([128, 128], rgba.as_raw());
-    Some(ctx.load_texture("stick_artist_avatar", color_image, egui::TextureOptions::LINEAR))
-}
 
 fn apply_interface_preset(config: &mut AppConfig, preset: u8) {
     config.ui_style_preset=if preset==7 {7} else {0};
@@ -1956,6 +1944,7 @@ struct StickApp {
     online_page: OnlinePage,
     online_internet: bool,
     room_view: room_ui::RoomView,
+    departure:room_lifecycle::Departure,
     extras: desktop::Extras,
     motion: wiggle::Motion,
     brush_library: brush_library::Library,
@@ -2163,6 +2152,7 @@ struct StickApp {
     config: AppConfig,
     user_profile: UserProfile,
     artist_avatar: Option<egui::TextureHandle>,
+    pictures: portrait::Pictures,
     installed_version: String,
     update_state: Arc<Mutex<UpdateState>>,
     rollback_state: Arc<Mutex<RollbackState>>,
@@ -2196,7 +2186,8 @@ impl StickApp {
         let mut proj = AniProject::default();
         proj.total_frames = 1;
         let profile = UserProfile::load();
-        let artist_avatar = load_artist_avatar(ctx, profile.avatar_path.as_deref());
+        let mut pictures=portrait::Pictures::default();
+        let artist_avatar = pictures.load(ctx, profile.avatar_path.as_deref());
         let default_install_path = std::env::var("LOCALAPPDATA").map(|p| format!("{}\\StickStudio", p)).unwrap_or_else(|_| "C:\\StickStudio".to_string());
         let initial_mode = if is_running_from_installed_dir() { WorkspaceMode::Launcher } else { WorkspaceMode::InstallerSetup };
 
@@ -2205,6 +2196,7 @@ impl StickApp {
             online_page: OnlinePage::ChooseMode,
             online_internet: true,
             room_view: Default::default(),
+            departure:Default::default(),
             extras: Default::default(),
             motion: Default::default(),
             brush_library: Default::default(),
@@ -2412,6 +2404,7 @@ impl StickApp {
             config: AppConfig::load(),
             user_profile: profile,
             artist_avatar,
+            pictures,
             installed_version: get_installed_version(),
             update_state: Arc::new(Mutex::new(UpdateState::Idle)),
             rollback_state: Arc::new(Mutex::new(RollbackState::Idle)),
@@ -2478,6 +2471,16 @@ impl StickApp {
         for event in events {
             match event {
                 OnlineEvent::Mode(mode)=>self.apply_mode(mode),
+                OnlineEvent::Photo{id,data}=>{
+                    let mut roster=self.online_participants.clone();
+                    if let Some(member)=roster.iter_mut().find(|m|m.id==id){
+                        member.avatar=data;
+                        self.room_roster(ctx,roster);
+                    }
+                }
+                OnlineEvent::ModeratorRequest(id)=>self.room_tools.request(id),
+                OnlineEvent::Decision(yes)=>self.room_tools.decision(self.config.lang,yes),
+                OnlineEvent::ControlError(e)=>self.room_tools.notice=Some(e),
                 OnlineEvent::Rules(rules)=>{
                     if let Some(s)=&mut self.online_session{
                         s.rules=rules;
@@ -2635,6 +2638,7 @@ impl StickApp {
                     let Some(old)=self.online_session.take() else {continue};
                     self.online_room_name=title.clone();
                     self.online_code_input=room_code.clone();
+                    self.room_tools=Default::default();
                     let next=old.continue_room(address,project.clone(),title,room_code,limit,*transfer,name,level);
                     old.close();
                     self.online_participants.clear();
@@ -2729,12 +2733,13 @@ impl StickApp {
         if self.cloud_job.is_some(){return;}
         let Some(account)=self.user_profile.cloud_account_id.clone() else{return};
         let client=self.config.cloud_google_client_id.clone();
-        let profile=cloud_sync::CloudProfile::from_user(&self.user_profile);
+        let user=self.user_profile.clone();
         let mut paths:Vec<PathBuf>=self.config.recent_projects.iter()
             .map(PathBuf::from).collect();
         if let Some(path)=&self.current_project_path {paths.push(path.clone());}
         paths.sort();paths.dedup();
         self.cloud_job=Some(cloud_sync::spawn_job(move||{
+            let profile=cloud_sync::CloudProfile::from_user(&user);
             cloud_sync::backup(&client,&account,profile,paths)
                 .map(cloud_sync::Event::BackedUp)
         }));
@@ -2749,8 +2754,9 @@ impl StickApp {
         if self.last_profile_cloud_sync_time > 0.0
             && now_time - self.last_profile_cloud_sync_time < 90.0 { return; }
         let client = self.config.cloud_google_client_id.clone();
-        let profile = cloud_sync::CloudProfile::from_user(&self.user_profile);
+        let user=self.user_profile.clone();
         self.cloud_job = Some(cloud_sync::spawn_job(move || {
+            let profile=cloud_sync::CloudProfile::from_user(&user);
             cloud_sync::backup_profile(&client, &account, profile)
                 .map(cloud_sync::Event::BackedUp)
         }));
@@ -2787,7 +2793,8 @@ impl StickApp {
                 }
                 cloud_sync::Event::RestoredProfile(profile)=>{
                     profile.apply(&mut self.user_profile);
-                    self.artist_avatar = load_artist_avatar(ctx, self.user_profile.avatar_path.as_deref());
+                    self.artist_avatar = self.pictures.load(ctx, self.user_profile.avatar_path.as_deref());
+                    self.publish_avatar();
                     self.cloud_message="Cloud profile restored. Artist name, avatar and progress have been updated.".into();
                 }
                 cloud_sync::Event::Error(err)=>self.cloud_message=err,
@@ -6299,6 +6306,7 @@ impl StickApp {
 
 impl eframe::App for StickApp {
     fn on_exit(&mut self){
+        let _=self.departure.finish();
         self.stop_playback();
         self.leave_online_session();
         self.export_progress.cancel.store(true,std::sync::atomic::Ordering::Release);
@@ -6311,10 +6319,12 @@ impl eframe::App for StickApp {
         let lang = self.config.lang;
         if self.workspace_mode!=WorkspaceMode::InstallerSetup { self.startup_check(ctx); }
         self.poll_online_events(ctx);
+        self.poll_departure(ctx);
         if self.workspace_mode != WorkspaceMode::AnimationStudio || !self.config.show_timeline_dock {
             self.extras.tags = None;
         }
         self.poll_cloud_job(ctx);
+        self.poll_pictures(ctx);
         let now_time = ctx.input(|i| i.time);
         self.maybe_sync_artist_profile(now_time);
         self.sync_pose_rig_layer();
@@ -7113,39 +7123,14 @@ impl eframe::App for StickApp {
                                     self.last_profile_cloud_sync_time = 0.0;
                                 }
                                 ui.horizontal(|ui| {
-                                    if ui.button(tr(lang, "Choose profile picture", "اختار صورة شخصية")).clicked() {
-                                        let recovery = if self.has_unsaved_changes {
-                                            persistence::atomic_save::write_recovery_snapshot(&self.project, "before_avatar_change").map(|_| ())
-                                        } else { Ok(()) };
-                                        if let Err(err) = recovery {
-                                            self.status_message = format!("Could not protect current project: {err}");
-                                        } else {
-                                        let formats = ["png", "jpg", "jpeg", "webp", "gif", "bmp",
-                                            "tiff", "tif", "tga", "ico", "pnm", "qoi", "dds", "hdr", "exr"];
-                                        if let Some(path) = rfd::FileDialog::new()
-                                            .add_filter("Supported images", &formats).pick_file() {
-                                            if let Some(path_string) = path.to_str() {
-                                                if let Some(avatar) = load_artist_avatar(ctx, Some(path_string)) {
-                                                    self.artist_avatar = Some(avatar);
-                                                    self.user_profile.avatar_path = Some(path_string.to_owned());
-                                                    self.user_profile.save();
-                                                    self.profile_sync_pending = true;
-                                                    self.last_profile_cloud_sync_time = 0.0;
-                                                } else {
-                                                    self.status_message = tr(lang, "Image is invalid or too large. Try a smaller image.",
-                                                        "تعذر فتح الصورة. جرّب PNG أو JPG أو WebP.");
-                                                }
-                                            }
+                                    if self.pictures.busy(){ui.spinner();}else{
+                                        if ui.button(tr(lang,"Choose profile picture","اختار صورة شخصية")).clicked(){
+                                            self.choose_picture(ctx,portrait::Kind::Profile);
                                         }
-                                    }
-                                    }
-                                    if self.artist_avatar.is_some()
-                                        && ui.small_button(tr(lang, "Remove", "إزالة")).clicked() {
-                                        self.artist_avatar = None;
-                                        self.user_profile.avatar_path = None;
-                                        self.user_profile.save();
-                                        self.profile_sync_pending = true;
-                                        self.last_profile_cloud_sync_time = 0.0;
+                                        if self.user_profile.avatar_path.is_some() && ui.small_button(tr(lang,"Remove","إزالة")).clicked(){
+                                            self.pictures.remove();
+                                            ctx.request_repaint();
+                                        }
                                     }
                                 });
                                 ui.add_space(12.0);
@@ -7709,6 +7694,12 @@ impl eframe::App for StickApp {
                     ui.output_mut(|out| out.copied_text = creator::SIGNATURE.to_owned());
                 }
                 ui.separator();
+                ui.collapsing(tr(lang,"Audio and image licenses","تراخيص الصوت والصور"),|ui|{
+                    egui::ScrollArea::vertical().max_height(210.).show(ui,|ui|{
+                        ui.set_max_width(340.);
+                        ui.small(include_str!("../NATIVE_LICENSES.txt"));
+                    });
+                });
                 if ui.button(tr(lang, "Close", "إغلاق")).clicked() { self.show_credits_dialog = false; }
             });
         }
@@ -7757,7 +7748,7 @@ impl eframe::App for StickApp {
                     ui.colored_label(egui::Color32::from_rgb(60, 210, 160), tr(lang, "ONLINE", "أونلاين"));
                     ui.label(format!("{}  •  {}", fix_ar(&title), self.online_members));
                     self.extras.chat.button(ui,lang);
-                    self.room_tools.button(ui,lang,session,&self.online_participants);
+                    self.room_tools.button(ui,lang,session,&self.online_participants,self.config.vip());
                     if !session.can_draw(){ui.colored_label(studio_ui::ROSE,tr(lang,"View only","مشاهدة فقط"));}
                     if host {
                         ui.colored_label(egui::Color32::from_rgb(245, 193, 82),
@@ -7941,13 +7932,7 @@ impl eframe::App for StickApp {
                 }
             }
             if leave {
-                self.leave_online_session();
-                self.online_participants.clear();
-                self.online_enabled = false;
-                self.online_discovery = None;
-                self.online_remote_info = None;
-                self.online_rooms.clear();
-                self.workspace_mode = WorkspaceMode::Launcher;
+                self.departure.request(ctx);
             }
         }
         if let Some((member_id, mut draft)) = self.pending_online_rename.clone() {
@@ -7995,15 +7980,11 @@ impl eframe::App for StickApp {
                     draw_home_icon(ui.painter(),home_rect,home_resp.hovered());
                     if home_resp.on_hover_text(tr(lang,"Home","القائمة الرئيسية")).clicked() {
                         if self.online_session.is_some() {
-                            self.leave_online_session();
-                            self.online_participants.clear();
-                            self.online_enabled=false;
-                            self.online_discovery=None;
-                            self.online_remote_info=None;
-                            self.online_rooms.clear();
+                            self.departure.request(ctx);
+                        }else{
+                            self.stop_playback();
+                            self.workspace_mode=WorkspaceMode::Launcher;
                         }
-                        if self.is_playing {self.is_playing=false;self.stop_audio_playback();}
-                        self.workspace_mode=WorkspaceMode::Launcher;
                     }
 
                     if self.pixel_selection.is_some() || !self.selected_stroke_indices.is_empty()
@@ -12181,6 +12162,7 @@ impl eframe::App for StickApp {
 }
 
 fn main() -> eframe::Result<()> {
+    room_lifecycle::install_diagnostics();
     // Stick already renders egui through WGPU. Prefer the high-performance
     // adapter (normally the discrete GPU) unless the user explicitly set a
     // WGPU_POWER_PREF override before launching.
