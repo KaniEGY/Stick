@@ -6,7 +6,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex, OnceLock,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::time::{sleep, timeout};
 
 const KIND: Kind = Kind::ApplicationSpecificData;
@@ -37,38 +37,118 @@ fn valid_event(event: &Event, now: u64) -> bool {
         && event.verify().is_ok()
 }
 
-fn listing(event: &Event, now: u64) -> Option<RoomListing> {
-    if !valid_event(event, now) {
-        return None;
-    }
+fn parse_validated(event: &Event) -> Option<RoomListing> {
     let room: RoomListing = serde_json::from_str(&event.content).ok()?;
     (room.displayable() && room.port == 0 && crate::internet::valid(&room.address, None))
         .then_some(room)
 }
+#[cfg(test)]
+fn listing(event: &Event, now: u64) -> Option<RoomListing> {
+    valid_event(event, now)
+        .then(|| parse_validated(event))
+        .flatten()
+}
 
-// A newer empty replacement withdraws only that publisher's listing.
-// Group by signing key before deduplicating endpoint addresses across relays.
-fn merge(events: Vec<Event>, now: u64) -> Vec<RoomListing> {
-    let mut newest = std::collections::HashMap::new();
+// Only signed, bounded rows reach the UI. Keep one revision per publisher,
+// including withdrawals so an older response cannot resurrect hidden rooms.
+struct Notice {
+    revision: u64,
+    expires: Instant,
+    seen: Instant,
+    room: Option<RoomListing>,
+}
+type Notices = std::collections::HashMap<PublicKey, Notice>;
+
+impl Notice {
+    fn order(&self) -> (u64, bool) {
+        (self.revision, self.room.is_none())
+    }
+}
+fn verified(events: Vec<Event>, now: u64, clock: Instant) -> Notices {
+    let mut rows = Notices::new();
     for event in events {
         if !valid_event(&event, now) {
             continue;
         }
-        let slot = newest.entry(event.pubkey).or_insert(event.clone());
-        if (event.created_at, event.content.is_empty()) > (slot.created_at, slot.content.is_empty())
+        let time = event.created_at.as_secs();
+        let room = parse_validated(&event);
+        if room.is_none() && !event.content.is_empty() {
+            continue;
+        }
+        let entry = Notice {
+            revision: time,
+            expires: clock + Duration::from_secs(time.saturating_add(TTL).saturating_sub(now)),
+            seen: clock,
+            room,
+        };
+        if rows
+            .get(&event.pubkey)
+            .is_none_or(|prior| entry.order() > prior.order())
         {
-            *slot = event;
+            rows.insert(event.pubkey, entry);
         }
     }
-    let mut addresses = std::collections::HashSet::new();
-    let mut rows: Vec<_> = newest
-        .values()
-        .filter_map(|e| listing(e, now))
-        .filter(|r| addresses.insert(r.address.clone()))
-        .collect();
-    rows.sort_by(|a, b| (&a.title, &a.room_code).cmp(&(&b.title, &b.room_code)));
-    rows.truncate(128);
     rows
+}
+
+#[derive(Default)]
+pub(crate) struct Cache(Notices);
+impl Cache {
+    pub fn accept(&mut self, result: Search, now: Instant) {
+        let partial = result.responding < result.total;
+        // A complete empty scan is authoritative. A partial response, even
+        // when nonempty, says nothing about other publishers.
+        self.0.retain(|key, old| {
+            old.expires > now && (old.room.is_none() || partial || result.rows.contains_key(key))
+        });
+        for (key, row) in result.rows {
+            if self
+                .0
+                .get(&key)
+                .is_none_or(|old| row.order() >= old.order())
+            {
+                self.0.insert(key, row);
+            }
+        }
+        self.expire(now);
+        if self.0.len() > 1024 {
+            let mut by_age: Vec<_> = self.0.iter().map(|(k, row)| (row.seen, *k)).collect();
+            by_age.sort_unstable();
+            for (_, key) in by_age.iter().take(self.0.len() - 1024) {
+                self.0.remove(key);
+            }
+        }
+    }
+    pub fn expire(&mut self, now: Instant) -> bool {
+        let before = self.0.len();
+        self.0.retain(|_, r| {
+            r.expires > now
+                && (r.room.is_none()
+                    || now.saturating_duration_since(r.seen) < Duration::from_secs(30))
+        });
+        self.0.len() != before
+    }
+    pub fn rooms(&self) -> Vec<RoomListing> {
+        let mut entries: Vec<_> = self
+            .0
+            .values()
+            .filter_map(|r| r.room.as_ref().map(|room| (r.revision, room)))
+            .collect();
+        entries.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
+        let mut addresses = std::collections::HashSet::new();
+        let mut rows: Vec<_> = entries
+            .into_iter()
+            .filter_map(|(_, room)| addresses.insert(room.address.as_str()).then_some(room))
+            .take(128)
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| (&a.title, &a.room_code).cmp(&(&b.title, &b.room_code)));
+        rows
+    }
+}
+#[cfg(test)]
+fn merge(events: Vec<Event>, now: u64) -> Vec<RoomListing> {
+    Cache(verified(events, now, Instant::now())).rooms()
 }
 
 // Use the original d index for v8 compatibility and t for relays that
@@ -129,11 +209,33 @@ async fn query(relay: Relay, now: u64) -> (bool, Vec<Event>) {
 }
 
 pub struct Search {
-    pub rooms: Vec<RoomListing>,
+    rows: Notices,
     pub responding: usize,
     pub total: usize,
 }
 
+#[cfg(test)]
+pub(crate) fn test_search(rooms: Vec<RoomListing>, responding: usize, clock: Instant) -> Search {
+    let rows = rooms
+        .into_iter()
+        .map(|room| {
+            (
+                Keys::generate().public_key(),
+                Notice {
+                    revision: 1,
+                    expires: clock + Duration::from_secs(TTL),
+                    seen: clock,
+                    room: Some(room),
+                },
+            )
+        })
+        .collect();
+    Search {
+        rows,
+        responding,
+        total: 2,
+    }
+}
 pub fn discover() -> Result<Search, String> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -155,12 +257,12 @@ pub fn discover() -> Result<Search, String> {
             }
         }
         c.shutdown().await;
-        let rooms = merge(events, Timestamp::now().as_secs());
-        if responding == 0 && rooms.is_empty() {
+        let rows = verified(events, Timestamp::now().as_secs(), Instant::now());
+        if responding == 0 && rows.is_empty() {
             return Err("Public directory unavailable".into());
         }
         Ok(Search {
-            rooms,
+            rows,
             responding,
             total: RELAYS.len(),
         })
@@ -339,6 +441,52 @@ mod tests {
         assert!(listing(&announcement(&room).sign_with_keys(&keys).unwrap(), now).is_none());
     }
 
+    #[test]
+    fn a_partial_scan_keeps_missing_hosts_briefly_and_respects_withdrawals() {
+        let a = Keys::generate();
+        let b = Keys::generate();
+        let first = announcement(&sample()).sign_with_keys(&a).unwrap();
+        let mut other = sample();
+        other.address = format!("iroh-0-{}", iroh::SecretKey::from_bytes(&[9; 32]).public());
+        other.title = "Other".into();
+        let second = announcement(&other).sign_with_keys(&b).unwrap();
+        let now = first.created_at.as_secs();
+        let hide = replacement(String::new())
+            .custom_created_at(Timestamp::from_secs(now + 4))
+            .sign_with_keys(&a)
+            .unwrap();
+        let clock = Instant::now();
+        let mut cache = Cache::default();
+        let at = |s| clock + Duration::from_secs(s);
+        let scan = |events, s| Search {
+            rows: verified(events, now + s, at(s)),
+            total: 3,
+            responding: 1,
+        };
+        cache.accept(scan(vec![first.clone()], 0), at(0));
+        cache.accept(scan(vec![second.clone()], 2), at(2));
+        assert_eq!(cache.rooms().len(), 2);
+        cache.accept(scan(vec![hide], 4), at(4));
+        assert_eq!(cache.rooms().len(), 1);
+        cache.accept(scan(vec![first], 5), at(5));
+        assert_eq!(cache.rooms()[0].title, "Other");
+        assert_eq!(cache.rooms().len(), 1);
+        cache.accept(scan(vec![], 25), at(25));
+        assert_eq!(cache.rooms().len(), 1);
+        cache.expire(at(32));
+        assert!(cache.rooms().is_empty());
+        cache.accept(scan(vec![second], 33), at(33));
+        assert_eq!(cache.rooms().len(), 1);
+        cache.accept(
+            Search {
+                rows: Notices::new(),
+                total: 3,
+                responding: 3,
+            },
+            at(34),
+        );
+        assert!(cache.rooms().is_empty());
+    }
     #[test]
     fn newest_per_host_including_withdrawals_takes_precedence() {
         let keys = Keys::generate();

@@ -892,7 +892,7 @@ pub struct ExportProgress {
 }
 impl ExportProgress {
     fn cancelled(&self)->bool{self.cancel.load(std::sync::atomic::Ordering::Acquire)}
-    fn render(&self,p:&AniProject,f:usize,transparent:bool,bg:[u8;4])->Pixmap{
+    pub(crate) fn render(&self,p:&AniProject,f:usize,transparent:bool,bg:[u8;4])->Pixmap{
         render_abortable(p,f,transparent,bg,|_,_|true,Some(self))
     }
     fn checkpoint(&self, frames: usize) -> Result<(), String> {
@@ -946,19 +946,20 @@ fn gif_delay_ms(frame: usize, fps: u32) -> u32 {
 }
 
 fn encode_gif(project: &AniProject, out_path: &Path, bg_rgba: [u8; 4],
-              progress: &ExportProgress) -> Result<(), String> {
+              progress: &ExportProgress,cut:&crate::director::Cut) -> Result<(), String> {
     let mut file = BufWriter::new(fs::File::create(out_path).map_err(|e| e.to_string())?);
     let w=u16::try_from(project.width).map_err(|_|"GIF width exceeds 65535")?;
     let h=u16::try_from(project.height).map_err(|_|"GIF height exceeds 65535")?;
     let mut encoder=gif::Encoder::new(&mut file,w,h,&[]).map_err(|e|e.to_string())?;
     encoder.set_repeat(gif::Repeat::Infinite).map_err(|e|e.to_string())?;
-    let runs=export_frame_runs(project);
+    let runs=cut.runs(project);
+    let source=cut.renderer(project,false,bg_rgba,progress);
     // Quantize and compress independent frames on the same bounded worker pool.
     // The writer only has to emit them in order, including long held poses.
     for batch in runs.chunks(export_batch_size(project)) {
         progress.checkpoint(batch[0].0-1)?;
         let ready: Result<Vec<_>,String>=batch.par_iter().map(|&(start,_)| {
-            let mut pix=progress.render(project,start,false,bg_rgba);
+            let mut pix=source.frame(start)?;
             if progress.cancelled(){return Err("Export cancelled / تم إلغاء التصدير".into())}
             let mut frame=gif::Frame::from_rgba_speed(w,h,pix.data_mut(),10);
             frame.make_lzw_pre_encoded();
@@ -984,6 +985,14 @@ pub fn export_video_multi_format(
     project: &AniProject, target: &Path, format: VideoExportFormat, bg_rgba: [u8; 4],
     progress: &ExportProgress,
 ) -> Result<(), String> {
+    export_cut(project,target,format,bg_rgba,progress,&crate::director::Cut::Plain)
+}
+
+pub(crate) fn export_cut(
+    project:&AniProject,target:&Path,format:VideoExportFormat,bg_rgba:[u8;4],
+    progress:&ExportProgress,cut:&crate::director::Cut
+)->Result<(),String>{
+    cut.validate(project,target,format,progress)?;
     crate::persistence::validate_project_bounds(project)?;
     if project.total_frames>crate::timeline_ops::MAX_TIMELINE_FRAMES {
         return Err("Timeline exceeds the export frame limit.".into());
@@ -994,16 +1003,16 @@ pub fn export_video_multi_format(
     staged_output(target,format.ext(),progress,|path|{
         progress.checkpoint(0)?;
         if format==VideoExportFormat::GifInstant {
-            encode_gif(project,path,bg_rgba,progress)?;
+            encode_gif(project,path,bg_rgba,progress,cut)?;
         } else {
-            let hardware=project.total_frames>=24 && matches!(format,VideoExportFormat::Mp4|VideoExportFormat::Mkv|VideoExportFormat::Mov)
+            let hardware=cut.length(project.total_frames)>=24 && matches!(format,VideoExportFormat::Mp4|VideoExportFormat::Mkv|VideoExportFormat::Mov)
                 && project.width>=160 && project.height>=128 && cfg!(windows);
-            if !hardware || encode_video(project,path,format,bg_rgba,progress,true).is_err(){
+            if !hardware || encode_video(project,path,format,bg_rgba,progress,true,cut).is_err(){
                 progress.checkpoint(0)?;
-                encode_video(project,path,format,bg_rgba,progress,false)?;
+                encode_video(project,path,format,bg_rgba,progress,false,cut)?;
             }
         }
-        progress.checkpoint(project.total_frames)
+        progress.checkpoint(cut.length(project.total_frames))
     })
 }
 
@@ -1019,7 +1028,7 @@ impl Drop for Encoder {
 }
 
 fn encode_video(project:&AniProject, output_path:&Path, format:VideoExportFormat,
-    bg_rgba:[u8;4], progress:&ExportProgress,hardware:bool) -> Result<(),String> {
+    bg_rgba:[u8;4], progress:&ExportProgress,hardware:bool,cut:&crate::director::Cut) -> Result<(),String> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
@@ -1035,7 +1044,7 @@ fn encode_video(project:&AniProject, output_path:&Path, format:VideoExportFormat
     cmd.args(["-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "rawvideo",
         "-pixel_format", "rgba", "-video_size", &size, "-framerate", &fps,
         "-i", "pipe:0"]);
-    crate::export_audio::configure(&mut cmd,&project.audio_tracks,project.total_frames,
+    crate::export_audio::configure(&mut cmd,&project.audio_tracks,cut.offset(),cut.length(project.total_frames),
         project.fps,format.ext())?;
     progress.checkpoint(0)?;
     // Make the RGB -> YUV matrix and output metadata agree. Keep 4:2:0
@@ -1098,27 +1107,30 @@ fn encode_video(project:&AniProject, output_path:&Path, format:VideoExportFormat
             Ok(())
         });
         let renderer=scope.spawn(move||{
-            let runs=export_frame_runs(project);
+            let runs=cut.runs(project);
+            let source=cut.renderer(project,transparent,bg_rgba,progress);
             for batch in runs.chunks(export_batch_size(project)){
                 if progress.cancelled(){break;}
                 let rendered:Vec<_>=batch.par_iter().map(|&(frame,repeats)|{
-                    (progress.render(project,frame,transparent,bg_rgba),frame,repeats)
+                    (source.frame(frame),frame,repeats)
                 }).collect();
-                for item in rendered{
-                    if progress.cancelled()||tx.send(item).is_err(){return;}
+                for (result,frame,n) in rendered{
+                    let pixmap=result?;
+                    if progress.cancelled()||tx.send((pixmap,frame,n)).is_err(){return Ok::<(),String>(());}
                 }
             }
+            Ok(())
         });
         let status=loop{
             if progress.cancelled(){let _=child.0.kill();}
             if let Some(s)=child.0.try_wait().map_err(|e|e.to_string())?{break s;}
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
-        renderer.join().map_err(|_|"Renderer failed")?;
+        renderer.join().map_err(|_|"Renderer failed")??;
         Ok((writer.join().map_err(|_|"Encoder pipe failed")?,status))
     })?;
     let stderr = stderr_reader.join().unwrap_or_default();
-    progress.checkpoint(project.total_frames)?;
+    progress.checkpoint(cut.length(project.total_frames))?;
     if !status.success() {
         let detail = String::from_utf8_lossy(&stderr);
         if !detail.trim().is_empty() {

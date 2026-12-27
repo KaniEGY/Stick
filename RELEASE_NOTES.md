@@ -1,4 +1,4 @@
-# Stick 5.0.0
+# Stick 5.1.0
 
 **Stick من صنع هادي** · **Created by Hady** · [ابلكاش انميشن على يوتيوب](https://www.youtube.com/@%D8%A7%D8%A8%D9%84%D9%83%D8%A7%D8%B4-%D8%A7%D9%86%D9%85%D9%8A%D8%B4%D9%86)
 
@@ -6,32 +6,32 @@
 
 ### إيه الجديد؟
 
-- من «القائمة» افتح «صورة مرجعية» بـ Ctrl+Shift+R. كبّر بالعجلة واسحب للتحريك واضغط لاختيار لون. الصورة بتفضل على جهازك ومش بتدخل التصدير أو الغرفة.
-- من ألوان الفرش تقدر تثبّت ١٢ لون، ترجع لآخر ٣٠ لون وتنسخ أو تكتب كود HEX بالشفافية. الصورة المرجعية بتقترح لحد ١٠ ألوان.
-- من مكتبة الفرش افتح «تلوين داخل الحدود» واختار اللير الحالي أو اللي تحته. التحديد بياخد حدود البكسلات الظاهرة في اللحظة دي. اضغط Ctrl+D لإلغائه.
-- في الأنيميشن اختار آخر رسمة في لير مفتوح بخلفية شفافة وافتح «مسار الحركة» من القائمة أو التايم لاين. ارسم المسار في المعاينة، اختار عدد الفريمات والتسارع، وفعّل علامات الكيهات والإنبتوين لو حابب. «إنشاء الفريمات» بيحرّك كل الرسمة على اللير ده بس. Ctrl+Z بيرجع الخطوة كلها.
-- من مكتبة الفرش اقفل «شكل ذكي» وفعّل «ثبّت القلم» للتحويل لشكل منتظم بعد وقفة قصيرة. حرّك القلم تاني لإلغاء التحويل قبل ما ترفع إيدك.
-- في الإعدادات اختار تلقائي أو الأداء أو الجودة لمعاينة الكانفا. جودة التصدير ثابتة. استخدم «تحديث البرنامج» على أجهزة الغرفة عشان الكل يلاقي الأدوات الجديدة.
+- من «الغرف الموجودة» اضغط النجمة جنب الغرفة، أو احفظ رابط صاحبك من «انضمام لغرفة». هتلاقي آخر ١٢ دعوة ثبّتها في «الدعوات المحفوظة». الروابط بتتحفظ على جهازك من غير الباسورد، وممكن تحتاج دعوة جديدة لو الهوست قفل الغرفة.
+- افتح استوديو التصدير بـ Ctrl+E. من «فيديو و GIF» فعّل «نطاق الفريمات» واختار أول وآخر فريم، أو استخدم نطاق التكرار الحالي. التصدير بيشمل الفريمين وبيقص صوت الفيديو على نفس التوقيت.
+- من «الكاميرا» في استوديو التصدير اختار فريم، كبّر واسحب المعاينة. اختار فريم تاني وعدّل الزوم أو موضع الكاميرا. الحركة بتتطبّق على الفيديو و GIF فقط. الكاميرا محلية للجلسة، واختيار «حفظ الإعداد» بيحفظ إعداد واحد على جهازك عشان تستخدمه تاني.
+- من «مراحل الرسم» راجع لحد آخر ١٠٠ خطوة تراجع متاحة أوفلاين بنفس مقاس الكانفا. اختار السرعة وصدّر فيديو MP4 أو GIF صامت. راجع الخطوات قبل المشاركة عشان ممكن تظهر فيها رسومات اتمسحت.
+- لتحريك الفم جهّز لير شفاف خاص بالفم فيه تلات رسمات بالترتيب، مقفول ونص مفتوح ومفتوح. استورد ملف كلام، اختار اللير، ومن القائمة اختار «تحريك الفم بالصوت». اضبط الحساسية واضغط «إنشاء لير الفم». الأداة بتستخدم شدة الصوت وبتنشئ مفاتيح قابلة للتعديل أوفلاين. بتخفي اللير الأصلي وتقدر ترجّعه بـ Ctrl+Z.
+- لو بتحدّث من نسخة أقدم، جرّب «النسخ والاسترجاع» من المشروع، والصورة المرجعية بـ Ctrl+Shift+R، و«تلوين داخل الحدود» من الفرش، و«مسار الحركة» في الأنيميشن. اختار «تحديث البرنامج» على باقي أجهزة الغرفة.
 
 ### المشاكل اللي اتصلحت
 
-- جلد البصل بقى بيتخطّى الفريمات الثابتة المتكررة، والتلوين الشفاف للصور المدمجة بيحترم لون المعاينة. البرنامج بيحرّر صور المعاينة القديمة من ذاكرة العرض.
-- التعرف على الأشكال بقى يقبل الخطوط الأفقية والرأسية المستقيمة تمامًا. Tab بيرجّع نفس الشريطين اللي كانوا ظاهرين قبل الإخفاء.
-- مسار الحركة بيحمي المفاتيح والعلامات الموجودة وبيفحص صلاحية اللير تاني قبل التنفيذ. ملفات المشاريع والغرف متوافقة مع 4.9.
+- لو بعض خوادم الدليل ما ردّتش، باقي الردود مش هتمسح غرفة ظهرت مؤخرًا لمدة أقصاها ٣٠ ثانية من آخر ظهور، مع احترام انتهاء الإعلان أو وصول إشعار الإخفاء. البحث الكامل بيمسح النتائج القديمة.
+- استيراد الصوت بقى في الخلفية مع إمكانية الإلغاء. الموجة بتتقرأ لحد نهاية الصوت أو حد التايم لاين حسب تردد التسجيل وعدد القنوات. الملفات القديمة تقدر تحلّل أصلها لتحريك الفم.
+- التصدير بيحافظ على حركة الكاميرا فوق الفريمات الثابتة. تصدير مراحل الرسم بيحمي ملفات الصوت والصور اللي اتشالت من المشروع ولسه موجودة في الخطوات المختارة.
 
 ## English (US)
 
 ### What's new
 
-- Open Reference board from the menu or press Ctrl+Shift+R. Scroll to zoom, drag to pan, mirror the image and click to sample. The reference stays on this device and out of exports and rooms.
-- Pin 12 colors, revisit the last 30 and copy or enter HEX colors including alpha. A reference suggests up to 10 swatches.
-- Open Paint inside in the brush library. Capture visible pixels from this layer or the one below as a one-time selection. Release it with Ctrl+D.
-- In Animation, select the final drawing on an editable layer with a transparent background. Open Motion path from the menu or timeline. Trace a path in the preview, adjust timing and easing, and optionally mark keys and in-betweens. Create frames moves the whole drawing on just this layer. Undo together with Ctrl+Z.
-- Turn off Smart Shape and enable Hold to snap in the brush library. Pause briefly to preview a regular shape. Resume moving before release to cancel.
-- Choose Auto, Performance or Quality for canvas previews in Settings. Export quality stays the same. Use Check for updates on each room computer for the new tools.
+- Use the star in Available rooms or beside an invitation. Join room → Saved invitations keeps up to 12 links on this device without passwords. If a host closes the room, ask for a fresh link.
+- Press Ctrl+E and select Frame range under Video & GIF. Choose inclusive start and end frames or use the current loop. Video audio follows the same edit.
+- In Camera, select a frame, zoom and drag the preview, then change the view at another frame. Choose easing and export video or GIF. The camera stays local to the session. Save preset stores one reusable camera setup on this device.
+- In Time-lapse, review up to 100 retained offline undo steps with the same canvas size. Set the speed and export a silent MP4 or GIF. Check older steps for deleted artwork before sharing.
+- Use a transparent mouth layer with three drawings in order, closed, half open and open. Import a voice clip, select that layer and choose Mouth from voice. Adjust sensitivity and create editable keys offline from audio volume. The original is hidden. Ctrl+Z restores it.
+- Updating from an older build? Try Project → Versions & recovery, Ctrl+Shift+R for references, Paint inside in Brushes and Motion path in Animation. Use Check for updates on each room computer.
 
 ### Bugs fixed
 
-- Onion skin skips duplicate holds and tints embedded raster artwork. Old preview textures leave GPU memory after use.
-- Shape recognition handles perfectly horizontal and vertical lines. Tab restores the previous combination of visible side panels.
-- Motion paths protect existing keys and markers and recheck layer permissions on apply. Projects and rooms remain compatible with 4.9.
+- Partial directory responses keep recently seen rooms for up to 30 seconds, respecting expiry and explicit withdrawals. Complete scans clear absent listings.
+- Audio import now runs in the background with cancellation. It reads the waveform up to the file or timeline limit using the recording's actual sample rate and channel count. Older projects can analyze an existing source file for mouth poses.
+- Camera changes render on held drawings. A time-lapse cannot overwrite images or audio referenced by the selected earlier steps, even after they were removed from the project.

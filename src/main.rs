@@ -25,6 +25,8 @@ mod workspace;
 mod versions;
 mod paint_studio;
 mod motion_path;
+mod director;
+mod voice_pose;
 mod export_audio;
 mod exporter;
 mod persistence;
@@ -49,6 +51,7 @@ mod profile;
 mod artist_card;
 mod project;
 mod room_ui;
+mod room_pins;
 mod portrait;
 mod room_tools;
 mod room_lifecycle;
@@ -101,7 +104,7 @@ use exporter::{ImageExportFormat, VideoExportFormat};
 use profile::UserProfile;
 use collab::{OnlineMode, OnlineEvent, OnlineSession, RoomListing, Participant};
 use project::{
-    AniProject, AudioSyncMode, AudioTrack, FrameData, FrameMarkerKind, KritaBrushPreset, Layer, LayerEffectPreset, MediaItem, MediaType,
+    AniProject, AudioSyncMode, FrameData, FrameMarkerKind, KritaBrushPreset, Layer, LayerEffectPreset, MediaItem, MediaType,
     BrushTipShape, Stroke, StrokePoint, Symbol, SymbolInstance, TextItem, TweenMode,
 };
 // Game UI sounds are generated as samples without shipping external audio assets.
@@ -440,25 +443,6 @@ fn queue_sfx(sfx:SfxType, option:SoundOption) {
     });
     let _=worker.tx.try_send((sfx,option));
 }
-fn extract_audio_waveform(path: &str, max_bars: usize) -> Vec<f32> {
-    if let Ok(file) = File::open(path) {
-        if let Ok(decoder) = Decoder::new(BufReader::new(file)) {
-            let samples: Vec<i16> = decoder.take(44100 * 60).collect();
-            if samples.is_empty() {
-                return vec![0.3; 32];
-            }
-            let chunk_size = (samples.len() / max_bars.max(1)).max(1);
-            let mut peaks = Vec::with_capacity(max_bars);
-            for chunk in samples.chunks(chunk_size) {
-                let max_val = chunk.iter().map(|&s| (s as i32).abs()).max().unwrap_or(0) as f32;
-                peaks.push((max_val / 32768.0).clamp(0.08, 1.0));
-            }
-            return peaks;
-        }
-    }
-    vec![0.35; 32]
-}
-
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
 enum AppLang {
     English,
@@ -788,7 +772,11 @@ struct AppConfig {
     #[serde(default)]
     recent_projects: Vec<String>,
     #[serde(default)]
+    room_pins:room_pins::Pins,
+    #[serde(default)]
     paint: paint_studio::Choices,
+    #[serde(default)]
+    camera_preset:director::Track,
     #[serde(default = "default_true_val")]
     sound_effects_enabled: bool,
     #[serde(default)]
@@ -1064,7 +1052,9 @@ impl Default for AppConfig {
             vip_build: String::new(),
             last_seen_patch_version: String::new(),
             recent_projects: Vec::new(),
+            room_pins:Default::default(),
             paint:Default::default(),
+            camera_preset:Default::default(),
             sound_effects_enabled: true,
             sound_options: HashMap::new(),
             artist_project_intro_enabled: true,
@@ -1228,6 +1218,7 @@ impl AppConfig {
         // A settings profile is meant to share workspace/tool preferences,
         // never local account identity or recent private file paths.
         copy.recent_projects.clear();
+        copy.room_pins=Default::default();
         copy.paint.recent.clear();
         copy.last_seen_patch_version.clear();
         copy.vip_build.clear();
@@ -1246,6 +1237,7 @@ impl AppConfig {
         imported.cloud_email = local.cloud_email.clone();
         imported.cloud_auto_backup = local.cloud_auto_backup;
         imported.recent_projects = local.recent_projects.clone();
+        imported.room_pins=local.room_pins.clone();
         imported.paint.recent=local.paint.recent.clone();
         imported.vip_build=local.vip_build.clone();
         imported.last_seen_patch_version = local.last_seen_patch_version.clone();
@@ -1846,7 +1838,9 @@ fn draw_stick_timeline_cell(painter: &egui::Painter, rect: egui::Rect, is_keyfra
 }
 
 struct HistorySnapshot {
-    project: AniProject,
+    // Replays share immutable history. Online edits use copy-on-write, and
+    // ordinary undo still moves an unshared project without another clone.
+    project: Arc<AniProject>,
     timeline_length: usize,
     current_frame: usize,
     active_layer_idx: usize,
@@ -1967,6 +1961,8 @@ struct StickApp {
     extras: desktop::Extras,
     paint:paint_studio::Studio,
     path_editor: Option<motion_path::Editor>,
+    director:director::Studio,
+    dialogue:voice_pose::Assistant,
     motion: wiggle::Motion,
     brush_library: brush_library::Library,
     online_enabled: bool,
@@ -2223,6 +2219,8 @@ impl StickApp {
             extras: Default::default(),
             paint: Default::default(),
             path_editor: None,
+            director:Default::default(),
+            dialogue:Default::default(),
             motion: Default::default(),
             brush_library: Default::default(),
             online_enabled: false,
@@ -2565,7 +2563,7 @@ impl StickApp {
                         self.has_unsaved_changes = true;
                         for stack in [&mut self.undo_stack,&mut self.redo_stack] {
                             stack.retain_mut(|snapshot| {
-                                let ok=collab::apply_strokes(&mut snapshot.project,layer,frame,strokes.clone());
+                                let ok=collab::apply_strokes(Arc::make_mut(&mut snapshot.project),layer,frame,strokes.clone());
                                 snapshot.timeline_length=snapshot.project.total_frames;
                                 ok
                             });
@@ -2888,10 +2886,14 @@ impl StickApp {
     }
 
     fn start_export(&mut self, output_path: PathBuf, ctx: egui::Context,job:exporter::Job) {
+        let cut=if matches!(job,exporter::Job::Video(_)) {self.director.video_cut(self.timeline_length)}else{director::Cut::Plain};
+        self.export_cut(output_path,ctx,job,cut);
+    }
+
+    fn export_cut(&mut self,output_path:PathBuf,ctx:egui::Context,job:exporter::Job,cut:director::Cut){
         if self.export_running(){return;}
         self.show_export_studio=false;
-        let mut proj_clone = self.project.clone();
-        proj_clone.total_frames=self.timeline_length.max(1);
+        let mut proj_clone = cut.output_project(&self.project,self.timeline_length);
         let include_audio=self.export_audio_enabled;
         self.stop_playback();
         self.export_progress=Default::default();
@@ -2901,14 +2903,16 @@ impl StickApp {
         let sfx_ok = self.config.sound_effects_enabled;
         let export_sound = self.config.sound_options.get(&sfx_key(SfxType::ExportSuccess)).cloned().unwrap_or_default();
         let state_arc = Arc::clone(&self.export_task_state);
-        *state_arc.lock().unwrap_or_else(|e|e.into_inner())=ExportTaskState::Running(job.units(&proj_clone));
+        *state_arc.lock().unwrap_or_else(|e|e.into_inner())=ExportTaskState::Running(cut.length(job.units(&proj_clone)));
 
         let result=std::thread::Builder::new().name("Stick export".into()).spawn(move || {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // Check all imported sources even if audio is disabled for this job.
                 job.check_target(&proj_clone, &output_path, &progress)?;
                 if !include_audio {proj_clone.audio_tracks.clear();}
-                job.run_checked(&proj_clone,&output_path,&progress)
+                if let exporter::Job::Video(format)=job {
+                    exporter::export_cut(&proj_clone,&output_path,format,proj_clone.background_color,&progress,&cut)
+                }else{job.run_checked(&proj_clone,&output_path,&progress)}
             })).unwrap_or_else(|_|Err("The encoder stopped. The previous export was preserved.\nالتصدير اتوقف. الملف القديم محفوظ.".into()));
             let mut st = state_arc.lock().unwrap_or_else(|poison| poison.into_inner());
             match res {
@@ -3046,7 +3050,7 @@ impl StickApp {
 
     fn take_snapshot(&self) -> HistorySnapshot {
         HistorySnapshot {
-            project: self.project.clone(),
+            project: Arc::new(self.project.clone()),
             timeline_length: self.timeline_length,
             current_frame: self.current_frame,
             active_layer_idx: self.active_layer_idx,
@@ -3059,7 +3063,7 @@ impl StickApp {
         if let Some(s)=&self.online_session{
             if owned_layers::protected(&self.project){
                 let key=snap.project.layers.get(snap.active_layer_idx).map(|l|l.room_key);
-                owned_layers::personal(&self.project,&mut snap.project,s.member_id(),s.can_reorder());
+                owned_layers::personal(&self.project,Arc::make_mut(&mut snap.project),s.member_id(),s.can_reorder());
                 snap.active_layer_idx=snap.project.layers.iter().position(|l|Some(l.room_key)==key).unwrap_or(0);
                 snap.timeline_length=snap.project.total_frames;
             }
@@ -3071,7 +3075,7 @@ impl StickApp {
         self.timeline_cel_drag=None;
         self.timeline_scrub_active=false;
         self.reset_edit_targets();
-        self.project = snap.project;
+        self.project = Arc::unwrap_or_clone(snap.project);
         self.canvas_width_edit = self.project.width;
         self.canvas_height_edit = self.project.height;
         self.timeline_length = snap.timeline_length.max(1);
@@ -3259,7 +3263,7 @@ impl StickApp {
 
     fn undo(&mut self) {
         if self.cancel_live_ink() || self.view_only() { return; }
-        while self.undo_stack.last().is_some_and(|entry|entry.project==self.project && entry.timeline_length==self.timeline_length) {
+        while self.undo_stack.last().is_some_and(|entry|*entry.project==self.project && entry.timeline_length==self.timeline_length) {
             self.undo_stack.pop();
         }
         if let Some(prev) = self.undo_stack.pop() {
@@ -3272,7 +3276,7 @@ impl StickApp {
 
     fn redo(&mut self) {
         if self.view_only() { return; }
-        while self.redo_stack.last().is_some_and(|entry|entry.project==self.project && entry.timeline_length==self.timeline_length) {
+        while self.redo_stack.last().is_some_and(|entry|*entry.project==self.project && entry.timeline_length==self.timeline_length) {
             self.redo_stack.pop();
         }
         if let Some(next) = self.redo_stack.pop() {
@@ -4661,7 +4665,7 @@ impl StickApp {
                 Ok(removed)=>removed,
                 Err(reason)=>{self.status_message=reason.into();return false;}
             };
-            if snapshot.project==self.project {
+            if *snapshot.project==self.project {
                 self.status_message=tr(self.config.lang,"No more frames to remove here.","مفيش فريمات تانية تتحذف هنا.");
                 return false;
             }
@@ -5085,6 +5089,8 @@ impl StickApp {
     fn replace_document(&mut self, project: AniProject) {
         self.versions.last=None;
         self.path_editor=None;
+        self.director=Default::default();
+        self.dialogue=Default::default();
         self.paint.hold=Default::default();
         self.extras.smudge.cancel();
         self.extras.clip=None;self.clipboard_frame=None;self.extras.straight=false;
@@ -5286,37 +5292,6 @@ impl StickApp {
                 self.has_unsaved_changes = true;
                 self.play_sfx(SfxType::NewFrame);
             }
-        }
-    }
-
-    fn import_audio_dialog(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Audio", &["mp3", "wav", "wave", "ogg", "flac"])
-            .add_filter("WAV", &["wav", "wave"])
-            .pick_file() {
-            let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-            let p_str = path.to_string_lossy().to_string();
-            let duration = File::open(&path).ok()
-                .and_then(|file| Decoder::new(BufReader::new(file)).ok())
-                .and_then(|decoder| decoder.total_duration());
-            let peaks = extract_audio_waveform(&p_str, 120);
-            self.save_undo_state();
-            let frames = duration.map(|d| (d.as_secs_f64()*self.project.fps.max(1) as f64)
-                .ceil() as usize).unwrap_or(120).max(1);
-            let end_frame = self.current_frame.saturating_add(frames - 1)
-                .min(timeline_ops::MAX_TIMELINE_FRAMES);
-            self.timeline_length = self.timeline_length.max(end_frame);
-            self.project.total_frames=self.timeline_length;
-            self.project.audio_tracks.push(AudioTrack {
-                name, file_path: p_str, start_frame: self.current_frame,
-                end_frame, sync_mode: AudioSyncMode::Stream,
-                waveform_peaks: peaks, gain: 1.0, muted: false });
-            self.selected_audio_idx = Some(self.project.audio_tracks.len() - 1);
-            self.selected_media_idx = None;
-            self.right_panel_tab = 2;
-            self.config.show_right_dock = true;
-            self.has_unsaved_changes = true;
-            self.play_sfx(SfxType::NewFrame);
         }
     }
 
@@ -6376,7 +6351,8 @@ impl StickApp {
 
 impl eframe::App for StickApp {
     fn on_exit(&mut self){
-        self.config.save();
+        if self.config.paint.recent_changed {self.config.save();}
+        self.dialogue=Default::default();
         self.pen_input=Default::default();
         texture_brush::gpu::begin(None,false);
         let _=self.departure.finish();
@@ -6394,6 +6370,7 @@ impl eframe::App for StickApp {
         texture_brush::gpu::begin(_frame.wgpu_render_state(),self.config.gpu_brushes);
         if self.workspace_mode!=WorkspaceMode::InstallerSetup { self.startup_check(ctx); }
         self.poll_online_events(ctx);
+        self.poll_dialogue(ctx,lang);
         self.poll_departure(ctx);
         if self.workspace_mode != WorkspaceMode::AnimationStudio || !self.config.show_timeline_dock {
             self.extras.tags = None;
@@ -6744,7 +6721,7 @@ impl eframe::App for StickApp {
         if !self.config.show_top_bar && (!self.config.show_right_dock || self.active_tool_ui!=ActiveToolUI::Brush || self.right_panel_tab!=0){
             self.extras.picker_open=false;
         }
-        let any_modal_open = self.path_editor.is_some() || self.extras.picker_open || self.show_symbol_dialog || self.show_text_dialog || self.show_export_studio
+        let any_modal_open = self.dialogue.open || self.path_editor.is_some() || self.extras.picker_open || self.show_symbol_dialog || self.show_text_dialog || self.show_export_studio
             || self.show_command_palette || self.show_exit_dialog || self.show_update_dialog
             || self.show_settings_dialog || self.show_credits_dialog
             || self.show_support_dialog || self.show_online_guide
@@ -6916,12 +6893,14 @@ impl eframe::App for StickApp {
         }
 
         if self.show_export_studio {
-            egui::Window::new(tr(lang, "Stick Export Studio", "استوديو التصدير الاحترافي")).collapsible(false).resizable(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.horizontal(|ui| {
+            egui::Window::new(tr(lang, "Stick Export Studio", "استوديو التصدير الاحترافي")).collapsible(false).resizable(false).vscroll(true).default_width(510.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut self.export_studio_tab, 0, tr(lang, "🎬 Video & GIF", "🎬 فيديو و GIF"));
                     ui.selectable_value(&mut self.export_studio_tab, 1, tr(lang, "🖼 Images", "🖼 صور"));
                     ui.selectable_value(&mut self.export_studio_tab, 2, tr(lang, "🎮 Sprite Sheet", "🎮 ألعاب"));
                     ui.selectable_value(&mut self.export_studio_tab, 3, tr(lang, "🌐 Lottie Web", "🌐 ويب Lottie"));
+                    ui.selectable_value(&mut self.export_studio_tab,4,tr(lang,"Camera","الكاميرا"));
+                    ui.selectable_value(&mut self.export_studio_tab,5,tr(lang,"Time-lapse","مراحل الرسم"));
                 });
                 ui.separator();
                 if self.export_studio_tab<=1 && exporter::motion_visible(&self.project,self.current_frame) {
@@ -6942,11 +6921,16 @@ impl eframe::App for StickApp {
                         });
                     });
                 }
-                        if self.export_studio_tab == 0 {
+                        if self.export_studio_tab==4 {
+                            self.camera_controls(ui,lang);
+                        } else if self.export_studio_tab==5 {
+                            self.replay_controls(ui,lang);
+                        } else if self.export_studio_tab == 0 {
+                            self.camera_summary(ui,lang);
                             for fmt in [VideoExportFormat::GifInstant, VideoExportFormat::Mp4, VideoExportFormat::Mov, VideoExportFormat::Avi, VideoExportFormat::Mkv, VideoExportFormat::Webm] {
                                 ui.radio_value(&mut self.selected_export_format, fmt, fix_ar(fmt.label()));
                             }
-                            let tracks=export_audio::active(&self.project.audio_tracks,self.timeline_length,self.project.fps);
+                            let tracks=self.export_range(ui,lang);
                             if self.selected_export_format==VideoExportFormat::GifInstant {
                                 ui.small(tr(lang,"GIF is silent. Choose a video format for audio.","صيغة GIF من غير صوت. اختار فيديو لو محتاج صوت."));
                             } else {
@@ -7000,6 +6984,7 @@ impl eframe::App for StickApp {
             });
         }
 
+        if !self.show_export_studio || self.export_studio_tab<4 {self.director.clear_preview();}
         if self.show_text_dialog {
             egui::Window::new(tr(lang, "Insert Text", "إضافة نص")).collapsible(false).resizable(true)
                 .default_width(440.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
@@ -8171,6 +8156,9 @@ impl eframe::App for StickApp {
                             if ui.button(tr(lang,"Versions & recovery...","النسخ والاسترجاع...")).clicked(){self.show_recovery_dialog=true;ui.close_menu();}
                             if ui.button(tr(lang,"Project details","تفاصيل المشروع")).clicked(){self.show_project_details=true;ui.close_menu();}
                         });
+                        if self.workspace_mode==WorkspaceMode::AnimationStudio && ui.button(tr(lang,"Mouth from voice","تحريك الفم بالصوت")).clicked(){
+                            self.open_dialogue();ui.close_menu();
+                        }
                         if self.workspace_mode==WorkspaceMode::AnimationStudio && ui.button(tr(lang,"Motion path","مسار الحركة")).clicked(){
                             self.open_motion_path(ctx);ui.close_menu();
                         }
@@ -8183,7 +8171,7 @@ impl eframe::App for StickApp {
                             if ui.button(tr(lang,"Adobe Animate...","Animate...")).clicked(){self.import_animate_dialog();ui.close_menu();}
                             if self.workspace_mode==WorkspaceMode::AnimationStudio {
                                 if ui.button(tr(lang,"Video...","فيديو...")).clicked(){self.import_video_dialog();ui.close_menu();}
-                                if ui.button(tr(lang,"Audio...","صوت...")).clicked(){self.import_audio_dialog();ui.close_menu();}
+                                if ui.add_enabled(!self.dialogue.busy(),egui::Button::new(tr(lang,"Audio...","صوت..."))).clicked(){self.import_audio_dialog(ctx);ui.close_menu();}
                             }
                         });
                         if ui.add_enabled(!self.export_running(),egui::Button::new(tr(lang,"Export Studio","استوديو التصدير"))).clicked(){self.show_export_studio=true;ui.close_menu();}

@@ -44,6 +44,8 @@ pub(crate) struct Choices {
     pub preview: Preview,
     pub snap_on_hold: bool,
     pub recent: Vec<Color>,
+    #[serde(skip)]
+    pub recent_changed: bool,
     favorites: Vec<Color>,
 }
 fn remember(list: &mut Vec<Color>, color: Color, cap: usize) {
@@ -53,8 +55,9 @@ fn remember(list: &mut Vec<Color>, color: Color, cap: usize) {
 }
 impl Choices {
     pub fn used(&mut self, c: Color) {
-        if c[3] > 0 {
+        if c[3] > 0 && self.recent.first() != Some(&c) {
             remember(&mut self.recent, c, 30);
+            self.recent_changed = true;
         }
     }
 }

@@ -16,7 +16,7 @@ pub struct RoomView {
     last_scan:Option<std::time::Instant>,
     public:Vec<collab::RoomListing>,
     search:Option<std::sync::mpsc::Receiver<Result<crate::room_directory::Search,String>>>,
-    last_success:Option<std::time::Instant>,
+    cache:crate::room_directory::Cache,
     partial:bool,
     directory_failed:bool,
 }
@@ -97,19 +97,13 @@ impl RoomView {
         self.directory_failed=search.is_none();
         if let Some(result)=search{
             self.partial=result.responding<result.total;
-            // A partial empty answer cannot rule out a room on a slow relay.
-            // Keep the last result briefly without refreshing its expiry.
-            if !self.partial || !result.rooms.is_empty() {
-                self.last_success=Some(std::time::Instant::now());
-                self.public=result.rooms;
-            }
+            self.cache.accept(result,std::time::Instant::now());
+            self.public=self.cache.rooms();
         }
         self.search=None;
     }
-    fn expire_cache(&mut self){
-        if (self.directory_failed || self.partial) && self.last_success.is_none_or(|t|t.elapsed().as_secs()>=30){
-            self.public.clear();
-        }
+    fn expire_cache(&mut self,now:std::time::Instant){
+        if self.cache.expire(now){self.public=self.cache.rooms();}
     }
     fn take_invite(&mut self)->Option<String>{
         online_invite::parse_invite(&self.query).ok()?;
@@ -174,8 +168,8 @@ impl StickApp {
                 result=>self.room_view.accept_search(result.ok().and_then(Result::ok)),
             }
         }
-        self.room_view.expire_cache();
-        let interval=if self.room_view.directory_failed || self.room_view.partial || self.room_view.public.is_empty(){12}else{24};
+        self.room_view.expire_cache(std::time::Instant::now());
+        let interval=if self.room_view.directory_failed || self.room_view.partial || self.room_view.public.is_empty(){12}else{19};
         let due=self.room_view.last_scan.is_none_or(|t|t.elapsed()>=Duration::from_secs(interval));
         ui.horizontal_wrapped(|ui|{
             ui.add(egui::TextEdit::singleline(&mut self.room_view.query)
@@ -225,6 +219,11 @@ impl StickApp {
                     let kind=if room.address.starts_with("iroh-"){"Internet"}else{"LAN"};
                     let access=if room.protocol!=collab::PROTOCOL{label("Host needs update","المضيف محتاج يحدّث")}else if room.members>=room.limit {label("Full","كاملة")}else if room.locked{label("Locked","مقفولة")}else{label("Open","مفتوحة")};
                     let caption=format!("{}   #{}    {}/{}   {}   {}",fix_ar(&room.title),room.room_code,room.members,room.limit,access,kind);
+                    if room.protocol==collab::PROTOCOL {
+                        if let Ok(url)=online_invite::make_invite(&room.address,&room.room_code,room.mode==OnlineMode::Animation){
+                            self.pin_invite(ui,lang,&url,&room.title);
+                        }
+                    }
                     let selected=self.room_view.selected==room.address;
                     if ui.add_enabled(room.protocol==collab::PROTOCOL && (room.members<room.limit || self.config.vip()),egui::SelectableLabel::new(selected,caption)).clicked(){
                         self.room_view.selected=room.address;
@@ -410,7 +409,11 @@ impl StickApp {
                 0=>{
                     paragraph(ui,lang,"Paste the invitation from your host. The drawing mode is selected automatically.",
                         "الصق الدعوة اللي بعتها صاحب الغرفة. وضع الرسم أو الأنيميشن هيتحدد تلقائي.",muted);
-                    ui.add(egui::TextEdit::singleline(&mut self.online_invite_input).hint_text("stick://join?…").char_limit(512).desired_width(f32::INFINITY));
+                    if ui.add(egui::TextEdit::singleline(&mut self.online_invite_input).hint_text("stick://join?…").char_limit(512).desired_width(f32::INFINITY)).changed(){
+                        self.online_password.clear();
+                        self.online_message.clear();
+                    }
+                    self.saved_invites(ui,lang);
                 }
                 _=>{ui.add(egui::TextEdit::singleline(&mut self.online_address).hint_text("192.168.1.4:47554").char_limit(253).desired_width(f32::INFINITY));}
             }
@@ -582,23 +585,21 @@ mod tests{
     #[test]
     fn stale_results_are_temporary_and_successful_empty_scans_clear_them(){
         let mut view=RoomView::default();
-        let scan=||crate::room_directory::Search{responding:1,total:2,rooms:vec![
+        let now=std::time::Instant::now();
+        let scan=||crate::room_directory::test_search(vec![
             collab::RoomListing{title:"Room".into(),room_code:"12345678".into(),address:"test".into(),
-                port:0,protocol:collab::PROTOCOL,mode:OnlineMode::Drawing,members:2,limit:2,locked:true,cover:String::new()}]};
+                port:0,protocol:collab::PROTOCOL,mode:OnlineMode::Drawing,members:2,limit:2,locked:true,cover:String::new()}],1,now);
         view.accept_search(Some(scan()));
         assert!(view.partial);
-        let last=view.last_success;
-        view.accept_search(Some(crate::room_directory::Search{rooms:vec![],responding:1,total:2}));
-        assert_eq!(view.last_success,last);
+        view.accept_search(Some(crate::room_directory::test_search(vec![],1,now)));
         assert!(view.partial && view.public.len()==1);
         view.accept_search(None);
-        view.expire_cache();
+        view.expire_cache(now);
         assert!(view.directory_failed && view.public.len()==1);
-        view.last_success=std::time::Instant::now().checked_sub(std::time::Duration::from_secs(31));
-        view.expire_cache();
+        view.expire_cache(now+std::time::Duration::from_secs(31));
         assert!(view.public.is_empty());
         view.accept_search(Some(scan()));
-        view.accept_search(Some(crate::room_directory::Search{rooms:vec![],responding:2,total:2}));
+        view.accept_search(Some(crate::room_directory::test_search(vec![],2,now)));
         assert!(view.public.is_empty() && !view.partial && !view.directory_failed);
     }
     #[test]

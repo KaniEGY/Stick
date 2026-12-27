@@ -48,7 +48,7 @@ impl Path {
 }
 
 // Count serialized data without duplicating a potentially large embedded PNG.
-struct Budget(usize);
+pub(crate) struct Budget(pub(crate) usize);
 impl std::io::Write for Budget {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.0 = self
@@ -160,28 +160,7 @@ impl Editor {
             |i, _| i == app.active_layer_idx,
         );
         let size = vec2(img.width() as f32, img.height() as f32);
-        // Draw one small preview, then only move the texture as the playhead advances.
-        let scale = (768. / size.x.max(size.y)).min(1.);
-        let mut small = tiny_skia::Pixmap::new(
-            (size.x * scale).round().max(1.) as _,
-            (size.y * scale).round().max(1.) as _,
-        )
-        .ok_or_else(|| too_large(app.config.lang))?;
-        small.draw_pixmap(
-            0,
-            0,
-            img.as_ref(),
-            &tiny_skia::PixmapPaint {
-                quality: tiny_skia::FilterQuality::Bilinear,
-                ..Default::default()
-            },
-            tiny_skia::Transform::from_scale(scale, scale),
-            None,
-        );
-        let view = egui::ColorImage::from_rgba_premultiplied(
-            [small.width() as _, small.height() as _],
-            small.data(),
-        );
+        let view=crate::director::thumbnail(&img).ok_or_else(||too_large(app.config.lang))?;
         Ok(Self {
             layer: app.active_layer_idx,
             key: layer.room_key,

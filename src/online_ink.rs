@@ -251,7 +251,7 @@ pub fn rebase(
 ) {
     let mut discard = 0;
     for (i, snap) in history.iter_mut().enumerate().rev() {
-        let doc = &mut snap.project;
+        let doc = std::sync::Arc::make_mut(&mut snap.project);
         if doc.layers.len() != current.layers.len()
             || doc
                 .layers

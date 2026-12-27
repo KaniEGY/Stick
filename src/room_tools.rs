@@ -333,7 +333,7 @@ impl StickApp {
         crate::collab::control::forget(&mut self.project, key);
         for stack in [&mut self.undo_stack, &mut self.redo_stack] {
             stack.retain_mut(|snap| {
-                crate::collab::control::forget(&mut snap.project, key);
+                crate::collab::control::forget(std::sync::Arc::make_mut(&mut snap.project), key);
                 snap.timeline_length = snap.project.total_frames;
                 !snap.project.layers.is_empty()
             });
