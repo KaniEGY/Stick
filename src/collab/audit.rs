@@ -78,7 +78,7 @@ pub(super) struct Batch {
 }
 impl Batch {
     fn enqueue(&mut self, id: u64, hash: [u8; 32]) -> bool {
-        if self.pending.len() >= MAX_MEMBERS + 1 && !self.pending.contains_key(&id) {
+        if self.pending.len() > MAX_MEMBERS && !self.pending.contains_key(&id) {
             return false;
         }
         self.pending.insert(id, hash);

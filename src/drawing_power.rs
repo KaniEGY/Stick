@@ -91,7 +91,7 @@ fn bbox(points:&[StrokePoint])->Option<(f32,f32,f32,f32)> {
         minx=minx.min(p.x); miny=miny.min(p.y);
         maxx=maxx.max(p.x); maxy=maxy.max(p.y);
     }
-    (minx<maxx && miny<maxy).then_some((minx,miny,maxx,maxy))
+    (minx<maxx || miny<maxy).then_some((minx,miny,maxx,maxy))
 }
 
 fn make_line(a:&StrokePoint,b:&StrokePoint)->Vec<StrokePoint>{
@@ -399,6 +399,14 @@ mod tests {
         assert!(perpendicular_error<0.001,"perpendicular error: {perpendicular_error}");
     }
 
+    #[test]
+    fn smart_shape_accepts_axis_lines_but_not_dots(){
+        for (dx,dy) in [(1.,0.),(0.,-1.)] {
+            let line:Vec<_>=(0..10).map(|i|p(i as f32*dx,i as f32*dy)).collect();
+            assert_eq!(recognize_smart_shape(&line).unwrap().kind,SmartShapeKind::Line);
+        }
+        assert!(recognize_smart_shape(&vec![p(4.,5.);4]).is_none());
+    }
     #[test]
     fn smart_shape_recognizes_ellipse(){
         let mut pts=Vec::new();

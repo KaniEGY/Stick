@@ -37,6 +37,13 @@ enum Action {
     Cancel,
 }
 
+impl Palette {
+    pub(crate) fn motion_mark(&self, key:bool)->Mark {
+        let slot=if key {KEY}else{BETWEEN};
+        Mark {shape:slot as u8, rgb:self.0[slot], label:if key {"Key".into()}else{"In-between".into()}}
+    }
+}
+
 impl Mark {
     fn slot(&self) -> usize {
         match (self.shape, self.label.as_str()) {

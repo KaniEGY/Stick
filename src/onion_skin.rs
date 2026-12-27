@@ -36,10 +36,33 @@ pub fn ghost_color(base: [u8; 4], distance: usize, fade_percent: f32) -> [u8; 4]
     [base[0], base[1], base[2], alpha]
 }
 
+/// Avoid painting a held pose over itself; keep the closest ghost for each
+/// distinct exposure. Tweens and nested symbols may change on every frame.
+pub(crate) fn distinct(layer:&crate::Layer,current:usize,frame:usize)->bool {
+    let Some((key,fd))=layer.exposure_at(frame) else{return false};
+    if !fd.symbol_instances.is_empty() || fd.motion_tween || fd.tween_mode!=crate::project::TweenMode::None{return true;}
+    let nearer=if frame<current {frame+1}else{frame.saturating_sub(1)};
+    layer.exposure_at(nearer).is_none_or(|(other,_)|other!=key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn hold_is_not_overdrawn_and_tweens_remain_visible(){
+        let mut layer=crate::AniProject::default().layers.remove(0);
+        layer.keyframes.entry(1).or_default();
+        layer.keyframes.entry(6).or_default();
+        layer.exposure_end=9;
+        assert!(!distinct(&layer,7,6));
+        assert!(distinct(&layer,7,5));
+        assert!(!distinct(&layer,7,4));
+        assert!(distinct(&layer,4,6));
+        assert!(!distinct(&layer,4,7));
+        layer.keyframes.get_mut(&1).unwrap().motion_tween=true;
+        assert!(distinct(&layer,4,2));
+    }
     #[test]
     fn frame_one_only_shows_future_frames() {
         let frames = ghost_frames(1, 10, 2, 2);

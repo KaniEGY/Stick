@@ -77,19 +77,50 @@ pub fn render(p:&mut Pixmap,s:&Stroke,ts:Transform) {
     p.draw_pixmap(0,0,img.as_ref(),&paint,transform,None);
 }
 
-pub fn preview<F:Fn(egui::Pos2)->egui::Pos2>(painter:&egui::Painter,s:&Stroke,opacity:f32,ox:f32,oy:f32,to_screen:&F) {
+// egui temporary entries otherwise retain every raster patch ever seen.
+// Keep textures used by the last two passes, including actively edited masks.
+#[derive(Clone,Default)]
+struct TexturePool(std::collections::HashMap<egui::Id,(u64,egui::TextureHandle)>);
+
+fn pool()->egui::Id{egui::Id::new("stick_raster_pool")}
+
+pub(crate) fn retain_recent(ctx:&egui::Context){
+    let frame=ctx.cumulative_pass_nr();
+    ctx.data_mut(|data|{
+        data.get_temp_mut_or_default::<TexturePool>(pool()).0
+            .retain(|_,(last,_)|frame.saturating_sub(*last)<=2);
+    });
+}
+fn lookup(ctx:&egui::Context,key:egui::Id)->Option<egui::TextureHandle>{
+    let frame=ctx.cumulative_pass_nr();
+    ctx.data_mut(|data|{
+        let (last,handle)=data.get_temp_mut_or_default::<TexturePool>(pool()).0.get_mut(&key)?;
+        *last=frame;
+        Some(handle.clone())
+    })
+}
+fn put(ctx:&egui::Context,key:egui::Id,texture:egui::TextureHandle){
+    let frame=ctx.cumulative_pass_nr();
+    ctx.data_mut(|data|{data.get_temp_mut_or_default::<TexturePool>(pool()).0.insert(key,(frame,texture));});
+}
+
+pub fn preview<F:Fn(egui::Pos2)->egui::Pos2>(painter:&egui::Painter,s:&Stroke,opacity:f32,tint:Option<[u8;4]>,ox:f32,oy:f32,to_screen:&F) {
     let Some(id)=s.brush_texture_id.as_deref() else {return;};
     let [a,b,c,d,..]=s.points.as_slice() else {return;};
     let ctx=painter.ctx();
-    let key=egui::Id::new(("stick_embedded_raster",id));
-    let cached=ctx.data(|data|data.get_temp::<egui::TextureHandle>(key));
-    let texture=if let Some(t)=cached {t} else {
+    let key=egui::Id::new(("stick_embedded_raster",id,tint.is_some()));
+    let texture=if let Some(t)=lookup(ctx,key) {t} else {
         let Some(pix)=decode(s) else {return;};
-        let tex=ctx.load_texture("embedded raster",pixmap_preview_image(&pix),egui::TextureOptions::LINEAR);
-        ctx.data_mut(|data|data.insert_temp(key,tex.clone())); tex
+        let mut image=pixmap_preview_image(&pix);
+        if tint.is_some(){
+            for pixel in &mut image.pixels {*pixel=egui::Color32::from_white_alpha(pixel.a());}
+        }
+        let tex=ctx.load_texture("embedded raster",image,egui::TextureOptions::LINEAR);
+        put(ctx,key,tex.clone()); tex
     };
     let mut mesh=egui::Mesh::with_texture(texture.id());
-    let color=egui::Color32::from_white_alpha((opacity.clamp(0.,1.)*255.).round() as u8);
+    let [r,g,bv,alpha]=tint.unwrap_or([255;4]);
+    let color=egui::Color32::from_rgba_unmultiplied(r,g,bv,(opacity.clamp(0.,1.)*alpha as f32).round() as u8);
     for (pt,u,v) in [(a,0.,0.),(b,1.,0.),(c,1.,1.),(d,0.,1.)] {
         mesh.vertices.push(egui::epaint::Vertex{pos:to_screen(egui::pos2(pt.x+ox,pt.y+oy)),uv:egui::pos2(u,v),color});
     }
@@ -108,13 +139,13 @@ pub fn preview_clipped<F:Fn(egui::Pos2)->egui::Pos2>(
     let ctx=painter.ctx();
     let key=egui::Id::new(("stick_clipped_live_preview",slot));
     let color_image=pixmap_preview_image(&pix);
-    let old=ctx.data(|d|d.get_temp::<egui::TextureHandle>(key));
+    let old=lookup(ctx,key);
     let tex=if let Some(mut tex)=old {
         tex.set(color_image,egui::TextureOptions::LINEAR);tex
     } else {
         ctx.load_texture("clipped live brush",color_image,egui::TextureOptions::LINEAR)
     };
-    ctx.data_mut(|d|d.insert_temp(key,tex.clone()));
+    put(ctx,key,tex.clone());
     let (x,y)=(origin.0 as f32,origin.1 as f32);
     let (r,b)=(x+size.0 as f32,y+size.1 as f32);
     let mut mesh=egui::Mesh::with_texture(tex.id());
@@ -235,6 +266,16 @@ pub fn clipped(s:&Stroke,w:u32,h:u32,mask:&crate::pixel_selection::PixelSelectio
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn old_patch_textures_are_released_after_switching_frames() {
+        let ctx=egui::Context::default();
+        let key=egui::Id::new("test patch");
+        let tex=ctx.load_texture("patch",egui::ColorImage::new([1,1],egui::Color32::WHITE),egui::TextureOptions::LINEAR);
+        put(&ctx,key,tex);
+        assert!(lookup(&ctx,key).is_some());
+        for _ in 0..4 {let _=ctx.run(Default::default(),|c|retain_recent(c));}
+        assert!(lookup(&ctx,key).is_none());
+    }
     #[test]
     fn cropped_bucket_preserves_offset_and_transparent_holes() {
         let mut mask=crate::pixel_selection::PixelSelection::empty(6,4).unwrap();

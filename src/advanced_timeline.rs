@@ -176,14 +176,18 @@ pub fn translate_selected_artwork(project: &mut AniProject, selected: &[CelAddre
     for &cell in selected {
         if !seen.insert(cell) { continue; }
         let data = project.layers[cell.layer].keyframes.get_mut(&cell.frame).ok_or("Frame is missing.")?;
-        for stroke in &mut data.strokes {
-            for p in &mut stroke.points { p.x += dx; p.y += dy; }
-        }
-        for item in &mut data.text_items { item.x += dx; item.y += dy; }
-        for item in &mut data.symbol_instances { item.x += dx; item.y += dy; }
-        for item in &mut data.media_items { crate::media_transform::translate(item, dx, dy); }
+        translate_frame(data,dx,dy);
     }
     Ok(())
+}
+
+pub(crate) fn translate_frame(data: &mut crate::project::FrameData, dx:f32, dy:f32) {
+    for stroke in &mut data.strokes {
+        for p in &mut stroke.points { p.x += dx; p.y += dy; }
+    }
+    for item in &mut data.text_items { item.x += dx; item.y += dy; }
+    for item in &mut data.symbol_instances { item.x += dx; item.y += dy; }
+    for item in &mut data.media_items { crate::media_transform::translate(item, dx, dy); }
 }
 
 pub fn render_ruler_cell(

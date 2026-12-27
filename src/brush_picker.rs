@@ -32,6 +32,7 @@ impl StickApp {
                     ui.label(tr(lang, "Custom color:", "لون مخصص:"));
                     ui.color_edit_button_srgba_unmultiplied(&mut self.brush_color);
                 });
+                self.color_tools(ui,lang);
             });
         ui.add_space(8.0);
         ui.separator();
@@ -198,6 +199,8 @@ impl StickApp {
                         tr(lang, "Smart Shape", "شكل ذكي"),
                     )
                     .changed();
+                drawing_assist_changed|=ui.add_enabled(!self.config.smart_shape_enabled,
+                    egui::Checkbox::new(&mut self.config.paint.snap_on_hold,tr(lang,"Hold to snap (0.55 s)","ثبّت القلم لتحويل الخط لشكل (٠٫٥٥ ثانية)"))).changed();
                 if drawing_assist_changed {
                     self.config.save();
                 }
@@ -778,6 +781,7 @@ impl StickApp {
             });
         }
 
+        egui::CollapsingHeader::new(tr(lang,"Paint inside","تلوين داخل الحدود")).show(ui,|ui|self.mask_controls(ui,lang));
         self.advanced_controls(ui, lang);
         self.color_and_symmetry(ui, lang, false);
         if let Some(id) = delete_custom_brush {

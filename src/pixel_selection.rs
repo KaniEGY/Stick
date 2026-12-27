@@ -55,6 +55,29 @@ impl PixelSelection {
         Some(Self { width, height, selected: vec![false; count], smart_edges: Vec::new() })
     }
 
+    /// Snapshot the coverage of a rendered layer. Never keep a reference to
+    /// the source layer, which might belong to another artist in a room.
+    pub(crate) fn read_coverage(&mut self, pixels:&[u8])->bool {
+        if !self.valid_pixels(pixels){return false;}
+        let mut edges=Vec::new();
+        let mut any=false;
+        for (index,px) in pixels.as_chunks::<4>().0.iter().enumerate(){
+            let a=px[3];
+            if a==0 {continue;}
+            any=true;
+            if a<255 {
+                if edges.len()>=MAX_SMART_EDGES {return false;}
+                edges.push(SmartEdge{index,original:[0;4],reference:[0;4],coverage:a,correct_composite:false});
+            }
+        }
+        if !any {return false;}
+        for (slot,px) in self.selected.iter_mut().zip(pixels.as_chunks::<4>().0){
+            *slot=px[3]!=0;
+        }
+        self.smart_edges=edges;
+        true
+    }
+
     fn index(&self, x: u32, y: u32) -> Option<usize> {
         if x >= self.width || y >= self.height { return None; }
         Some(y as usize * self.width as usize + x as usize)
@@ -509,6 +532,15 @@ fn source_over(dst: &mut [u8], src: &[u8]) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn layer_coverage_preserves_soft_edges_and_rejects_empty_replacements(){
+        let mut mask=PixelSelection::empty(3,1).unwrap();
+        assert!(mask.read_coverage(&[0,0,0,0,0,0,0,127,0,0,0,255]));
+        assert!(!mask.read_coverage(&[0;12]));
+        let mut paint=[255;12];
+        assert!(mask.clip_brush_crop(&mut paint,(0,0),(3,1)));
+        assert_eq!(paint,[0,0,0,0,127,127,127,127,255,255,255,255]);
+    }
     #[test]
     fn bucket_tolerance_global_and_alpha() {
         let pixels=[80,40,0,255, 84,40,0,255, 0,0,0,0, 80,40,0,255];

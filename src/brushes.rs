@@ -540,7 +540,7 @@ fn draw_stroke_impl<F: Fn(egui::Pos2) -> egui::Pos2>(
     }
 
     if crate::raster_patch::is_patch(stroke) {
-        crate::raster_patch::preview(painter,stroke,stroke.opacity*layer_opacity,ox,oy,to_screen);
+        crate::raster_patch::preview(painter,stroke,stroke.opacity*layer_opacity,override_color,ox,oy,to_screen);
         return;
     }
     let c = override_color.unwrap_or(stroke.color);

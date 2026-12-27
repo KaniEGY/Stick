@@ -9,6 +9,7 @@ pub struct Motion {
     pub rate: f32,
     pub percent: u8,
     pub paused: bool,
+    pub preview_ms:u64,
 }
 impl Default for Motion {
     fn default() -> Self {
@@ -17,6 +18,7 @@ impl Default for Motion {
             rate: 1.5,
             percent: 3,
             paused: false,
+            preview_ms:40,
         }
     }
 }
@@ -42,7 +44,7 @@ impl Motion {
             return None;
         }
         let result = live(stroke, time)?;
-        ctx.request_repaint_after(std::time::Duration::from_millis(40));
+        ctx.request_repaint_after(std::time::Duration::from_millis(self.preview_ms));
         Some(result)
     }
     pub fn swatch(&self, ui: &mut egui::Ui, title: &str, selected: bool) -> egui::Response {

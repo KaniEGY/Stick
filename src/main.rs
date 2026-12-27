@@ -23,6 +23,8 @@ mod updater;
 mod changelog;
 mod workspace;
 mod versions;
+mod paint_studio;
+mod motion_path;
 mod export_audio;
 mod exporter;
 mod persistence;
@@ -785,6 +787,8 @@ struct AppConfig {
     last_seen_patch_version: String,
     #[serde(default)]
     recent_projects: Vec<String>,
+    #[serde(default)]
+    paint: paint_studio::Choices,
     #[serde(default = "default_true_val")]
     sound_effects_enabled: bool,
     #[serde(default)]
@@ -1060,6 +1064,7 @@ impl Default for AppConfig {
             vip_build: String::new(),
             last_seen_patch_version: String::new(),
             recent_projects: Vec::new(),
+            paint:Default::default(),
             sound_effects_enabled: true,
             sound_options: HashMap::new(),
             artist_project_intro_enabled: true,
@@ -1223,6 +1228,7 @@ impl AppConfig {
         // A settings profile is meant to share workspace/tool preferences,
         // never local account identity or recent private file paths.
         copy.recent_projects.clear();
+        copy.paint.recent.clear();
         copy.last_seen_patch_version.clear();
         copy.vip_build.clear();
         copy.cloud_email.clear();
@@ -1240,6 +1246,7 @@ impl AppConfig {
         imported.cloud_email = local.cloud_email.clone();
         imported.cloud_auto_backup = local.cloud_auto_backup;
         imported.recent_projects = local.recent_projects.clone();
+        imported.paint.recent=local.paint.recent.clone();
         imported.vip_build=local.vip_build.clone();
         imported.last_seen_patch_version = local.last_seen_patch_version.clone();
         Ok(imported)
@@ -1958,6 +1965,8 @@ struct StickApp {
     room_view: room_ui::RoomView,
     departure:room_lifecycle::Departure,
     extras: desktop::Extras,
+    paint:paint_studio::Studio,
+    path_editor: Option<motion_path::Editor>,
     motion: wiggle::Motion,
     brush_library: brush_library::Library,
     online_enabled: bool,
@@ -2212,6 +2221,8 @@ impl StickApp {
             room_view: Default::default(),
             departure:Default::default(),
             extras: Default::default(),
+            paint: Default::default(),
+            path_editor: None,
             motion: Default::default(),
             brush_library: Default::default(),
             online_enabled: false,
@@ -4208,6 +4219,7 @@ impl StickApp {
         }
         if self.is_playing {self.stop_playback();}
         let vector = self.active_tool_ui == ActiveToolUI::VectorPen;
+        self.paint.hold=Default::default();
         self.current_stroke = Some(Stroke { ink_id: 0,
             points: vec![point], color: self.brush_color, fill_color: None, is_vector: vector,
             base_width: if vector { self.vector_pen_size } else { self.brush_size },
@@ -4253,6 +4265,7 @@ impl StickApp {
             self.brush_library.engine.finish(&mut stroke.points,stroke.base_width);
         }
         let lang = self.config.lang;
+        let held=self.paint.hold.finish(stroke.points.last(),self.zoom_level);
         let smart_shape=if !straight && self.config.smart_shape_enabled {
             drawing_power::recognize_smart_shape(&stroke.points)
         } else {None};
@@ -4265,6 +4278,9 @@ impl StickApp {
                 drawing_power::SmartShapeKind::Triangle=>tr(lang,"Smart Shape: triangle","شكل ذكي: مثلث"),
             };
             self.status_message.push_str(&format!("  ·  {:.0}%",recognized.confidence*100.));
+        } else if let Some(snapped)=held.filter(|_|!straight) {
+            stroke.points=snapped.points;
+            self.status_message=tr(lang,"Snapped to shape","تم تحويل الخط لشكل");
         } else if stroke.is_vector {
             // Vector Pen input keeps editable nodes, but remove
             // high-frequency mouse/tablet zig-zag before reducing
@@ -4312,6 +4328,8 @@ impl StickApp {
             let target=&mut layer.keyframes.entry(self.current_frame).or_default().strokes;
             if self.online_session.is_some(){online_ink::identify(target,&mut strokes_to_add);}
             target.extend(strokes_to_add);
+            self.config.paint.used(self.brush_color);
+            if self.active_tool_ui==ActiveToolUI::Brush && self.extras.gradient.active {self.config.paint.used(self.extras.gradient.end);self.config.paint.used(self.brush_color);}
             self.has_unsaved_changes = true;
             self.record_frame_drawn_activity(now_time);
             // Document-level sync at the end of update also covers new strokes.
@@ -5066,6 +5084,8 @@ impl StickApp {
 
     fn replace_document(&mut self, project: AniProject) {
         self.versions.last=None;
+        self.path_editor=None;
+        self.paint.hold=Default::default();
         self.extras.smudge.cancel();
         self.extras.clip=None;self.clipboard_frame=None;self.extras.straight=false;
         self.extras.picker_open=false;
@@ -6356,6 +6376,7 @@ impl StickApp {
 
 impl eframe::App for StickApp {
     fn on_exit(&mut self){
+        self.config.save();
         self.pen_input=Default::default();
         texture_brush::gpu::begin(None,false);
         let _=self.departure.finish();
@@ -6369,6 +6390,7 @@ impl eframe::App for StickApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let lang = self.config.lang;
+        raster_patch::retain_recent(ctx);
         texture_brush::gpu::begin(_frame.wgpu_render_state(),self.config.gpu_brushes);
         if self.workspace_mode!=WorkspaceMode::InstallerSetup { self.startup_check(ctx); }
         self.poll_online_events(ctx);
@@ -6535,6 +6557,11 @@ impl eframe::App for StickApp {
             return;
         }
 
+        self.paint.show(ctx,lang,&mut self.brush_color,&mut self.config.paint);
+        static CORES:std::sync::OnceLock<usize>=std::sync::OnceLock::new();
+        let cores=*CORES.get_or_init(||std::thread::available_parallelism().map_or(4,usize::from));
+        self.paint.compact=self.config.paint.preview.light((self.project.width,self.project.height),cores);
+        self.motion.preview_ms=if self.paint.compact {67} else {40};
         let mut patch_acknowledged = false;
         changelog::render_whats_new_modal(
             ctx,
@@ -6717,7 +6744,7 @@ impl eframe::App for StickApp {
         if !self.config.show_top_bar && (!self.config.show_right_dock || self.active_tool_ui!=ActiveToolUI::Brush || self.right_panel_tab!=0){
             self.extras.picker_open=false;
         }
-        let any_modal_open = self.extras.picker_open || self.show_symbol_dialog || self.show_text_dialog || self.show_export_studio
+        let any_modal_open = self.path_editor.is_some() || self.extras.picker_open || self.show_symbol_dialog || self.show_text_dialog || self.show_export_studio
             || self.show_command_palette || self.show_exit_dialog || self.show_update_dialog
             || self.show_settings_dialog || self.show_credits_dialog
             || self.show_support_dialog || self.show_online_guide
@@ -6748,10 +6775,20 @@ impl eframe::App for StickApp {
                 self.show_export_studio=true;
             }
             if ctx.input_mut(|i|i.consume_key(egui::Modifiers::NONE,egui::Key::Tab)){
-                let show = !(self.config.show_left_dock || self.config.show_right_dock);
-                self.config.show_left_dock=show;
-                self.config.show_right_dock=show;
+                let old=(self.config.show_left_dock,self.config.show_right_dock);
+                let (left,right)=if old.0 || old.1 {self.paint.docks=Some(old);(false,false)}
+                    else {self.paint.docks.take().unwrap_or((true,true))};
+                self.config.show_left_dock=left;
+                self.config.show_right_dock=right;
                 self.config.save();
+            }
+            if ctx.input_mut(|i|i.consume_key(egui::Modifiers::CTRL,egui::Key::D)){
+                self.clear_cel_selection();
+                self.advanced_selected_cels.clear();
+            }
+            if ctx.input_mut(|i|i.consume_key(egui::Modifiers::CTRL|egui::Modifiers::SHIFT,egui::Key::R)){
+                self.paint.show_reference = !self.paint.show_reference;
+                ctx.request_repaint();
             }
             if ctrl_z { self.undo(); }
             if ctrl_y { self.redo(); }
@@ -7023,6 +7060,8 @@ impl eframe::App for StickApp {
                         for (en, ar, key) in [
                             ("Save", "حفظ", "Ctrl+S"),
                             ("Save As", "حفظ باسم", "Ctrl+Shift+S"),
+                            ("Reference board", "صورة مرجعية", "Ctrl+Shift+R"),
+                            ("Clear selection", "إلغاء التحديد", "Ctrl+D"),
                             ("Export studio", "استوديو التصدير", "Ctrl+E"),
                             ("Hide or restore side panels", "إخفاء أو إظهار الشريطين", "Tab"),
                             ("Undo", "تراجع", "Ctrl+Z"),
@@ -7339,6 +7378,8 @@ impl eframe::App for StickApp {
                         ui.small(tr(lang, "Hide panels to maximize canvas space. Your choices are saved.",
                             "اخفي اللي مش محتاجه عشان تكبر مساحة الرسم. الاختيارات بتتحفظ."));
                         let mut changed = false;
+                        ui.separator();
+                        changed|=self.config.paint.preview.edit(ui,lang);
                         ui.separator();
                         ui.strong(tr(lang,"Tool cursor personalization","تخصيص مؤشر أدوات الرسم"));
                         changed |= ui.add(egui::Slider::new(&mut self.config.brush_cursor_scale,0.4..=2.5)
@@ -8130,6 +8171,12 @@ impl eframe::App for StickApp {
                             if ui.button(tr(lang,"Versions & recovery...","النسخ والاسترجاع...")).clicked(){self.show_recovery_dialog=true;ui.close_menu();}
                             if ui.button(tr(lang,"Project details","تفاصيل المشروع")).clicked(){self.show_project_details=true;ui.close_menu();}
                         });
+                        if self.workspace_mode==WorkspaceMode::AnimationStudio && ui.button(tr(lang,"Motion path","مسار الحركة")).clicked(){
+                            self.open_motion_path(ctx);ui.close_menu();
+                        }
+                        if ui.button(tr(lang,"Reference board (Ctrl+Shift+R)","صورة مرجعية (Ctrl+Shift+R)")).clicked(){
+                            self.paint.show_reference=true;ui.close_menu();
+                        }
                         ui.menu_button(tr(lang,"Import","استيراد"),|ui|{
                             if ui.button(tr(lang,"Image...","صورة...")).clicked(){self.import_image_dialog();ui.close_menu();}
                             if ui.button("SVG...").clicked(){self.import_svg_dialog();ui.close_menu();}
@@ -9217,6 +9264,9 @@ impl eframe::App for StickApp {
                         .changed()
                     {
                         self.has_unsaved_changes = true;
+                    }
+                    if ui.button(tr(lang,"Motion path","مسار الحركة")).clicked(){
+                        self.open_motion_path(ctx);
                     }
                     if ui.button(tr(lang,"Frame marks","علامات الفريمات")).clicked() {
                         edit_marks = true;
@@ -10314,6 +10364,8 @@ impl eframe::App for StickApp {
             self.open_mark_editor();
         }
         self.show_mark_editor(ctx, lang);
+        self.show_motion_path(ctx, lang);
+        self.paint.show_feedback(ctx);
         self.preload_frame_textures(ctx);
 
         // مساحة العمل والكانفا
@@ -11591,11 +11643,12 @@ impl eframe::App for StickApp {
                 && !self.is_playing && self.project.onion_skin.enabled
             {
                 let settings = &self.project.onion_skin;
+                let range=if self.paint.compact && self.current_stroke.is_some(){1}else{12};
                 for ghost in onion_skin::ghost_frames(
                     self.current_frame,
                     self.timeline_length,
-                    settings.frames_before,
-                    settings.frames_after,
+                    settings.frames_before.min(range),
+                    settings.frames_after.min(range),
                 ) {
                     let (base_tint,fade_percent) = match ghost.side {
                         onion_skin::GhostSide::Previous =>
@@ -11609,7 +11662,8 @@ impl eframe::App for StickApp {
                         if !layer.visible || layer.is_guide { continue; }
                         let layer_opacity = layer.opacity.clamp(0.0, 1.0);
                         if layer_opacity <= 0.0 { continue; }
-                        let ghost_data = self.project.evaluate_layer_at_frame(layer, ghost.frame);
+                        if tint[3]==0 || !onion_skin::distinct(layer,self.current_frame,ghost.frame){continue;}
+                        let ghost_data = self.project.layer_frame_view(layer, ghost.frame);
                         for stroke in &ghost_data.strokes {
                             draw_stroke_pro(
                                 &painter, stroke, Some(tint), layer_opacity,
@@ -11969,13 +12023,16 @@ impl eframe::App for StickApp {
                     }
                 }
             }
+            let can_hold=self.config.paint.snap_on_hold && !self.extras.straight && !self.config.smart_shape_enabled;
+            self.paint.hold.update(self.current_stroke.as_ref().filter(|_|can_hold),now_time,scale,ctx);
+            let pen_preview=self.paint.hold.preview.as_ref().or(self.current_stroke.as_ref());
             if let Some(session)=&mut self.online_session {
                 let shape=self.shape_drag_start.zip(self.shape_drag_current).map(|(p,q)|{
                     let mut s=build_geometric_stroke(self.selected_shape_kind,p,q,self.brush_color,self.shape_outline_size);
                     s.opacity=self.shape_opacity;
                     s
                 });
-                let live=self.current_stroke.as_ref().or(shape.as_ref())
+                let live=pen_preview.or(shape.as_ref())
                     .filter(|_|self.pixel_selection.is_none() && self.editing_symbol_name.is_none());
                 let key=self.project.layers.get(self.active_layer_idx).map_or(0,|l|l.room_key);
                 session.update_ink(self.active_layer_idx,key,self.current_frame,live);
@@ -11984,13 +12041,16 @@ impl eframe::App for StickApp {
                 }
             }
             self.extras.smudge.preview(ctx,&painter,to_screen);
-            if let Some(stroke) = &self.current_stroke {
+            if let Some(stroke) = pen_preview {
                 let moving=if self.motion.paused {None}else{wiggle::live(stroke,now_time)};
-                if moving.is_some(){ctx.request_repaint_after(Duration::from_millis(40));}
+                if moving.is_some(){ctx.request_repaint_after(Duration::from_millis(self.motion.preview_ms));}
                 let stroke=moving.as_ref().unwrap_or(stroke);
-                for (slot,preview) in self.symmetry_strokes(stroke.clone()).into_iter().enumerate() {
+                let mirrored;
+                let views=if self.symmetry_mode==SymmetryMode::Off {std::slice::from_ref(stroke)}
+                    else{mirrored=self.symmetry_strokes(stroke.clone());mirrored.as_slice()};
+                for (slot,preview) in views.iter().enumerate() {
                     if let Some(mask)=self.pixel_selection.as_ref() {
-                        raster_patch::preview_clipped(&painter,&preview,self.project.width,self.project.height,mask,slot,&to_screen);
+                        raster_patch::preview_clipped(&painter,preview,self.project.width,self.project.height,mask,slot,&to_screen);
                         continue;
                     }
                     if !preview.is_vector
@@ -11998,9 +12058,9 @@ impl eframe::App for StickApp {
                     {
                         // Live marker input must stay cheap even for long loops:
                         // never rebuild raster textures or concave meshes every frame.
-                        draw_marker_live_preview(&painter,&preview,scale,&to_screen);
+                        draw_marker_live_preview(&painter,preview,scale,&to_screen);
                     } else {
-                        draw_stroke_pro(&painter, &preview, None, 1.0, scale, 0.0, 0.0, &to_screen);
+                        draw_stroke_pro(&painter, preview, None, 1.0, scale, 0.0, 0.0, &to_screen);
                     }
                 }
             }
