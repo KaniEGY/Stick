@@ -2,6 +2,56 @@
 use crate::*;
 
 impl StickApp {
+    pub(crate) fn quick_colors(&mut self, ui:&mut egui::Ui, lang:AppLang){
+        use studio_ui::{Icon,SKY,MINT};
+        ui.horizontal_wrapped(|ui|{
+            ui.strong(egui::RichText::new(tr(lang,"Color","اللون")).color(SKY));
+            ui.color_edit_button_srgba_unmultiplied(&mut self.brush_color);
+            if studio_ui::action(ui,Icon::Nib,tr(lang,"Brush library","الفرش"),SKY,true,self.extras.picker_open).clicked(){
+                self.extras.picker_open=true;
+            }
+            if studio_ui::action(ui,Icon::Dropper,tr(lang,"Eyedropper","القطارة"),MINT,true,false).clicked(){
+                self.active_tool_ui=ActiveToolUI::Eyedropper;
+            }
+        });
+        let [r,g,b,_]=self.brush_color;
+        let hex=format!("#{r:02X}{g:02X}{b:02X}");
+        if ui.small_button(&hex).on_hover_text(tr(lang,"Copy hex","نسخ كود اللون")).clicked(){
+            ui.ctx().copy_text(hex);
+        }
+        ui.add_space(3.);
+        let palette=|ui:&mut egui::Ui, colors:&[[u8;4]], chosen:&mut [u8;4]|{
+            let width=ui.available_width();
+            let cols=if width>=164.{6}else{4};
+            let dim=((width-4.*(cols-1) as f32)/cols as f32).floor().clamp(19.,34.);
+            for row in colors.chunks(cols){
+                ui.horizontal(|ui|{
+                    ui.spacing_mut().item_spacing.x=4.;
+                    for &rgba in row{
+                        let (rect,response)=ui.allocate_exact_size(egui::vec2(dim,dim.min(27.)),egui::Sense::click());
+                        let [r,g,b,_]=rgba;
+                        ui.painter().rect_filled(rect.shrink(1.),5.,egui::Color32::from_rgb(r,g,b));
+                        let selected=*chosen==rgba;
+                        if selected||response.hovered(){
+                            ui.painter().rect_stroke(rect,5.,egui::Stroke::new(1.5_f32,if selected{SKY}else{egui::Color32::WHITE}));
+                        }
+                        if response.on_hover_text(format!("#{r:02X}{g:02X}{b:02X}")).clicked(){*chosen=rgba;}
+                    }
+                });
+            }
+        };
+        let colors=BASIC_COLORS.map(|([r,g,b],_)|[r,g,b,255]);
+        palette(ui,&colors,&mut self.brush_color);
+        let recent=&self.config.paint.recent;
+        if !recent.is_empty(){
+            ui.separator();
+            ui.small(tr(lang,"Recent","آخر الألوان"));
+            palette(ui,&recent[..recent.len().min(12)],&mut self.brush_color);
+        }
+        ui.separator();
+        ui.small(format!("{} × {} px",self.project.width,self.project.height));
+    }
+
     pub fn color_and_symmetry(&mut self, ui: &mut egui::Ui, lang: AppLang, expanded: bool) {
         egui::CollapsingHeader::new(tr(lang, "Colors", "الألوان"))
             .default_open(expanded)
@@ -1159,5 +1209,30 @@ fn responsive_popup_grows_beyond_first_frame_and_stays_centered() {
         }
         assert!(sizes.iter().any(|h| *h > 20 && *h < 400));
         assert!(sizes.last().unwrap() > &400);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn compact_palette_fits_narrow_properties_and_shows_local_history(){
+    for lang in [AppLang::Arabic,AppLang::English] {
+        for width in [148.,180.,260.]{
+            let ctx=egui::Context::default();
+            let mut app=StickApp::new(&ctx);
+            app.brush_color=[20,70,120,255];
+            app.config.paint.recent=vec![[11,121,240,255];12];
+            let mut used=0.;
+            let out=ctx.run(Default::default(),|ctx|{
+                egui::CentralPanel::default().show(ctx,|ui|{
+                    ui.allocate_ui_with_layout(egui::vec2(width,600.),egui::Layout::top_down(egui::Align::Min),|ui|{
+                        app.quick_colors(ui,lang);
+                        used=ui.min_rect().width();
+                    });
+                });
+            });
+            assert!(used<=width+0.5,"palette used {used} of {width}");
+            assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="#144678")));
+            assert_eq!(app.brush_color,[20,70,120,255]);
+        }
     }
 }

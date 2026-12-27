@@ -8315,17 +8315,20 @@ impl eframe::App for StickApp {
                     self.config.show_right_dock=false;
                     self.config.save();
                 }
-                ui.selectable_value(&mut self.right_panel_tab,0,
-                    tr(lang,"Properties","الخصائص"));
-                ui.selectable_value(&mut self.right_panel_tab,1,
-                    tr(lang,"Sizes","المقاسات"));
-                ui.selectable_value(&mut self.right_panel_tab,3,
-                    tr(lang,"Tablet Pen","القلم"));
-                ui.selectable_value(&mut self.right_panel_tab,4,
-                    tr(lang,"Canvas Settings","الكانفا"));
-                if self.selected_media_idx.is_some() || self.selected_audio_idx.is_some() {
-                    ui.selectable_value(&mut self.right_panel_tab,2,
-                        tr(lang,"Media","وسائط"));
+                ui.spacing_mut().item_spacing.x=3.;
+                use studio_ui::{Icon,SKY,MINT,LILAC};
+                let media=self.selected_media_idx.is_some()||self.selected_audio_idx.is_some();
+                for (tab,icon,color,en,ar) in [
+                    (0,Icon::Mixer,SKY,"Properties","الخصائص"),
+                    (1,Icon::Fit,MINT,"Sizes","المقاسات"),
+                    (3,Icon::Nib,LILAC,"Tablet pen","القلم"),
+                    (4,Icon::Settings,SKY,"Canvas","الكانفا"),
+                    (2,Icon::Open,MINT,"Media","وسائط"),
+                ]{
+                    if tab==2 && !media{continue;}
+                    if studio_ui::action(ui,icon,tr(lang,en,ar),color,true,self.right_panel_tab==tab).clicked(){
+                        self.right_panel_tab=tab;
+                    }
                 }
             });
             let panel_height = ui.available_height();
@@ -8490,10 +8493,7 @@ impl eframe::App for StickApp {
                 ui.separator();
                 self.color_and_symmetry(ui,lang,true);
             }else if self.right_panel_tab==0 && self.config.show_top_bar {
-                if ui.button(tr(lang,"Open brush library","افتح مكتبة الفرش")).clicked(){
-                    self.extras.picker_open=true;
-                    ctx.request_repaint();
-                }
+                self.quick_colors(ui,lang);
             }
             ui.add_space(6.0);
                         }); // independent tool-props scroll
@@ -8522,7 +8522,7 @@ impl eframe::App for StickApp {
             ui.add(egui::TextEdit::singleline(&mut self.layer_filter)
                 .hint_text(tr(lang, "Search layers...", "ابحث عن لير..."))
                 .desired_width(f32::INFINITY));
-            egui::ScrollArea::both().id_salt("layer_dock_scroll")
+            egui::ScrollArea::vertical().id_salt("layer_dock_scroll")
                 .auto_shrink([false, false]).show(ui, |ui| {
             let selected_is_pose_rig=self.project.layers.get(self.active_layer_idx)
                 .is_some_and(|layer|layer.is_pose_rig);
@@ -8541,13 +8541,18 @@ impl eframe::App for StickApp {
                     layer_menu_action=Some((self.active_layer_idx,layer_ops::LayerAction::MoveDown));
                 }
             });
+            let can_paint=self.owns(self.active_layer_idx) && !self.view_only();
             if let Some(al) = self.project.layers.get_mut(self.active_layer_idx).filter(|layer|!layer.is_pose_rig) {
-                ui.horizontal(|ui| {
-                    ui.label(tr(lang, "Layer Opacity", "شفافية اللير"));
-                    if ui.add(egui::Slider::new(&mut al.opacity, 0.0..=1.0)).changed() {
-                        self.has_unsaved_changes = true;
+                ui.add_enabled_ui(can_paint,|ui|ui.horizontal(|ui|{
+                    ui.spacing_mut().item_spacing.x=4.;
+                    ui.small(tr(lang,"Opacity","شفافية"));
+                    let mut amount=al.opacity*100.;
+                    ui.spacing_mut().slider_width=(ui.available_width()-61.).max(32.);
+                    if ui.add(egui::Slider::new(&mut amount,0.0..=100.0).fixed_decimals(0).suffix("%")).changed() {
+                        al.opacity=amount/100.;
+                        self.has_unsaved_changes=true;
                     }
-                });
+                }));
             }
             let host_delete=self.online_session.as_ref().is_some_and(|s|s.is_host);
             let can_delete_layers = self.project.layers.iter().filter(|layer| !layer.is_pose_rig && !layer.is_perspective_guide()).count() > 1;
@@ -8557,15 +8562,15 @@ impl eframe::App for StickApp {
             for (idx, layer) in self.project.layers.iter_mut().enumerate() {
                 if !filter.is_empty() && !layer.name.to_lowercase().contains(&filter) { continue; }
                 let selected_row = self.active_layer_idx == idx;
-                let row_width = (ui.available_width() - 2.0).max(180.0);
+                let row_width = (ui.available_width() - 4.0).max(102.0);
                 egui::Frame::none()
-                    .fill(if selected_row { egui::Color32::from_rgb(34, 65, 90) }
-                        else { egui::Color32::from_rgb(37, 39, 46) })
+                    .fill(if selected_row { egui::Color32::from_rgb(73, 49, 33) }
+                        else { egui::Color32::from_rgb(46, 39, 38) })
                     .stroke(egui::Stroke::new(if selected_row { 1.4 } else { 0.5_f32 },
-                        if selected_row { egui::Color32::from_rgb(78, 183, 235) }
+                        if selected_row { egui::Color32::from_rgb(211, 151, 76) }
                         else { egui::Color32::from_gray(67) }))
                     .rounding(6.0)
-                    .inner_margin(egui::Margin::symmetric(6.0, 7.0))
+                    .inner_margin(egui::Margin::symmetric(5.0, 4.0))
                     .show(ui, |ui| {
                 ui.set_min_width(row_width - 12.0);
                 ui.set_width(row_width - 12.0);
@@ -8573,7 +8578,7 @@ impl eframe::App for StickApp {
                     let has_art = layer.is_pose_rig || layer.keyframes.values().any(|frame|
                         !frame.strokes.is_empty() || !frame.text_items.is_empty() || !frame.media_items.is_empty());
                     // Live thumbnail based on the layer's stored drawing strokes.
-                    let (thumb, _) = ui.allocate_exact_size(egui::vec2(48.0, 38.0), egui::Sense::hover());
+                    let (thumb, thumb_response) = ui.allocate_exact_size(egui::vec2(36.0, 34.0), egui::Sense::click());
                     ui.painter().rect_filled(thumb, 3.0, egui::Color32::from_gray(82));
                     let inner = thumb.shrink(3.0);
                     ui.painter().rect_filled(inner, 2.0, egui::Color32::from_gray(236));
@@ -8609,31 +8614,7 @@ impl eframe::App for StickApp {
                         ui.painter().circle_stroke(inner.center(), 5.0,
                             egui::Stroke::new(1.0_f32, egui::Color32::from_gray(150)));
                     }
-                    let (eye_rect, eye_resp) = ui.allocate_exact_size(
-                        egui::vec2(27.0,27.0),egui::Sense::click());
-                    draw_layer_status_icon(ui.painter(),eye_rect,layer.visible,true);
-                    if eye_resp.on_hover_text(tr(lang, "Show or hide layer", "أظهر أو اخفي اللير")).clicked() {
-                        dock_visibility_toggle = Some(idx);
-                    }
-                    let (lock_rect, lock_resp) = ui.allocate_exact_size(
-                        egui::vec2(27.0,27.0),egui::Sense::click());
-                    draw_layer_status_icon(ui.painter(),lock_rect,layer.locked || self.online_session.as_ref().is_some_and(|s|s.member_id()!=owned_layers::owner(layer.room_key)),false);
-                    if lock_resp.on_hover_text(tr(lang, "Lock or unlock layer", "اقفل أو افتح قفل اللير")).clicked() {
-                        dock_lock_toggle = Some(idx);
-                    }
-                    let effect_icon=egui::RichText::new("✦").color(
-                        if layer.effect==LayerEffectPreset::None {
-                            egui::Color32::from_gray(150)
-                        } else {egui::Color32::from_rgb(255,205,63)});
-                    if !layer.is_pose_rig && !layer.is_perspective_guide() && ui.add(egui::Button::new(effect_icon).frame(false))
-                        .on_hover_text(tr(lang,"Layer Effects","مؤثرات اللير")).clicked() {
-                        layer_effect_window_request=Some(idx);
-                    }
-                    if ui.add(egui::Button::new("⚙").frame(false))
-                        .on_hover_text(tr(lang,"Layer settings","إعدادات اللير")).clicked() {
-                        layer_settings_window_request=Some(idx);
-                    }
-                    let name_width=(ui.available_width()-28.0).max(64.0);
+                    let name_width=ui.available_width().max(32.);
                     let layer_response = ui.allocate_ui_with_layout(
                         egui::vec2(name_width,36.0),
                         egui::Layout::top_down(egui::Align::Min),
@@ -8648,20 +8629,23 @@ impl eframe::App for StickApp {
                                     else{self.online_participants.iter().find(|p|p.id==user).map(|p|fix_ar(&p.name)).unwrap_or_else(||format!("#{user}"))};
                                 format!("{name} • {display_name}")
                             }else{display_name};
-                            let response=ui.selectable_label(selected_row,
-                                egui::RichText::new(display_name).strong().size(14.0));
+                            let response=ui.add(egui::Label::new(
+                                egui::RichText::new(display_name.clone()).strong().size(14.0)
+                                    .color(if selected_row{studio_ui::SKY}else{studio_ui::LIGHT}))
+                                .selectable(false).truncate().sense(egui::Sense::click()))
+                                .on_hover_text(display_name);
                             let stroke_count: usize = layer.keyframes.values().map(|f| f.strokes.len()).sum();
-                            ui.label(egui::RichText::new(format!("{} {} • {} {}{}",
-                                layer.end_frame(), tr(lang, "frames", "فريم"),
-                                stroke_count, tr(lang, "strokes", "خط"),
+                            ui.add(egui::Label::new(egui::RichText::new(format!("{} {} • {} {}{}",
+                                layer.end_frame(), tr(lang, if layer.end_frame()==1 {"frame"}else{"frames"}, "فريم"),
+                                stroke_count, tr(lang, if stroke_count==1 {"stroke"}else{"strokes"}, "خط"),
                                 if layer.is_pose_rig { " • RIG" }
                                 else if layer.is_perspective_guide() { " • GRID" }
                                 else if layer.is_guide { " • GUIDE" }
                                 else if layer.is_reference { " • REF" } else { "" }))
-                                .small().color(egui::Color32::from_gray(160)));
+                                .small().color(egui::Color32::from_gray(180))).truncate());
                             response
                         },
-                    ).inner;
+                    ).inner.union(thumb_response);
                     if layer_response.clicked() && layer.is_perspective_guide() {
                         self.settings_tab=6;self.show_settings_dialog=true;
                     } else if layer_response.clicked() && !layer.is_pose_rig {
@@ -8739,8 +8723,37 @@ impl eframe::App for StickApp {
                             ui.close_menu();
                         }
                     });
+                });
+                ui.horizontal(|ui|{
+                    ui.spacing_mut().item_spacing.x=2.;
+                    ui.spacing_mut().button_padding=egui::vec2(1.,1.);
+                    let cell=((ui.available_width()-8.)/5.).clamp(17.,28.);
+                    let (eye_rect, eye_resp) = ui.allocate_exact_size(
+                        egui::vec2(cell,24.0),egui::Sense::click());
+                    draw_layer_status_icon(ui.painter(),eye_rect,layer.visible,true);
+                    if eye_resp.on_hover_text(tr(lang, "Show or hide layer", "أظهر أو اخفي اللير")).clicked() {
+                        dock_visibility_toggle = Some(idx);
+                    }
+                    let (lock_rect, lock_resp) = ui.allocate_exact_size(
+                        egui::vec2(cell,24.0),egui::Sense::click());
+                    draw_layer_status_icon(ui.painter(),lock_rect,layer.locked || self.online_session.as_ref().is_some_and(|s|s.member_id()!=owned_layers::owner(layer.room_key)),false);
+                    if lock_resp.on_hover_text(tr(lang, "Lock or unlock layer", "اقفل أو افتح قفل اللير")).clicked() {
+                        dock_lock_toggle = Some(idx);
+                    }
+                    let effect_icon=egui::RichText::new("✦").color(
+                        if layer.effect==LayerEffectPreset::None {
+                            egui::Color32::from_gray(150)
+                        } else {egui::Color32::from_rgb(255,205,63)});
+                    if !layer.is_pose_rig && !layer.is_perspective_guide() && ui.add_sized([cell,24.],egui::Button::new(effect_icon).frame(false))
+                        .on_hover_text(tr(lang,"Layer Effects","مؤثرات اللير")).clicked() {
+                        layer_effect_window_request=Some(idx);
+                    }
+                    if ui.add_sized([cell,24.],egui::Button::new("⚙").frame(false))
+                        .on_hover_text(tr(lang,"Layer settings","إعدادات اللير")).clicked() {
+                        layer_settings_window_request=Some(idx);
+                    }
                     if ui.add_enabled(host_delete || layer.is_perspective_guide() || (can_delete_layers && !layer.locked && !layer.is_pose_rig),
-                        egui::Button::new("×"))
+                        egui::Button::new(egui::RichText::new("×").size(16.).color(studio_ui::ROSE)).min_size(egui::vec2(cell,24.)).frame(false))
                         .on_hover_text(tr(lang, "Delete Layer", "احذف اللير")).clicked() {
                         self.pending_delete_layer = Some(idx);
                     }
@@ -8752,12 +8765,11 @@ impl eframe::App for StickApp {
                 if self.online_session.is_some() {
                     ui.add_space(12.0);
                     ui.separator();
-                    ui.label(egui::RichText::new(tr(lang, "ROOM MEMBERS", "الناس اللي في الغرفة"))
+                    ui.label(egui::RichText::new(tr(lang, "People", "الأعضاء"))
                         .strong().color(egui::Color32::from_rgb(103, 208, 239)));
-                    ui.small(tr(lang, "Colors are unique per participant. Levels are self-reported by each PC.",
-                        "كل مشارك له لون مميز؛ المستويات بيبلغ بيها الجهاز ومش موثّقة بسيرفر."));
+                    ui.small(tr(lang,"Levels are self-reported","المستوى من جهاز العضو"));
                     for participant in &self.online_participants {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let c = participant.color;
                             let color = egui::Color32::from_rgb(c[0],c[1],c[2]);
                             room_ui::avatar(ui,participant,&self.room_view.avatars);
@@ -9250,6 +9262,7 @@ impl eframe::App for StickApp {
                         .map(|l| timeline_navigation::neighbors(
                             &l.keyframes, self.current_frame, self.timeline_length))
                         .unwrap_or_default();
+                    if ui.available_rect_before_wrap().width()<254. {ui.end_row();}
                     ui.horizontal(|ui| {
                         if control(ui,Icon::PreviousKey,"",LILAC,prev.is_some(),false)
                             .on_hover_text(tr(lang, "Previous keyframe on this layer", "الكي فريم السابق في اللير"))
@@ -9296,7 +9309,7 @@ impl eframe::App for StickApp {
                     }
                     if studio_ui::action(ui,Icon::Motion,tr(lang,"Motion path","مسار الحركة"),SKY,true,self.path_editor.is_some()).clicked(){self.open_motion_path(ctx);}
                     if studio_ui::action(ui,Icon::Palette,tr(lang,"Frame marks","علامات الفريمات"),LILAC,true,false).clicked(){edit_marks=true;}
-                    ui.separator();
+                    if ui.available_rect_before_wrap().width()<140. {ui.end_row();}else{ui.separator();}
                     ui.group(|ui|{
                         ui.horizontal(|ui|{
                             ui.label("FPS");

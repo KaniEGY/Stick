@@ -5,7 +5,7 @@ pub const SKY:C=C::from_rgb(255,198,107);
 pub const MINT:C=C::from_rgb(91,223,183);
 pub const LILAC:C=C::from_rgb(242,165,134);
 pub const ROSE:C=C::from_rgb(255,139,151);
-const LIGHT:C=C::from_rgb(255,242,216);
+pub const LIGHT:C=C::from_rgb(255,242,216);
 const MUTED:C=C::from_rgb(213,189,167);
 
 pub fn chrome(style:&mut egui::Style) {
@@ -40,7 +40,7 @@ pub enum Icon {
     Draw, Animate, Online, Open, Update, Help, Heart, Chat, Arrow, Settings,
     First, Back, Play, Pause, Next, Last, PreviousKey, NextKey, Delete, Extend,
     Key, Blank, Loop, Undo, Redo, Erase, Nib,
-    Mic, Speaker, Headphones, Mixer, Muted, AddLayer, Duplicate, Up, Down, Onion, Save, Export, Fit, Motion, Palette,
+    Mic, Speaker, Headphones, Mixer, Muted, AddLayer, Duplicate, Up, Down, Onion, Save, Export, Fit, Motion, Palette, Dropper,
 }
 
 pub fn icon(painter:&Painter,center:Pos2,size:f32,kind:Icon,ink:C) {
@@ -86,6 +86,12 @@ pub fn icon(painter:&Painter,center:Pos2,size:f32,kind:Icon,ink:C) {
         Save=>{path(&[(-9.,-9.),(5.,-9.),(9.,-5.),(9.,9.),(-9.,9.),(-9.,-9.)]);path(&[(-5.,-8.),(-5.,-2.),(4.,-2.),(4.,-8.)]);path(&[(-5.,9.),(-5.,3.),(5.,3.),(5.,9.)]);}
         Export=>{path(&[(-9.,3.),(-9.,9.),(9.,9.),(9.,3.)]);path(&[(0.,4.),(0.,-10.)]);path(&[(-6.,-4.),(0.,-10.),(6.,-4.)]);}
         Fit=>for dx in [-1.,1.]{for dy in [-1.,1.]{path(&[(4.*dx,8.*dy),(10.*dx,8.*dy),(10.*dx,2.*dy)]);}},
+        Dropper=>{
+            path(&[(-8.,4.),(1.,-5.),(5.,-1.),(-4.,8.),(-8.,8.),(-8.,4.)]);
+            path(&[(-1.,-7.),(7.,1.)]);
+            path(&[(2.,-5.),(6.,-9.),(9.,-9.),(9.,-6.),(5.,-2.)]);
+            painter.circle_filled(p(-9.,10.),1.4*s,ink);
+        }
         Motion=>{path(&[(-8.,6.),(-6.,0.),(-2.,-3.),(3.,0.),(8.,-6.)]);for (x,y) in [(-8.,6.),(8.,-6.)]{painter.circle_filled(p(x,y),3.*s,ink);}}
         Palette=>{for (x,y) in [(-5.,-5.),(5.,-5.),(5.,5.),(-5.,5.)]{painter.circle_stroke(p(x,y),3.5*s,line);}}
         Draw=>{
