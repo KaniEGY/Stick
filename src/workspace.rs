@@ -211,8 +211,8 @@ impl StickApp {
         let entries=self.recovery_cache.get_or_insert_with(persistence::atomic_save::list_recovery_snapshots);
         let now=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         egui::Window::new(tr(lang,"Recover a project","استرجاع مشروع"))
-            .open(&mut open).collapsible(false).default_width(480.)
-            .anchor(egui::Align2::CENTER_CENTER,[0.,0.]).show(ctx,|ui|{
+            .open(&mut open).collapsible(true).default_width(480.)
+            .movable(true).show(ctx,|ui|{
                 room_ui::paragraph(ui,lang,"Independent copies expire after 10 hours. Save restored work as a project.",
                     "نسخ الاسترجاع بتتحذف بعد ١٠ ساعات. احفظ النسخة اللي رجّعتها كمشروع مستقل.",studio_ui::MINT);
                 save=crate::versions::version_controls(ui,&mut self.versions,lang,editor,self.recovery_job.is_some() || self.current_stroke.is_some() || self.shape_drag_start.is_some());
@@ -303,8 +303,8 @@ impl StickApp {
         if !self.show_exit_dialog {return;}
         let mut open=true;
         egui::Window::new(tr(lang,"Save before exiting?","تحب تحفظ قبل الخروج؟"))
-            .open(&mut open).collapsible(false).resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER,[0.,0.]).show(ctx,|ui|{
+            .open(&mut open).collapsible(true).resizable(true)
+            .movable(true).show(ctx,|ui|{
                 ui.horizontal_wrapped(|ui|{
                     let save=ui.button(tr(lang,"Save and exit","احفظ واخرج")).clicked();
                     let discard=ui.button(tr(lang,"Exit without saving","اخرج من غير حفظ")).clicked();

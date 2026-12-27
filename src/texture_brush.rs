@@ -15,7 +15,6 @@ const AREA: usize = SIZE * SIZE;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum TextureBrush {
     Watercolor,
-    Marker,
     Airbrush,
     Sketch,
     Graphite,
@@ -93,14 +92,13 @@ impl TextureBrush {
             let v = (2.0 * y as f32 + 1.0) / SIZE as f32 - 1.0;
             // Clockwise vertices in canvas coordinates; signed distance to the
             // nearest side also gives polygon tips a naturally broken edge.
-            // Marker and calligraphy deliberately own a chisel footprint so
-            // they cannot look like the ordinary round 2D pen.
-            let inside = if matches!(self, Self::Calligraphy | Self::Marker) {
-                let angle:f32=if self==Self::Calligraphy {0.50}else{0.34};
+            // Calligraphy has a fixed chisel footprint.
+            let inside = if self==Self::Calligraphy {
+                let angle:f32=0.50;
                 let (sin,cos)=angle.sin_cos();
                 let dx=u*cos+v*sin;
                 let dy=-u*sin+v*cos;
-                let half_h=if self==Self::Calligraphy {0.34}else{0.52};
+                let half_h=0.34;
                 (1.0-dx.abs()).min(half_h-dy.abs())
             } else if polygon.is_empty() {
                 1.0 - u.hypot(v)
@@ -126,7 +124,7 @@ impl TextureBrush {
                     let wobble=noise((x*7+y*17+27_001) as u32);
                     ((inside+0.10)*3.2-wobble*0.26).clamp(0.0,1.0)
                 }
-                Self::Marker | Self::Calligraphy =>
+                Self::Calligraphy =>
                     ((inside-0.01)*18.0).clamp(0.0,1.0),
                 Self::Sketch | Self::Graphite | Self::SoftSketch | Self::SketchBrush =>
                     ((inside-0.02)*7.0-grain*0.28).clamp(0.0,1.0),
@@ -157,10 +155,6 @@ impl TextureBrush {
                     let paper=noise((x*19+y*23+10_007) as u32);
                     let bloom=noise((x/3+y/3*SIZE+55_001) as u32);
                     (0.18+0.35*paper+0.17*bloom)*radial.max(0.45)
-                }
-                Self::Marker => {
-                    let fiber=noise((x*3+y*29+12_343) as u32);
-                    0.82+0.15*fiber
                 }
                 Self::Airbrush => {
                     let spray=noise((x*41+y*67+80_003) as u32);
@@ -260,7 +254,6 @@ impl TextureBrush {
             Self::Calligraphy => 0.10,
             Self::SoftSketch => 0.12,
             Self::SketchBrush => 0.11,
-            Self::Marker => 0.10,
         }
     }
 
@@ -285,7 +278,6 @@ impl TextureBrush {
         let (preset_wide,preset_tall)=match self {
             Self::Watercolor=>(1.18,1.10),
             Self::Bristle=>(0.68,1.24),
-            Self::Marker=>(1.28,0.62),
             Self::Mist=>(2.15,2.15),
             Self::SoftShade=>(1.55,1.55),
             Self::Airbrush=>(1.55,1.55),
@@ -365,7 +357,6 @@ impl TextureBrush {
                 Self::Mist=>0.035+0.095*pressure,
                 Self::SoftShade=>0.04+0.25*pressure.powf(1.4),
                 Self::Watercolor=>(0.13+0.24*pressure)*(0.82+0.18*variation),
-                Self::Marker=>(0.42+0.24*pressure)*(0.92+0.08*variation),
                 Self::Airbrush=>(0.05+0.16*pressure)*(0.82+0.18*variation),
                 Self::Sketch=>(0.15+0.40*pressure)*(0.72+0.28*variation),
                 Self::Graphite=>(0.08+0.62*pressure.powf(1.45))*(0.72+0.28*variation),
@@ -442,6 +433,11 @@ impl TextureBrush {
         painter.add(egui::Shape::mesh(mesh));
     }
 
+    pub(crate) fn cover(self, coat:&mut crate::coverage::Coat,stroke:&Stroke){
+        let mask=self.mask(stroke.tip_shape);
+        self.stamps(stroke,|s|coat.stamp(s.center,s.along,s.across,s.flow,mask,[SIZE,SIZE]));
+    }
+
     pub fn export(self, target: &mut Pixmap, stroke: &Stroke, alpha: u8, transform: Transform) {
         let mut tip = Pixmap::new(SIZE as u32, SIZE as u32).unwrap();
         for (px, &a) in tip
@@ -512,7 +508,7 @@ mod tests {
         let variants=[
             TextureBrush::Velvet,TextureBrush::Mist,TextureBrush::SoftShade,
             TextureBrush::Bristle,TextureBrush::Linen,
-            TextureBrush::Watercolor,TextureBrush::Marker,TextureBrush::Airbrush,
+            TextureBrush::Watercolor,TextureBrush::Airbrush,
             TextureBrush::Sketch,TextureBrush::Graphite,TextureBrush::Dry,
             TextureBrush::Chalk,TextureBrush::Charcoal,TextureBrush::Pastel,
             TextureBrush::Calligraphy,TextureBrush::SoftSketch,
@@ -612,9 +608,9 @@ mod tests {
     }
 
     #[test]
-    fn graphite_mask_has_paper_tooth_and_lower_density_than_marker() {
+    fn graphite_mask_has_paper_tooth_and_lower_density_than_solid_ink() {
         let graphite=TextureBrush::Graphite.make_mask(BrushTipShape::Round);
-        let marker=TextureBrush::Marker.make_mask(BrushTipShape::Round);
+        let marker=[255u8;AREA]; // The continuous marker uses a solid interior.
         let mut graphite_gaps=0usize;
         let mut marker_gaps=0usize;
         let mut graphite_sum=0u32;

@@ -1,4 +1,4 @@
-# Stick 6.0.0
+# Stick 6.1.0
 
 **Stick من صنع هادي** · **Created by Hady** · [ابلكاش انميشن على يوتيوب](https://www.youtube.com/@%D8%A7%D8%A8%D9%84%D9%83%D8%A7%D8%B4-%D8%A7%D9%86%D9%85%D9%8A%D8%B4%D9%86)
 
@@ -6,35 +6,38 @@
 
 ### إيه الجديد؟
 
-- عشان تستخدموا المشاركة والصوت الجديد، اختاروا «تحديث البرنامج» من الرئيسية على كل أجهزة الغرفة.
-- افتح الفرش من نص الشريط العلوي واختار «اسكتش». أضفنا تخطيط خفيف 2H، سنون HB، رصاص غامق 6B، تهشير وتظليل جانبي. لو عايز القلم يتبع إيدك مباشرة، افتح «الثبات وشكل السن» وفعّل «استجابة فورية».
-- المعاينة التلقائية بتستخدم Lyon لضغط القلم، وWGPU للخامات المدعومة على الأجهزة المتوافقة. وضع «الأداء» بيخفف المعاينة أكتر. الرسم المحفوظ بيحتفظ بتفاصيل الخط.
-- بدّل بين شبكة الأيقونات والقائمة من أعلى الأدوات. وقف على أيقونة عشان تشوف وظيفتها. جرّب Ctrl+Shift+N لطبقة جديدة، Ctrl+J لنسخ طبقتك، Ctrl+1 لعرض 100%، وR لعرض الكانفا كاملة.
-- من «الأعضاء» افتح أيقونة أجهزة الصوت لاختيار المايك والسماعة. لكل عضو مستوى صوت عندك من 0% لحد 200% وزر كتم محلي. المضيف والمشرف المصرّح له يقدروا يكتموا للجميع. اختيار الأجهزة للجلسة الحالية.
-- في غرف الإنترنت، بعد لصق الدعوة أو اختيار غرفة، فعّل «مشاركة بيانات الغرفة • P2P» وحدّد حد الرفع. الأعضاء المشاركين يقدروا يوزعوا أجزاء من المشروع عند الدخول، ويتبادلوا معاينات الرسم والصوت لما الاتصال مناسب. المضيف بيفضل مسؤول عن التعديلات النهائية والصلاحيات وبيكمّل الأجزاء الناقصة. تابع البنج وحركة البيانات من «الأعضاء».
-- المشاركة اختيارية للغرفة الحالية، بتستهلك من باقتك وممكن يظهر عنوان IP للأعضاء. حد الرفع يخص بيانات المشاركة الإضافية، ومش كل استهلاك البرنامج. مش لازم تفعّلها عشان تدخل.
-- المضيف يقدر يفعّل «مضيف بديل عند الانقطاع». الإنقاذ التلقائي محتاج ضيفين على الأقل، وكل الضيوف مفعّلين المشاركة ومتصلين ببعض وبلغوا بفقد الاتصال. الغرفة بتكمل من آخر نسخة وصلت للبديل، وممكن آخر تغييرات ما تكونش لحقت تتزامن. احفظ نسخة محلية من الشغل المهم.
+- اختار «تحديث البرنامج» من الرئيسية. لو بتشتغلوا أونلاين، حدّثوا أجهزة الغرفة عشان تظهر الفرش بنفس الشكل.
+- حدّد فريمات بـ Ctrl واسحب أي واحد منها. أول فريم في الترتيب هيروح لمكان الإفلات والباقي وراه. الفريمات المشغولة بتتزق لقدّام. اضغط Alt وقت الإفلات للنسخ.
+- اسحب «علامات الفريمات» من العنوان، غيّر حجمها من الركن أو اطوِها بالسهم. سيبها مفتوحة وغيّر التحديد وطبّق العلامة من غير ما تفتحها كل مرة.
+- أيقونة الفريمين وعلامة الجمع بتزوّد 24 فريم على اللير المحدد. قف عليها بالماوس عشان تشوف وظيفتها.
+- الصورة بتبدأ بفريم واحد وتقدر تمدها من شريطها. الفيديو بياخد مدته بس. المصغرات بتتحمّل في الخلفية للملفات المحلية المتاحة.
+- حركة القلم مباشرة تلقائيًا، ولو محتاج تثبيت زوّد «الثبات» من الفرش. أجزاء الخط الطويل بتتخزّن عشان نقلّل شغل الرسم المتكرر.
+- تنبيه متحرّك عند زيادة المستوى مع 50 عبارة جديدة بالمصري والإنجليزي، وأيقونات للبيت ويوتيوب وإنستجرام.
+- ربط ديسكورد اختياري للهوية المحلية. تفعيل الزر العام في انتظار تسجيل تطبيق Stick عند ديسكورد. النسخ السحابي لسه عن طريق جوجل درايف.
 
 ### المشاكل اللي اتصلحت
 
-- قلّلنا التأخير بين المؤشر وطرف الفرشة مع الزوم، وكلفة إعادة تجهيز الخطوط الطويلة عند التحريك والتكبير.
-- اختصرنا العناوين، وضبطنا أزرار الطبقات والفريمات في المساحات الضيقة. من يمين اللوحة اختار لون من الباليتة أو آخر ألوان استخدمتها. اضغط كود اللون لنسخه.
-- كتم الغرفة بيشتغل على صوت المشاركة كمان، وبيفضل فعّال مع نقل الاستضافة.
+- إصلاح استخدام صورة المعاينة بعد إغلاق «مسار الحركة» أو إنشاء الفريمات.
+- صفوف التايم لاين مبقتش تتحرك بعد أول تحديد، واستيراد صورة أو فيديو مش بيمد الفريمات في الليرات التانية.
+- تقليل تهنيج خطوط الحبر الطويلة بضغط قلم متغيّر. شفافية الفرشة الراستر في نفس الضغطة مبقتش تتراكم عند التقاطع. ارفع القلم وابدأ خط جديد عشان تغمّق.
+- الأونلاين بيحتفظ بتفاصيل أكتر قرب سن القلم وبيتخطى معاينات المؤشر والخط اللي اتبدلت قبل العرض، مع الحفاظ على ترتيب التعديلات.
 
 ## English (US)
 
 ### What's new
 
-- Check for updates on the home screen on all devices in the room to use peer sharing and the new audio controls.
-- Open the brush picker and choose Sketch for 2H, HB, 6B, Crosshatch and Side shading. Turn on Direct input in Stabilizer, tip & dynamics to skip positional smoothing while retaining pressure.
-- Hybrid previews use Lyon for pressure ink and WGPU on supported texture paths with a software fallback. Performance mode further reduces preview work. The saved stroke retains its detail.
-- Switch the tool rail between a grid and a list. Hover over icons for hints. Use Ctrl+Shift+N for a new layer, Ctrl+J to duplicate your layer, Ctrl+1 for 100% and R to fit the canvas.
-- Open People to choose input and output devices for this session. Set each person's local volume from 0% to 200% or mute just for yourself. Hosts and authorized moderators can mute for the room.
-- On Internet rooms, select Share room data · P2P after pasting an invite or choosing a room. Participating guests can exchange verified project pieces during admission, voice and live ink previews where links are suitable. The host remains responsible for committed edits, permissions and missing pieces. See People for latency and traffic.
-- Sharing is optional per room. It uses data and may reveal your IP address to peers. The upload limit covers shared payload only.
-- Hosts can enable a backup for unexpected disconnects. Recovery requires at least two guests, all sharing, connected to each other and reporting the loss. It resumes from the backup's last synced copy. Recent edits may be missing. Keep a local save of important work.
+- Choose Check for updates on the home screen. Update everyone in the room for consistent brush rendering.
+- Ctrl-click frames, then drag any selected cell. The first selected frame in timeline order lands at the drop point. The rest follow consecutively, pushing occupied keys forward. Hold Alt on drop to copy.
+- Move, resize or collapse Frame marks and keep it open while selecting and marking more frames.
+- Hover the stacked frames and plus icon to find the command that adds 24 frames to the active layer.
+- Images start at one frame and can be extended from the clip lane. Videos use their own duration. Available local media gets background thumbnails.
+- Direct input is now the default. Increase Stabilizer for extra smoothing. Long ink strokes reuse painted regions.
+- An animated level notification includes 50 new lines in English and Egyptian Arabic. Look for the updated Home, YouTube and Instagram icons.
+- Optional local Discord identity linking is ready for developer setup. Public activation needs a registered Stick application ID. Google Drive still handles cloud backups.
 
 ### Bugs fixed
 
-- Reduced zoom-dependent tip lag, cached long pressure outlines and fixed tight spacing around layer and timeline controls. Pick recent colors in the right dock and click the hex value to copy it.
-- Room mutes also apply to direct audio and carry over on host transfer.
+- Closing Motion path or creating frames no longer replays a released preview texture.
+- Timeline rows stay put after the first selection. Importing media preserves other layers and their exposures.
+- Dense tablet ink avoids expensive outline triangulation. Translucent raster strokes keep one coat per pen contact, with fresh ink on the next stroke.
+- Room previews preserve more detail near the nib and skip superseded pointer samples while retaining ordered project edits.

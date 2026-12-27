@@ -229,9 +229,9 @@ impl StickApp {
         egui::Window::new(tr(lang, "Admin privileges", "صلاحيات الأدمن"))
             .id("system_vip".into())
             .open(&mut show)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
+            .collapsible(true)
+            .resizable(true)
+            .movable(true)
             .frame(
                 egui::Frame::window(&ctx.style())
                     .fill(C::from_rgb(12, 24, 40))

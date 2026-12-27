@@ -17,9 +17,18 @@ pub struct Preview {
 
 fn sample(points: &[StrokePoint]) -> Vec<[f32; 2]> {
     let n = points.len().min(LIMIT);
+    // Keep a high resolution nib even after thousands of tablet samples.
+    // Older points stay bounded by the existing wire budget.
+    let tail = if points.len() > LIMIT { 16 } else { 0 };
+    let prefix = n - tail;
     (0..n)
         .map(|i| {
-            let p = &points[i * (points.len() - 1) / (n - 1).max(1)];
+            let index = if i < prefix {
+                i * (points.len() - tail - 1) / (prefix - 1).max(1)
+            } else {
+                points.len() - n + i
+            };
+            let p = &points[index];
             [p.x, p.y]
         })
         .collect()
@@ -159,6 +168,7 @@ mod tests {
         assert_eq!(p.points.len(), LIMIT);
         assert_eq!(p.points[0][0], 0.);
         assert_eq!(p.points.last().unwrap()[0], 19999.);
+        assert_eq!(p.points[LIMIT - 2][0], 19998.);
         assert_eq!(tx.next(0, 0, 1, Some(&s), now), None);
         assert_eq!(tx.next(0, 0, 1, None, now), Some(None));
         assert_eq!(tx.next(0, 0, 1, None, now), None);

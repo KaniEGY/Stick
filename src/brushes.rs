@@ -577,6 +577,7 @@ fn draw_stroke_impl<F: Fn(egui::Pos2) -> egui::Pos2>(
     // an artificial halo when its own combined opacity is zero.
     if eff_alpha == 0 { return; }
 
+    if crate::coverage::preview(painter,stroke,scale,&|p|to_screen(p+egui::vec2(ox,oy)),[c[0],c[1],c[2],eff_alpha],false){return;}
     if crate::custom_brush::preview(
         painter,
         stroke,
@@ -823,6 +824,20 @@ mod viewport_tests {
         let shapes = ctx.tessellate(result.shapes, result.pixels_per_point);
         let covered = |p: egui::Pos2| shapes.iter().any(|shape| {
             let egui::epaint::Primitive::Mesh(mesh) = &shape.primitive else { return false };
+            // Sample the actual coverage of a textured quad, not the entire
+            // rectangular tile (which includes fully transparent gaps).
+            if mesh.texture_id!=egui::TextureId::default(){
+                let Some((_,delta))=result.textures_delta.set.iter().find(|(id,_)|*id==mesh.texture_id) else{panic!("missing tile");};
+                let egui::ImageData::Color(image)=&delta.image else{panic!("expected alpha tile")};
+                return mesh.vertices.chunks_exact(4).any(|quad|{
+                    let rect=egui::Rect::from_two_pos(quad[0].pos,quad[2].pos);
+                    if !rect.contains(p){return false;}
+                    let uv=(p-rect.min)/rect.size();
+                    let [w,h]=image.size;
+                    let pixel=image[((uv.x*w as f32)as usize % w,(uv.y*h as f32)as usize % h)];
+                    pixel.a()>0 && quad[0].color.a()>0
+                });
+            }
             mesh.indices.chunks_exact(3).any(|ix| {
                 let vertex = |i: usize| mesh.vertices[ix[i] as usize].pos;
                 let (a,b,c) = (vertex(0), vertex(1), vertex(2));

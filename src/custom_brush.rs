@@ -449,6 +449,18 @@ pub fn preview(
     true
 }
 
+pub(crate) fn cover(coat:&mut crate::coverage::Coat,stroke:&Stroke)->bool {
+    let Some(id)=stroke_custom_id(stroke) else{return false};
+    let Ok(map)=runtime().read() else{return false};
+    let Some(brush)=map.get(id) else{return false};
+    if !brush.meta.disabled_reason.is_empty()||brush.tips.is_empty(){return true;}
+    emit_stamps(stroke,brush,None,|s|{
+        let tip=&brush.tips[s.tip_index];
+        coat.stamp(s.center,s.along,s.across,s.flow,&tip.data,[tip.width as usize,tip.height as usize]);
+    });
+    true
+}
+
 pub fn export(
     target:&mut Pixmap,
     stroke:&Stroke,

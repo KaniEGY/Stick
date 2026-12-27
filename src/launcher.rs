@@ -8,8 +8,8 @@ impl StickApp {
         let lang=self.config.lang;
         let rtl=lang==AppLang::Arabic;
         if self.discard_pending && self.has_unsaved_changes {
-            egui::Window::new(tr(lang,"Discard changes?","حذف التعديلات؟")).resizable(false).collapsible(false)
-                .anchor(egui::Align2::CENTER_CENTER,[0.,0.]).show(ctx,|ui|{
+            egui::Window::new(tr(lang,"Discard changes?","حذف التعديلات؟")).resizable(true).collapsible(true)
+                .movable(true).show(ctx,|ui|{
                 ui.label(tr(lang,"Only unsaved changes will be discarded. Saved files stay on disk.","هتحذف التعديلات غير المحفوظة بس. الملف المحفوظ هيفضل زي ما هو."));
                 ui.horizontal(|ui|{
                     if ui.button(tr(lang,"Cancel","إلغاء")).clicked() || ui.input(|i|i.key_pressed(egui::Key::Escape)){self.discard_pending=false;}
@@ -54,9 +54,14 @@ impl StickApp {
                             ui.label(RichText::new(tr(lang,"Created by Hady","من صنع هادي"))
                                 .size(13.).color(C::from_rgb(244,211,165)));
                             ui.label(RichText::new("•").color(C::from_rgb(172,138,102)));
-                            ui.visuals_mut().hyperlink_color=SKY;
-                            ui.hyperlink_to(RichText::new(tr(lang,"Ablikash Animation on YouTube",
-                                "ابلكاش انميشن على يوتيوب")).size(13.),crate::creator::CHANNEL_URL);
+                            for (icon,caption,color,url) in [
+                                (Icon::YouTube,tr(lang,"Ablikash Animation on YouTube","ابلكاش انميشن على يوتيوب"),C::from_rgb(244,48,57),crate::creator::CHANNEL_URL),
+                                (Icon::Instagram,"Instagram · @ablikash".to_string(),C::from_rgb(251,120,178),crate::INSTAGRAM_URL),
+                            ]{
+                                if crate::studio_ui::action(ui,icon,caption,color,true,false).clicked(){
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                                }
+                            }
                         });
                         ui.separator();
                         ui.add_space(5.);
@@ -160,8 +165,8 @@ impl StickApp {
     pub(crate) fn project_notice(&mut self,ctx:&egui::Context) {
         if self.show_project_notice {
             egui::Window::new(fix_ar(&self.project_notice_title))
-                .collapsible(false).resizable(false).default_width(470.)
-                .anchor(egui::Align2::CENTER_CENTER, [0.,0.]).show(ctx,|ui|{
+                .collapsible(true).resizable(true).default_width(470.)
+                .movable(true).show(ctx,|ui|{
                     egui::ScrollArea::vertical().max_height(285.).show(ui,|ui|{
                         let ink=ui.visuals().text_color();
                         for line in self.project_notice_body.lines() {

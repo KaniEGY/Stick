@@ -40,7 +40,7 @@ pub enum Icon {
     Draw, Animate, Online, Open, Update, Help, Heart, Chat, Arrow, Settings,
     First, Back, Play, Pause, Next, Last, PreviousKey, NextKey, Delete, Extend,
     Key, Blank, Loop, Undo, Redo, Erase, Nib,
-    Mic, Speaker, Headphones, Mixer, Muted, AddLayer, Duplicate, Up, Down, Onion, Save, Export, Fit, Motion, Palette, Dropper,
+    YouTube, Instagram, ExtraFrames, Home, Mic, Speaker, Headphones, Mixer, Muted, AddLayer, Duplicate, Up, Down, Onion, Save, Export, Fit, Motion, Palette, Dropper,
 }
 
 pub fn icon(painter:&Painter,center:Pos2,size:f32,kind:Icon,ink:C) {
@@ -59,6 +59,27 @@ pub fn icon(painter:&Painter,center:Pos2,size:f32,kind:Icon,ink:C) {
             if filled {ink} else {C::TRANSPARENT},line));
     };
     match kind {
+        YouTube=>{
+            painter.rect_filled(Rect::from_min_max(p(-12.,-8.5),p(12.,8.5)),4.8*s,ink);
+            painter.add(Shape::convex_polygon(vec![p(-2.7,-4.2),p(4.8,0.),p(-2.7,4.2)],C::WHITE,Stroke::NONE));
+        }
+        Instagram=>{
+            painter.rect_stroke(Rect::from_min_max(p(-10.,-10.),p(10.,10.)),5.8*s,line);
+            painter.circle_stroke(center,4.7*s,line);
+            painter.circle_filled(p(5.8,-5.8),1.35*s,ink);
+        }
+        ExtraFrames=>{
+            path(&[(-6.,-8.),(-6.,-10.),(10.,-10.),(10.,3.),(8.,3.)]);
+            painter.rect_stroke(Rect::from_min_max(p(-11.,-5.),p(5.,9.)),2.*s,line);
+            path(&[(-6.5,2.),(0.5,2.)]);
+            path(&[(-3.,-1.5),(-3.,5.5)]);
+        }
+        Home=>{
+            painter.add(Shape::convex_polygon(vec![p(-8.,-1.),p(0.,-8.),p(8.,-1.),p(8.,8.),p(-8.,8.)],ink.gamma_multiply(0.17),Stroke::NONE));
+            path(&[(-11.,0.),(-1.,-9.),(1.,-9.),(11.,0.)]);
+            path(&[(-8.,-2.),(-8.,8.),(-7.,9.),(-2.6,9.),(-2.6,2.),(2.6,2.),(2.6,9.),(7.,9.),(8.,8.),(8.,-2.)]);
+            painter.circle_filled(p(0.,-3.),1.65*s,ink);
+        }
         Mic=>{
             painter.rect_stroke(Rect::from_min_max(p(-3.6,-10.),p(3.6,2.)),3.5*s,line);
             path(&[(-7.,-2.),(-7.,1.),(-5.,4.),(-2.,5.5),(2.,5.5),(5.,4.),(7.,1.),(7.,-2.)]);

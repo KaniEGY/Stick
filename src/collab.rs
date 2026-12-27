@@ -1220,7 +1220,11 @@ impl OnlineSession {
         (*original!=*document).then(||original.clone())
     }
 
-    pub fn events(&self) -> Vec<OnlineEvent> { self.event_rx.try_iter().collect() }
+    pub fn events(&self) -> Vec<OnlineEvent> {
+        let mut batch:Vec<_>=self.event_rx.try_iter().collect();
+        compact_live_events(&mut batch);
+        batch
+    }
 
     pub fn wake_on_cursor(&self, setup: impl FnOnce() -> Box<dyn Fn() + Send + Sync>) {
         self.cursor_wake.get_or_init(setup);
@@ -2337,4 +2341,28 @@ mod succession {
         let outcome=exercise(false);
         let _=writeln!(std::io::stdout(),"Stick external relay exercise: {outcome:?}");
     }
+}
+
+// Collapse obsolete cursor/sketch samples only within contiguous runs.
+// Preserve every reliable edit and all roster, permission and clear boundaries.
+fn compact_live_events(events:&mut Vec<OnlineEvent>){
+    if events.len()<2{return;}
+    let mut latest=std::collections::HashSet::new();
+    events.reverse();
+    events.retain(|event|match event{
+        OnlineEvent::Sketch{id,preview:Some(_)}=>latest.insert((*id,true)),
+        OnlineEvent::Cursor{id,position:Some(_),..}=>latest.insert((*id,false)),
+        _=>{latest.clear();true}
+    });
+    events.reverse();
+}
+#[test]
+fn preview_backlog_respects_control_and_clear_boundaries(){
+    let s=crate::build_geometric_stroke(crate::GeometricShapeKind::StraightLine,egui::pos2(0.,0.),egui::pos2(9.,8.),[4,5,6,255],4.);
+    let preview=crate::live_ink::Sender::default().next(0,0,1,Some(&s),Instant::now()).unwrap();
+    let ink=|id|OnlineEvent::Sketch{id,preview:preview.clone()};
+    let mut v=vec![ink(1),ink(1),ink(2),ink(1),OnlineEvent::Members(2),ink(1),ink(1),OnlineEvent::Sketch{id:1,preview:None},ink(1)];
+    compact_live_events(&mut v);
+    assert!(matches!(v.as_slice(),[OnlineEvent::Sketch{id:2,..},OnlineEvent::Sketch{id:1,..},OnlineEvent::Members(2),
+        OnlineEvent::Sketch{id:1,..},OnlineEvent::Sketch{id:1,preview:None},OnlineEvent::Sketch{id:1,..}]));
 }

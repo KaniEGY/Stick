@@ -160,7 +160,7 @@ impl Editor {
             |i, _| i == app.active_layer_idx,
         );
         let size = vec2(img.width() as f32, img.height() as f32);
-        let view=crate::director::thumbnail(&img).ok_or_else(||too_large(app.config.lang))?;
+        let view = crate::director::thumbnail(&img).ok_or_else(|| too_large(app.config.lang))?;
         Ok(Self {
             layer: app.active_layer_idx,
             key: layer.room_key,
@@ -434,8 +434,8 @@ impl StickApp {
             .id(egui::Id::new("motion-path-editor"))
             .open(&mut open)
             .default_width(430.)
-            .resizable(false)
-            .collapsible(false)
+            .resizable(true)
+            .collapsible(true)
             .vscroll(true)
             .show(ctx, |ui| {
                 apply = edit.ui(ui, lang, self.project.fps);
@@ -601,6 +601,71 @@ mod tests {
             frame(vec![click(b, false)]);
             assert!(app.path_editor.as_ref().unwrap().path.samples.len() >= 2);
             assert_eq!(app.project.layers[0].end_frame(), 1);
+        }
+    }
+
+    #[test]
+    fn closing_and_applying_never_replay_a_freed_preview() {
+        for apply in [true, false] {
+            let ctx = egui::Context::default();
+            crate::menu_motion::install(&ctx);
+            let (mut app, ed) = example(&ctx);
+            let tex = ed.preview.id();
+            app.path_editor = Some(ed);
+            let mut freed = false;
+            let mut step = |events| {
+                let out = ctx.run(
+                    egui::RawInput {
+                        events,
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024., 700.))),
+                        ..Default::default()
+                    },
+                    |ctx| app.show_motion_path(ctx, AppLang::English),
+                );
+                assert!(
+                    !freed || !out.shapes.iter().any(|s| s.shape.texture_id() == tex),
+                    "stale motion preview"
+                );
+                freed |= out.textures_delta.free.contains(&tex);
+                out
+            };
+            for _ in 0..8 {
+                step(vec![]);
+            }
+            let out = step(vec![]);
+            assert!(out.shapes.iter().any(|s| s.shape.texture_id() == tex));
+            let rect = ctx
+                .memory(|m| m.area_rect(egui::Id::new("motion-path-editor")))
+                .unwrap();
+            let at = if apply {
+                out.shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == "Create frames" => {
+                            Some(t.pos + t.galley.size() * 0.5)
+                        }
+                        _ => None,
+                    })
+                    .expect("create button")
+            } else {
+                rect.right_top() + vec2(-16., 16.)
+            };
+            for pressed in [true, false] {
+                step(vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ]);
+            }
+            for _ in 0..22 {
+                step(vec![]);
+            }
+            assert!(app.path_editor.is_none() && freed);
+            assert_eq!(app.project.layers[0].end_frame(), if apply { 5 } else { 1 });
         }
     }
 }

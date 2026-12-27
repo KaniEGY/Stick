@@ -21,6 +21,19 @@ fn launcher_shows_hady_and_opens_the_original_channel_only_on_click() {
         };
         let out = render(vec![]);
         assert!(out.platform_output.open_url.is_none());
+        let find_icon = |color| {
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(rect) if rect.fill == color || rect.stroke.color == color => {
+                        Some(rect.rect.center())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let yt = find_icon(egui::Color32::from_rgb(244, 48, 57));
+        let ig = find_icon(egui::Color32::from_rgb(251, 120, 178));
         let labels: Vec<_> = out
             .shapes
             .into_iter()
@@ -35,42 +48,39 @@ fn launcher_shows_hady_and_opens_the_original_channel_only_on_click() {
             })
             .collect();
         let name = tr(lang, "Created by Hady", "من صنع هادي");
-        let channel = tr(
-            lang,
-            "Ablikash Animation on YouTube",
-            "ابلكاش انميشن على يوتيوب",
-        );
         assert!(labels.iter().any(|(label, _)| label == &name));
-        let pos = labels
-            .iter()
-            .find(|(label, _)| label == &channel)
-            .unwrap()
-            .1;
-        let click = |pressed| {
-            vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: Default::default(),
-                },
-            ]
-        };
-        render(click(true));
-        let opened = render(click(false)).platform_output.open_url.unwrap();
+        for pos in [yt, ig] {
+            let click = |pressed| {
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ]
+            };
+            render(click(true));
+            let opened = render(click(false)).platform_output.open_url.unwrap();
+            if pos == ig {
+                assert_eq!(opened.url, crate::INSTAGRAM_URL);
+                continue;
+            }
+            let handle = "ابلكاش-انميشن";
+            let encoded: String = handle
+                .bytes()
+                .map(|b| {
+                    if b.is_ascii() {
+                        (b as char).to_string()
+                    } else {
+                        format!("%{b:02X}")
+                    }
+                })
+                .collect();
+            assert_eq!(opened.url, format!("https://www.youtube.com/@{encoded}"));
+        }
         let handle = "ابلكاش-انميشن";
-        let encoded: String = handle
-            .bytes()
-            .map(|b| {
-                if b.is_ascii() {
-                    (b as char).to_string()
-                } else {
-                    format!("%{b:02X}")
-                }
-            })
-            .collect();
-        assert_eq!(opened.url, format!("https://www.youtube.com/@{encoded}"));
         assert!(crate::creator::SIGNATURE.contains("من صنع هادي"));
         assert!(crate::creator::SIGNATURE.ends_with(&format!("https://www.youtube.com/@{handle}")));
     }

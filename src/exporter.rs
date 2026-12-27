@@ -459,6 +459,7 @@ pub(crate) fn draw_skia_stroke(pixmap: &mut Pixmap, s: &crate::project::Stroke, 
         fill_skia_stroke_region(pixmap,s,&paint,ts);
     }
     if alpha == 0 { return; }
+    if crate::coverage::export(pixmap,s,ts,alpha){return;}
     if crate::custom_brush::export(pixmap,s,alpha,ts) {
         return;
     }

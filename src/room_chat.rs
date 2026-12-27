@@ -91,8 +91,8 @@ impl Chat {
         }
         let mut answer = None;
         egui::Window::new(tr(lang,"Guest request","طلب دخول ضيف"))
-            .id("visitor_request".into()).anchor(egui::Align2::RIGHT_TOP,[-14.,92.])
-            .resizable(false).collapsible(false).show(ctx,|ui|{
+            .id("visitor_request".into()).default_pos(egui::pos2((ctx.screen_rect().width()-380.).max(0.),92.))
+            .resizable(true).collapsible(true).show(ctx,|ui|{
                 ui.set_width(280.);
                 ui.colored_label(studio_ui::SKY,fix_ar(&req.name));
                 ui.label(tr(lang,"This name is self-reported. Allow one extra viewer to see the project and chat without a password until you leave?",
@@ -128,7 +128,7 @@ impl StickApp {
             .default_size([344., 378.])
             .min_width(235.)
             .default_pos([32., 126.])
-            .collapsible(false)
+            .collapsible(true)
             .show(ctx, |ui| {
                 let h = (ui.available_height() - 100.).max(94.);
                 egui::ScrollArea::vertical()

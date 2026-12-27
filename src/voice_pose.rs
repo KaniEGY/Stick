@@ -473,7 +473,7 @@ impl StickApp {
         let mut open = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut apply = false;
         egui::Window::new(t("Mouth from voice","تحريك الفم بالصوت"))
-            .id(egui::Id::new("mouth-assist")).resizable(false).collapsible(false).vscroll(true).default_width(380.).open(&mut open)
+            .id(egui::Id::new("mouth-assist")).resizable(true).collapsible(true).vscroll(true).default_width(380.).open(&mut open)
             .show(ctx,|ui|{
                 ui.small(t("Use an offline mouth layer with exactly three drawings, in this order.",
                     "جهّز لير للفم أوفلاين فيه تلات رسمات بالترتيب ده."));

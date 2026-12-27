@@ -10,6 +10,16 @@ struct Overlay {
     closed_at: Option<f64>,
     shapes: Vec<ClippedShape>,
 }
+// Retained shapes outlive the window. Only the font atlas is guaranteed
+// to be alive on the next paint pass. A nested image or a callback may
+// refer to GPU resources the editor freed in this pass.
+fn reusable(shape: &egui::Shape) -> bool {
+    match shape {
+        egui::Shape::Callback(_) => false,
+        egui::Shape::Vec(items) => items.iter().all(reusable),
+        _ => shape.texture_id() == egui::TextureId::default(),
+    }
+}
 pub fn install(ctx: &Context) {
     let memory = Mutex::new(HashMap::<LayerId, Overlay>::new());
     ctx.on_end_pass(
@@ -44,7 +54,11 @@ pub fn install(ctx: &Context) {
                     let entry = overlays.entry(*id).or_default();
                     entry.closed_at = None;
                     entry.shapes.clear();
-                    entry.shapes.extend(list.all_entries().cloned());
+                    entry.shapes.extend(
+                        list.all_entries()
+                            .filter(|item| reusable(&item.shape))
+                            .cloned(),
+                    );
                 }
                 overlays.retain(|id, overlay| {
                     if g.get(*id).is_some_and(|l| !l.is_empty()) {

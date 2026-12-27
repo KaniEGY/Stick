@@ -418,8 +418,8 @@ impl StickApp {
         if let Some(text) = self.room_tools.notice.clone() {
             egui::Window::new(t("Room notice", "تنبيه الغرفة"))
                 .id("room_notice".into())
-                .collapsible(false)
-                .resizable(false)
+                .collapsible(true)
+                .resizable(true)
                 .show(ctx, |ui| {
                     ui.set_width(350.);
                     ui.label(fix_ar(&text));
@@ -439,7 +439,7 @@ impl StickApp {
             if let Some(&id) = self.room_tools.requests.front() {
                 if let Some(p) = self.online_participants.iter().find(|p| p.id == id) {
                     let mut choice = None;
-                    egui::Window::new(t("Admin request","طلب صلاحيات الأدمن")).id("room_role".into()).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER,[0.,0.]).show(ctx,|ui|{
+                    egui::Window::new(t("Admin request","طلب صلاحيات الأدمن")).id("room_role".into()).collapsible(true).resizable(true).movable(true).show(ctx,|ui|{
                         ui.set_width(350.);
                         ui.strong(format!("#{}  {}",id,fix_ar(&p.name)));
                         ui.label(t("Allow this person to mute anyone, restrict drawing or layer order and remove or block members in this room?","تسمح للعضو ده بكتم أي شخص ومنع الرسم وترتيب الليرات والطرد والحظر من الغرفة دي؟"));
@@ -463,7 +463,7 @@ impl StickApp {
         }
         if self.room_tools.offline && s.is_host {
             let mut apply = false;
-            egui::Window::new(t("End this room?","إنهاء الغرفة؟")).id("room_end".into()).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER,[0.,0.]).show(ctx,|ui|{
+            egui::Window::new(t("End this room?","إنهاء الغرفة؟")).id("room_end".into()).collapsible(true).resizable(true).movable(true).show(ctx,|ui|{
                 ui.set_width(345.);
                 ui.label(t("Everyone will disconnect. Keep this drawing offline and start a new undo history. Save a copy first if needed.",
                     "كل الموجودين هيفصلوا، والرسمة هتفضل عندك أوفلاين بسجل تراجع جديد. احفظ نسخة الأول لو محتاج."));
@@ -487,8 +487,8 @@ impl StickApp {
             }
             egui::Window::new(t("Block in this room", "حظر من الغرفة دي"))
                 .id("room_block".into())
-                .collapsible(false)
-                .resizable(false)
+                .collapsible(true)
+                .resizable(true)
                 .show(ctx, |ui| {
                     ui.set_width(332.);
                     ui.strong(fix_ar(&name));

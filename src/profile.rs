@@ -14,6 +14,8 @@ pub struct UserProfile {
     pub cloud_account_id: Option<String>,
     #[serde(default)]
     pub sync_token: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub(crate) discord: Option<crate::cloud_sync::discord::Identity>,
 }
 
 impl Default for UserProfile {
@@ -27,6 +29,7 @@ impl Default for UserProfile {
             xp: 0,
             cloud_account_id: None,
             sync_token: None,
+            discord: None,
         }
     }
 }
@@ -221,6 +224,9 @@ const AR_BONUS_LEVEL_UP_LINES: [&str; 100] = [
 ];
 
 pub fn level_up_message(variant: usize, is_arabic: bool) -> String {
+    if let Some(&(ar,en)) = variant.checked_sub(1000).and_then(|i|crate::level_flash::LINES.get(i)){
+        return if is_arabic {ar}else{en}.to_owned();
+    }
     // Keep the original 40×25 base space one-to-one so all 1,000 variants
     // remain distinct. Bonus Egyptian lines enrich selected variants instead
     // of replacing the base sentence (which would introduce duplicates).

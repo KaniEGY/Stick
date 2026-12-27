@@ -66,9 +66,9 @@ pub fn render_whats_new_modal(
     let title = tr(lang, "What's New in Stick", "إيه الجديد في Stick");
     egui::Window::new(format!("{} v{}", title, installed_version))
         .collapsible(false)
-        .resizable(false)
+        .resizable(true)
         .default_width(490.0)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .movable(true)
         .frame(
             egui::Frame::window(&ctx.style())
                 .fill(egui::Color32::from_rgb(26, 28, 34))

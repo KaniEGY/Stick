@@ -38,9 +38,17 @@ enum Action {
 }
 
 impl Palette {
-    pub(crate) fn motion_mark(&self, key:bool)->Mark {
-        let slot=if key {KEY}else{BETWEEN};
-        Mark {shape:slot as u8, rgb:self.0[slot], label:if key {"Key".into()}else{"In-between".into()}}
+    pub(crate) fn motion_mark(&self, key: bool) -> Mark {
+        let slot = if key { KEY } else { BETWEEN };
+        Mark {
+            shape: slot as u8,
+            rgb: self.0[slot],
+            label: if key {
+                "Key".into()
+            } else {
+                "In-between".into()
+            },
+        }
     }
 }
 
@@ -243,20 +251,21 @@ impl Editor {
         let width = (screen.x - 52.).clamp(280., 354.);
         egui::Window::new(label("Frame marks", "علامات الفريمات"))
             .id(egui::Id::new("stick.frame_marks"))
-            .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
+            .default_pos(egui::pos2((screen.x - width - 28.).max(4.), 12.))
             .order(egui::Order::Foreground)
-            .collapsible(false)
-            .resizable(false)
+            .collapsible(true)
+            .resizable(true)
+            .min_size(vec2(278., 160.))
+            .default_height((screen.y - 82.).clamp(160., 504.))
             .default_width(width)
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.set_width(width);
                 ui.spacing_mut().item_spacing = vec2(5., 6.);
                 // Keep the preview and actions reachable even on short screens.
                 egui::ScrollArea::vertical()
                     .id_salt("mark_options")
                     .drag_to_scroll(false)
-                    .max_height((screen.y - 164.).max(90.))
+                    .max_height((ui.available_height().min(screen.y - 54.) - 104.).max(56.))
                     .auto_shrink([false, true])
                     .show(ui, |ui| self.controls(ui, lang));
                 ui.separator();
@@ -282,7 +291,7 @@ impl Editor {
                             .color(C::from_gray(22)),
                     )
                     .fill(C::from_rgb(255, 190, 82));
-                    if ui.add(apply).clicked() {
+                    if ui.add_enabled(!self.targets.is_empty(), apply).clicked() {
                         action = Some(Action::Apply);
                     }
                     if ui
@@ -448,12 +457,26 @@ impl StickApp {
         let Some(mut editor) = self.extras.tags.take() else {
             return;
         };
-        if editor.targets != self.mark_targets() {
-            return;
+        let targets = self.mark_targets();
+        if targets != editor.targets {
+            editor.targets = targets;
+            editor.marked = 0;
+            editor.mixed = false;
+            let mut previous = None;
+            for (t, _) in &editor.targets {
+                if let Some(mark) = self.project.layers[t.layer].annotations.get(&t.frame) {
+                    editor.marked += 1;
+                    editor.mixed |= previous.is_some_and(|old| old != mark);
+                    previous = Some(mark);
+                }
+            }
         }
         match editor.show(ctx, lang) {
-            None => self.extras.tags = Some(editor),
-            Some(Action::Cancel) => {}
+            None => {
+                self.extras.tags = Some(editor);
+                return;
+            }
+            Some(Action::Cancel) => return,
             Some(Action::Clear) => self.mark_frames(None),
             Some(Action::ColorOnly) => self.recolor_marks(editor.choices[editor.active].rgb),
             Some(Action::Apply) => {
@@ -462,9 +485,17 @@ impl StickApp {
                     self.config.mark_colors.0[editor.active] = mark.rgb;
                     self.config.save();
                 }
-                self.mark_frames(Some(mark));
+                self.mark_frames(Some(mark.clone()));
+                if !editor.recent.contains(&mark) {
+                    editor.recent.insert(0, mark);
+                    editor.recent.truncate(16);
+                }
             }
         }
+        editor.targets.clear();
+        editor.marked = 0;
+        editor.mixed = false;
+        self.extras.tags = Some(editor);
     }
 }
 
@@ -593,6 +624,54 @@ mod tests {
     }
 
     #[test]
+    fn move_resize_and_retarget_palette_without_losing_color() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut app = app(&ctx);
+        app.project.layers[0].exposure_end = 5;
+        app.open_mark_editor();
+        let draw = |a: &mut StickApp, e| frame(a, &ctx, AppLang::English, vec2(1280., 820.), e);
+        let bounds = || {
+            ctx.memory(|m| m.area_rect(egui::Id::new("stick.frame_marks")))
+                .unwrap()
+        };
+        for _ in 0..5 {
+            draw(&mut app, vec![]);
+        }
+        let drag = |a: &mut StickApp, p: Pos2, delta: egui::Vec2| {
+            draw(a, mouse(p, true));
+            draw(a, vec![Event::PointerMoved(p + delta)]);
+            draw(a, mouse(p + delta, false));
+            draw(a, vec![]);
+        };
+        let initial = bounds();
+        drag(
+            &mut app,
+            initial.center_top() + vec2(0., 14.),
+            vec2(-250., 85.),
+        );
+        let moved = bounds();
+        assert!(moved.left() < initial.left() - 150.);
+        drag(
+            &mut app,
+            moved.right_bottom() - vec2(3., 3.),
+            vec2(102., -120.),
+        );
+        assert!(bounds().height() < moved.height() - 40.);
+        app.extras.tags.as_mut().unwrap().choices[KEY].rgb = [1, 42, 90];
+        app.config.mark_colors.0[KEY] = [1, 42, 90];
+        app.current_frame = 4;
+        let out = draw(&mut app, vec![]);
+        let at = button(&out, "Apply mark");
+        for down in [true, false] {
+            draw(&mut app, mouse(at, down));
+        }
+        assert!(app.extras.tags.is_some());
+        assert_eq!(app.project.layers[0].annotations[&4].rgb, [1, 42, 90]);
+        assert!(!app.project.layers[0].annotations.contains_key(&1));
+    }
+
+    #[test]
     fn small_screen_palette_and_picker_accept_clicks_in_both_languages() {
         for lang in [AppLang::Arabic, AppLang::English] {
             let ctx = egui::Context::default();
@@ -685,7 +764,10 @@ mod tests {
             for pressed in [true, false] {
                 draw(&mut app, mouse(pt, pressed));
             }
-            assert!(app.extras.tags.is_none());
+            assert!(
+                app.extras.tags.is_some(),
+                "palette stays open for the next selection"
+            );
             let mark = &app.project.layers[0].annotations[&1];
             assert_eq!(mark.slot(), KEY);
             assert_eq!(mark.rgb, [239, 88, 85]);

@@ -199,12 +199,10 @@ impl StickApp {
                 "الثبات وشكل السن",
             ),
             |ui| {
-                if ui.checkbox(&mut self.config.paint.raw_pen,tr(lang,"Direct input","استجابة فورية"))
-                    .on_hover_text(tr(lang,"Skip position smoothing. Pressure is preserved.","من غير تأخير المثبّت، مع حساسية الضغط")).changed(){self.config.save();}
-                ui.add_enabled_ui(!self.config.paint.raw_pen,|ui|ui.horizontal(|ui| {
+                ui.horizontal(|ui| {
                     ui.label(tr(lang, "Stabilizer", "الثبات"));
                     ui.add(egui::Slider::new(&mut self.stabilizer_strength, 0.0..=0.75));
-                }));
+                });
                 ui.collapsing(
                     tr(lang, "Brush dynamics", "ديناميكية الفرشة"),
                     |ui| {

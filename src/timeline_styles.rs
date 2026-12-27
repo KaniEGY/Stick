@@ -311,29 +311,6 @@ pub fn draw_clip_cell(
         }
     }
 
-    // Media bytes live in the editor texture cache, so timeline_styles cannot
-    // sample them directly. Still show their real transformed footprint rather
-    // than a detached corner badge.
-    for media in &frame.media_items {
-        let corners=crate::media_transform::corners(media);
-        let sx=preview.width()/stage_size.0.max(1.0);
-        let sy=preview.height()/stage_size.1.max(1.0);
-        let scale=sx.min(sy);
-        let origin=preview.center()-egui::vec2(stage_size.0*scale,stage_size.1*scale)*0.5;
-        let points:Vec<_>=corners.into_iter()
-            .map(|(x,y)|origin+egui::vec2(x*scale,y*scale)).collect();
-        if points.len()==4 {
-            painter.add(egui::Shape::convex_polygon(
-                points.clone(),
-                egui::Color32::from_rgba_unmultiplied(110,125,145,55),
-                egui::Stroke::new(0.7_f32,egui::Color32::from_rgb(85,100,120))));
-            painter.line_segment([points[0],points[2]],
-                egui::Stroke::new(0.6_f32,egui::Color32::from_rgb(100,112,130)));
-            painter.line_segment([points[1],points[3]],
-                egui::Stroke::new(0.6_f32,egui::Color32::from_rgb(100,112,130)));
-        }
-    }
-
     // Place text indicators at their actual stage position instead of always
     // pinning a T badge to the same corner.
     if !frame.text_items.is_empty() {

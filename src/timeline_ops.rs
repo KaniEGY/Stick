@@ -10,7 +10,6 @@ pub enum FrameAction {
     Copy,
     Cut,
     Paste,
-    Clear,
     DeleteKeyframe,
     DeleteFrame,
     DeleteLayerFrame,
@@ -251,7 +250,7 @@ pub fn apply_frame_edit(
             }
             insert_cel(project, layer_index, frame, action);
         }
-        FrameAction::Clear | FrameAction::BlankKeyframe => {
+        FrameAction::BlankKeyframe => {
             project.layers[layer_index].start_cell(frame);
             project.layers[layer_index]
                 .keyframes
@@ -392,7 +391,7 @@ mod tests {
             .unwrap()
             .strokes
             .push(dab());
-        apply_frame_edit(&mut p, 0, 5, FrameAction::Clear).unwrap();
+        apply_frame_edit(&mut p, 0, 5, FrameAction::BlankKeyframe).unwrap();
         assert_eq!(p.layers[0].keyframes[&1].strokes.len(), 1);
         assert!(p.layers[0].keyframes[&5].strokes.is_empty());
     }

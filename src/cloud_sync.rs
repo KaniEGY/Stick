@@ -9,6 +9,9 @@ use sha2::{Digest, Sha256};
 use std::{io::{Read, Write},net::TcpListener,path::{Path,PathBuf},
     sync::mpsc, thread, time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 
+#[path="discord_link.rs"]
+pub(crate) mod discord;
+
 const SERVICE: &str = "StickStudio.GoogleDrive";
 const SCOPES: &str = "openid email https://www.googleapis.com/auth/drive.appdata";
 const MAX_PROJECT_BYTES: u64 = 80 * 1024 * 1024;

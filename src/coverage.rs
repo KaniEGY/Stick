@@ -1,0 +1,587 @@
+//! One pen contact = one coat. Accumulate maximum coverage, not source-over
+//! dabs. Reuse the unchanged prefix while drawing and upload only dirty tiles.
+//! No polygon intersection sweep for dense, pressure-sensitive ink.
+use crate::project::{KritaBrushPreset as Brush, Stroke};
+use egui::{pos2, vec2, Color32, Pos2, Rect, TextureHandle, TextureOptions};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, Mutex},
+};
+use tiny_skia::{Pixmap, PixmapPaint, Transform};
+const SIDE: i32 = 128;
+const N: usize = SIDE as usize;
+const MAX_TILES: usize = 1024;
+const CACHE_TILES: usize = 1280;
+
+pub fn needed(s: &Stroke) -> bool {
+    !s.is_vector
+        && !s.points.is_empty()
+        && !crate::raster_patch::is_patch(s)
+        && (s.opacity < 0.99999
+            || s.color[3] != 255
+            || (s.points.len() >= 384
+                && matches!(
+                    s.brush_preset,
+                    Brush::GPenInk
+                        | Brush::SmoothInk
+                        | Brush::TaperedPen
+                        | Brush::Fineliner
+                        | Brush::ChiselMarker
+                )))
+}
+
+struct Tile {
+    pixels: Vec<u8>,
+    texture: Option<TextureHandle>,
+    dirty: bool,
+}
+impl Default for Tile {
+    fn default() -> Self {
+        Self {
+            pixels: vec![0; N * N],
+            texture: None,
+            dirty: true,
+        }
+    }
+}
+#[derive(Default)]
+pub(crate) struct Coat {
+    tiles: BTreeMap<(i32, i32), Tile>,
+    scale: f32,
+    exhausted: bool,
+    work: usize,
+    // Restore only the tiles touched by an unfinished texture block.
+    scratch: BTreeMap<(i32, i32), Vec<u8>>,
+    recording: bool,
+}
+
+impl Coat {
+    fn new(s: &Stroke, desired: f32) -> Self {
+        let mut bounds = Rect::NOTHING;
+        for p in &s.points {
+            bounds.extend_with(pos2(p.x, p.y));
+        }
+        let span = bounds.expand(s.base_width * 3.).size().max(vec2(1., 1.));
+        let mut scale = desired.clamp(0.125, 3.);
+        while ((span.x * scale / SIDE as f32).ceil() + 2.)
+            * ((span.y * scale / SIDE as f32).ceil() + 2.)
+            > MAX_TILES as f32
+            && scale > 0.0001
+        {
+            scale *= 0.5;
+        }
+        Self {
+            scale,
+            ..Default::default()
+        }
+    }
+    fn complete(s: &Stroke, desired: f32) -> Self {
+        let mut coat = Self::new(s, desired);
+        // A wide tip may overdraw a small area many thousands of times.
+        // Scale by expected work before touching it to keep the renderer responsive.
+        let w = s.base_width.max(1.);
+        let total: f32 = s
+            .points
+            .windows(2)
+            .map(|p| (p[0].x - p[1].x).hypot(p[0].y - p[1].y))
+            .sum();
+        let textured = crate::texture_brush::TextureBrush::for_stroke(s).is_some()
+            || crate::custom_brush::stroke_custom_id(s).is_some();
+        let cost = if textured {
+            total * w * 42. + w * w * 4.
+        } else {
+            total * w * 3. + s.points.len() as f32 * w * w
+        };
+        while cost * coat.scale * coat.scale > 36_000_000. && coat.scale > 0.001 {
+            coat.scale *= 0.5;
+        }
+        for pass in 0..5 {
+            coat.add(s, 0);
+            if !coat.exhausted {
+                break;
+            }
+            if pass == 4 || coat.scale < 0.001 {
+                break;
+            }
+            coat = Self {
+                scale: coat.scale * 0.5,
+                ..Default::default()
+            };
+        }
+        coat
+    }
+    fn cover(&mut self, rect: Rect, mut coverage: impl FnMut(Pos2) -> u8) {
+        if self.exhausted || !rect.is_finite() {
+            return;
+        }
+        let min = rect.min.floor().max(pos2(-1e6, -1e6));
+        let max = rect.max.ceil().min(pos2(1e6, 1e6));
+        let (x0, y0, x1, y1) = (min.x as i32, min.y as i32, max.x as i32, max.y as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        self.work = self
+            .work
+            .saturating_add(((x1 - x0) as usize).saturating_mul((y1 - y0) as usize));
+        if self.work > 96_000_000 {
+            self.exhausted = true;
+            return;
+        }
+        for j in y0.div_euclid(SIDE)..=(y1 - 1).div_euclid(SIDE) {
+            for i in x0.div_euclid(SIDE)..=(x1 - 1).div_euclid(SIDE) {
+                if self.tiles.len() >= MAX_TILES && !self.tiles.contains_key(&(i, j)) {
+                    self.exhausted = true;
+                    return;
+                }
+                let t = self.tiles.entry((i, j)).or_default();
+                if self.recording {
+                    self.scratch
+                        .entry((i, j))
+                        .or_insert_with(|| t.pixels.clone());
+                }
+                let (left, top) = (i * SIDE, j * SIDE);
+                for y in y0.max(top)..y1.min(top + SIDE) {
+                    let start = ((y - top) * SIDE) as usize;
+                    let row = &mut t.pixels[start..start + N];
+                    for x in x0.max(left)..x1.min(left + SIDE) {
+                        let v = &mut row[(x - left) as usize];
+                        if *v == 255 {
+                            continue;
+                        }
+                        let a = coverage(pos2(x as f32 + 0.5, y as f32 + 0.5));
+                        if a > *v {
+                            *v = a;
+                            t.dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pub(crate) fn stamp(
+        &mut self,
+        center: [f32; 2],
+        along: [f32; 2],
+        across: [f32; 2],
+        flow: f32,
+        mask: &[u8],
+        size: [usize; 2],
+    ) {
+        if self.exhausted {
+            return;
+        }
+        let c = Pos2::from(center) * self.scale;
+        let a = egui::Vec2::from(along) * self.scale;
+        let b = egui::Vec2::from(across) * self.scale;
+        let det = a.x * b.y - a.y * b.x;
+        if det.abs() < 1e-6 {
+            return;
+        }
+        let bounds = Rect::from_center_size(c, (a.abs() + b.abs()) * 2.);
+        let [w, h] = size;
+        self.cover(bounds, |p| {
+            let d = p - c;
+            let u = ((d.x * b.y - d.y * b.x) / det + 1.) * 0.5;
+            let v = ((a.x * d.y - a.y * d.x) / det + 1.) * 0.5;
+            if !(0.0..1.).contains(&u) || !(0.0..1.).contains(&v) {
+                return 0;
+            }
+            let x = ((u * w as f32) as usize).min(w - 1);
+            let y = ((v * h as f32) as usize).min(h - 1);
+            (mask[y * w + x] as f32 * flow).round() as u8
+        });
+    }
+    fn segment(&mut self, a: Pos2, b: Pos2, r0: f32, r1: f32) {
+        let delta = b - a;
+        let inv = delta.length_sq().max(0.00001).recip();
+        let r = r0.max(r1) + 0.5;
+        // Subdivide long diagonals so work is proportional to ink, not the
+        // area of the bounding box. Never lose the last tablet sample.
+        let steps = (delta.length() / (2. * r).max(12.)).ceil().clamp(1., 4096.) as usize;
+        for i in 0..steps {
+            let start = a + delta * (i as f32 / steps as f32);
+            let end = a + delta * ((i + 1) as f32 / steps as f32);
+            self.cover(Rect::from_two_pos(start, end).expand(r), |p| {
+                let t = ((p - a).dot(delta) * inv).clamp(0., 1.);
+                let radius = r0 + (r1 - r0) * t;
+                ((radius + 0.5 - p.distance(a + delta * t)).clamp(0., 1.) * 255.).round() as u8
+            });
+            if self.exhausted {
+                return;
+            }
+        }
+    }
+    fn add(&mut self, s: &Stroke, from: usize) {
+        if from >= s.points.len() {
+            return;
+        }
+        let preset = crate::texture_brush::TextureBrush::for_stroke(s);
+        if crate::custom_brush::stroke_custom_id(s).is_some() || preset.is_some() {
+            for (key, saved) in std::mem::take(&mut self.scratch) {
+                if let Some(t) = self.tiles.get_mut(&key) {
+                    t.pixels = saved;
+                    t.dirty = true;
+                }
+            }
+            const BLOCK: usize = 96;
+            let mut offset = from.saturating_sub(1) / BLOCK * BLOCK;
+            loop {
+                let end = (offset + BLOCK + 1).min(s.points.len());
+                let chunk = Stroke {
+                    points: s.points[offset..end].to_vec(),
+                    color: s.color,
+                    fill_color: None,
+                    base_width: s.base_width,
+                    is_vector: false,
+                    brush_preset: s.brush_preset,
+                    opacity: s.opacity,
+                    brush_texture_id: s.brush_texture_id.clone(),
+                    tip_shape: s.tip_shape,
+                    ink_id: 0,
+                };
+                self.recording = end - offset <= BLOCK;
+                if !crate::custom_brush::cover(self, &chunk) {
+                    if let Some(brush) = preset {
+                        brush.cover(self, &chunk);
+                    } else {
+                        self.recording = false;
+                        break;
+                    }
+                }
+                self.recording = false;
+                if end == s.points.len() || self.exhausted {
+                    return;
+                }
+                offset += BLOCK;
+            }
+        }
+        let scale = self.scale;
+        let width = scale * s.base_width * crate::brush_engine::raster_tip_cross_scale(s.tip_shape);
+        let point = |i: usize| {
+            let p = &s.points[i];
+            let pressure = match s.brush_preset {
+                Brush::ChiselMarker => 0.68,
+                Brush::Fineliner => 1.,
+                Brush::TaperedPen => {
+                    let n = i.min(s.points.len() - i - 1);
+                    p.pressure * (0.15 + 0.85 * (n as f32 / 8.).min(1.))
+                }
+                _ => p.pressure,
+            };
+            (
+                pos2(p.x, p.y) * scale,
+                (width * 0.5 * pressure.clamp(0.02, 2.)).max(0.25),
+            )
+        };
+        if s.tip_shape != crate::project::BrushTipShape::Round {
+            let tip = s.tip_shape;
+            for i in [0, s.points.len() - 1] {
+                let (at, radius) = point(i);
+                let polygon = crate::brush_engine::dab_polygon(
+                    tip,
+                    crate::brush_engine::BrushDab {
+                        x: at.x,
+                        y: at.y,
+                        radius: radius / crate::brush_engine::raster_tip_cross_scale(tip),
+                    },
+                );
+                let path = polygon.into_iter().map(Pos2::from).collect::<Vec<_>>();
+                self.cover(Rect::from_points(&path).expand(1.), |p| {
+                    let d = path
+                        .iter()
+                        .zip(path.iter().cycle().skip(1))
+                        .map(|(a, b)| {
+                            let v = *b - *a;
+                            (v.x * (p.y - a.y) - v.y * (p.x - a.x)) / v.length().max(0.001)
+                        })
+                        .fold(f32::INFINITY, f32::min);
+                    ((d + 0.5).clamp(0., 1.) * 255.).round() as u8
+                });
+                if s.points.len() == 1 {
+                    return;
+                }
+            }
+        }
+        let mut last = point(from.saturating_sub(1));
+        for i in from..s.points.len() {
+            let next = point(i);
+            self.segment(last.0, next.0, last.1, next.1);
+            if self.exhausted {
+                break;
+            }
+            last = next;
+        }
+    }
+    fn show(&mut self, p: &egui::Painter, map: &impl Fn(Pos2) -> Pos2, color: Color32) {
+        for (&(x, y), tile) in &mut self.tiles {
+            let at = pos2((x * SIDE) as f32, (y * SIDE) as f32) / self.scale;
+            let side = SIDE as f32 / self.scale;
+            let corners = Rect::from_min_size(at, vec2(side, side));
+            let coords = [
+                corners.left_top(),
+                corners.right_top(),
+                corners.right_bottom(),
+                corners.left_bottom(),
+            ]
+            .map(map);
+            if !Rect::from_points(&coords).intersects(p.clip_rect()) {
+                continue;
+            }
+            if tile.dirty {
+                let image = egui::ColorImage {
+                    size: [N, N],
+                    pixels: tile
+                        .pixels
+                        .iter()
+                        .map(|&a| Color32::from_white_alpha(a))
+                        .collect(),
+                };
+                if let Some(t) = tile.texture.as_mut() {
+                    t.set(image, TextureOptions::LINEAR);
+                } else {
+                    tile.texture = Some(p.ctx().load_texture(
+                        "Ink coverage",
+                        image,
+                        TextureOptions::LINEAR,
+                    ));
+                }
+                tile.dirty = false;
+            }
+            let mut mesh = egui::Mesh::with_texture(tile.texture.as_ref().unwrap().id());
+            for (pos, uv) in
+                coords
+                    .into_iter()
+                    .zip([pos2(0., 0.), pos2(1., 0.), pos2(1., 1.), pos2(0., 1.)])
+            {
+                mesh.vertices.push(egui::epaint::Vertex { pos, uv, color });
+            }
+            mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+            p.add(egui::Shape::mesh(mesh));
+        }
+    }
+}
+struct Entry {
+    source: Stroke,
+    coat: Coat,
+    zoom: f32,
+    live: bool,
+    painted: u64,
+}
+#[derive(Default)]
+struct Cache(VecDeque<Entry>);
+type Shared = Arc<Mutex<Cache>>;
+
+fn appendable(old: &Stroke, new: &Stroke) -> bool {
+    old.points.len() < new.points.len()
+        && new.points.starts_with(&old.points)
+        && old.base_width == new.base_width
+        && old.tip_shape == new.tip_shape
+        && old.brush_preset == new.brush_preset
+        && old.brush_texture_id == new.brush_texture_id
+        && new.brush_preset != Brush::TaperedPen
+        && new.tip_shape == crate::project::BrushTipShape::Round
+}
+
+pub fn preview(
+    p: &egui::Painter,
+    s: &Stroke,
+    scale: f32,
+    map: &impl Fn(Pos2) -> Pos2,
+    rgba: [u8; 4],
+    live: bool,
+) -> bool {
+    if !needed(s) {
+        return false;
+    }
+    let cache = p.ctx().data_mut(|d| {
+        d.get_temp_mut_or_default::<Shared>("stick-one-coat".into())
+            .clone()
+    });
+    let Ok(mut cache) = cache.lock() else {
+        return false;
+    };
+    let zoom = if scale > 1.5 {
+        2.
+    } else if scale < 0.6 {
+        0.5
+    } else {
+        1.
+    };
+    let frame = p.ctx().cumulative_pass_nr();
+    let entries = &mut cache.0;
+    let hit = entries
+        .iter()
+        .position(|e| e.zoom == zoom && crate::brushes::same_geometry(&e.source, s));
+    let mut entry = if let Some(i) = hit {
+        entries.remove(i).unwrap()
+    } else if let Some(i) = entries.iter().take(6).position(|e| {
+        live && e.live && e.painted != frame && e.zoom == zoom && appendable(&e.source, s)
+    }) {
+        let mut e = entries.remove(i).unwrap();
+        let len = e.source.points.len();
+        e.coat.work = 0;
+        e.coat.add(s, len);
+        e.source.points.extend_from_slice(&s.points[len..]);
+        e
+    } else {
+        let coat = Coat::complete(s, zoom);
+        Entry {
+            source: s.clone(),
+            coat,
+            zoom,
+            live,
+            painted: frame,
+        }
+    };
+    if entry.coat.exhausted {
+        entry.coat = Coat::complete(s, zoom);
+    }
+    if entry.coat.exhausted {
+        return false;
+    }
+    let [r, g, b, a] = rgba;
+    entry
+        .coat
+        .show(p, map, Color32::from_rgba_unmultiplied(r, g, b, a));
+    entry.live = live;
+    entry.painted = frame;
+    entries.push_front(entry);
+    let mut sum = entries.iter().map(|e| e.coat.tiles.len()).sum::<usize>();
+    while entries.len() > 160 || sum > CACHE_TILES {
+        sum -= entries.pop_back().unwrap().coat.tiles.len();
+    }
+    true
+}
+
+pub fn export(target: &mut Pixmap, s: &Stroke, ts: Transform, alpha: u8) -> bool {
+    if !needed(s) {
+        return false;
+    }
+    let coat = Coat::complete(s, ts.sx.hypot(ts.ky).max(ts.sy.hypot(ts.kx)));
+    if coat.exhausted {
+        return false;
+    }
+    let Some(mut image) = Pixmap::new(N as u32, N as u32) else {
+        return false;
+    };
+    for ((x, y), tile) in coat.tiles {
+        for (out, a) in image
+            .data_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(tile.pixels)
+        {
+            let opacity = (u16::from(a) * u16::from(alpha) + 127) / 255;
+            for k in 0..3 {
+                out[k] = ((u16::from(s.color[k]) * opacity + 127) / 255) as u8;
+            }
+            out[3] = opacity as u8;
+        }
+        let pos = Transform::from_translate((x * SIDE) as f32, (y * SIDE) as f32)
+            .post_scale(1. / coat.scale, 1. / coat.scale)
+            .post_concat(ts);
+        target.draw_pixmap(0, 0, image.as_ref(), &PixmapPaint::default(), pos, None);
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::StrokePoint;
+    fn pen() -> Stroke {
+        let mut s = crate::build_geometric_stroke(
+            crate::GeometricShapeKind::StraightLine,
+            pos2(10., 12.),
+            pos2(96., 12.),
+            [20, 30, 50, 255],
+            8.,
+        );
+        s.is_vector = false;
+        s.opacity = 0.35;
+        s.brush_preset = Brush::GPenInk;
+        s
+    }
+    #[test]
+    fn only_a_new_stroke_darkens_a_crossing() {
+        for brush in [
+            Brush::GPenInk,
+            Brush::ChiselMarker,
+            Brush::SoftAirbrush,
+            Brush::Watercolor,
+            Brush::GraphitePencil,
+        ] {
+            let mut s = pen();
+            s.brush_preset = brush;
+            for i in 0..40 {
+                s.points.push(StrokePoint {
+                    x: if i % 2 == 0 { 10. } else { 96. },
+                    y: 12.,
+                    pressure: 1.,
+                });
+            }
+            let mut p = Pixmap::new(112, 32).unwrap();
+            crate::exporter::draw_skia_stroke(&mut p, &s, Transform::identity());
+            let first = p.pixels().iter().map(|x| x.alpha()).max().unwrap();
+            assert!(first > 0 && first <= 89, "{brush:?} {first}");
+            crate::exporter::draw_skia_stroke(&mut p, &s, Transform::identity());
+            assert!(p.pixels().iter().any(|x| x.alpha() > first));
+        }
+    }
+    #[test]
+    fn growing_texture_matches_completed_coat() {
+        let mut s = pen();
+        s.brush_preset = Brush::GraphitePencil;
+        let mut coat = Coat::new(&s, 1.);
+        s.points.clear();
+        for end in [1, 71, 97, 123, 199, 202, 384, 425] {
+            let from = s.points.len();
+            s.points.extend((from..end).map(|i| StrokePoint {
+                x: i as f32,
+                y: 45. + (i as f32 / 40.).sin() * 25.,
+                pressure: 0.65,
+            }));
+            coat.add(&s, from);
+        }
+        let whole = Coat::complete(&s, 1.);
+        for (id, t) in whole.tiles {
+            assert_eq!(t.pixels, coat.tiles[&id].pixels);
+        }
+    }
+    #[test]
+    fn spinning_tablet_retains_pressure_and_reuses_tiles() {
+        let mut s = pen();
+        s.opacity = 1.;
+        s.points = (0..50_000)
+            .map(|i| {
+                let a = i as f32 * 0.007;
+                StrokePoint {
+                    x: 600. + 500. * a.cos(),
+                    y: 600. + 500. * a.sin(),
+                    pressure: 0.55 + 0.42 * (a * 2.).sin(),
+                }
+            })
+            .collect();
+        assert!(needed(&s));
+        let mut coat = Coat::new(&s, 1.);
+        coat.add(&s, 0);
+        assert!(!coat.exhausted);
+        assert!(coat.tiles.len() < 100);
+        let mut next = s.clone();
+        next.points.push(StrokePoint {
+            x: 550.,
+            y: 200.,
+            pressure: 0.67,
+        });
+        assert!(appendable(&s, &next));
+        coat.work = 0;
+        coat.add(&next, s.points.len());
+        assert!(coat.work < 120_000);
+        let mut whole = Coat::new(&next, 1.);
+        whole.add(&next, 0);
+        for (k, tile) in whole.tiles {
+            assert_eq!(tile.pixels, coat.tiles[&k].pixels);
+        }
+    }
+}
