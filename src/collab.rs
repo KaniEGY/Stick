@@ -493,6 +493,10 @@ impl HostShared {
         // Publish under the membership lock so concurrent joins/leaves cannot
         // deliver an older roster after the new one and resurrect a departed cursor.
         let Ok(peers) = self.peers.lock() else { return; };
+        // When an endpoint is shutting down, all peers are being removed by
+        // their own workers. Publishing a partial roster here revokes the last
+        // agreed backup on a subset of peers, preventing unanimous recovery.
+        if !self.running.load(Ordering::Acquire) || self.transferring.load(Ordering::Acquire) {return;}
         let mut local = self.local.clone();
         if let Ok(color) = self.local_color.lock() { local.color = *color; }
         if let Ok(avatar)=self.local_avatar.lock(){local.avatar=avatar.clone();}
@@ -1118,7 +1122,7 @@ impl OnlineSession {
                         Ok(Packet::Goodbye) => break,
                         Err(e) => {
                             if let Some((title,code))=room.take(){
-                                if let Some(transfer)=share.recover(&running_worker,title,code){
+                                if let Some(transfer)=share.recover(&running_worker,title,code,&event_tx){
                                     let _=event_tx.send(transfer);
                                     running_worker.store(false,Ordering::Release);
                                     return Ok(());

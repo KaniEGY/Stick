@@ -540,6 +540,7 @@ impl Mesh {
         running: &AtomicBool,
         title: String,
         room_code: String,
+        events: &mpsc::Sender<OnlineEvent>,
     ) -> Option<OnlineEvent> {
         let (backup, id, address, n) = {
             let m = self.state.lock().ok()?;
@@ -554,11 +555,28 @@ impl Mesh {
         if n < 2 {
             return None;
         }
+        let _ = events.send(OnlineEvent::Notice(
+            "Checking backup host / جاري التحقق من المضيف البديل".into(),
+        ));
+        // A reset reaches some peers immediately while others may wait for
+        // transport idle expiry. Keep voting as long as all peers are reachable.
         let start = Instant::now();
         let mut ready = None;
-        while running.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(12) {
+        let mut incomplete = None;
+        while running.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(48) {
             {
                 let m = self.state.lock().ok()?;
+                if m.backup.as_ref()?.epoch != backup.epoch {
+                    return None;
+                }
+                if m.links.len() + 1 == n {
+                    incomplete = None;
+                } else if ready.is_none()
+                    && incomplete.get_or_insert_with(Instant::now).elapsed()
+                        > Duration::from_secs(6)
+                {
+                    return None;
+                }
                 for l in m.links.values() {
                     send_control(&l.conn, Wire::Lost(backup.epoch));
                 }

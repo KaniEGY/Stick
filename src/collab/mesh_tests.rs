@@ -225,3 +225,33 @@ fn graceful_handoff_reuses_peer_endpoint_and_preserves_room_mute() -> Result<(),
     assert!(next.is_host);
     Ok(())
 }
+
+#[test]
+fn explicit_offline_with_an_active_backup_closes_the_room_for_everyone() -> Result<(), String> {
+    let _lock = TRANSPORT.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = Reset;
+    let (host, target, doc) = room()?;
+    host.backup_enabled(true);
+    let a = join(&target, "First", &doc)?;
+    let b = join(&target, "Second", &doc)?;
+    until(|| a.backup_id().is_some() && b.backup_id().is_some() && a.sharing().1 == 1);
+    host.end_session()?;
+    for guest in [&a, &b] {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            match guest
+                .event_rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|e| e.to_string())?
+            {
+                OnlineEvent::Disconnected(note) => {
+                    assert!(note.starts_with("Host switched offline"), "{note}");
+                    break;
+                }
+                OnlineEvent::HostHandoff { .. } => panic!("Offline room was reopened"),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}

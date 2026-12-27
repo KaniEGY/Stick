@@ -109,7 +109,13 @@ async fn serve(ep:Endpoint,address:String,service:Service){
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            _=&mut shutdown=>return,
+            _=&mut shutdown=>{
+                // Give pending final notices a chance to drain, then explicitly
+                // signal transport closure to all remaining peers together.
+                sleep(Duration::from_millis(350)).await;
+                let _=timeout(Duration::from_secs(2),ep.close()).await;
+                return;
+            },
             _=tick.tick()=>{
                 if let Some(addr)=ticket(&ep.addr()) {
                     if let Ok(mut target)=link.lock(){*target=Some(addr);}
