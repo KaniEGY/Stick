@@ -43,6 +43,8 @@ impl Preview {
 pub(crate) struct Choices {
     pub preview: Preview,
     pub snap_on_hold: bool,
+    pub raw_pen: bool,
+    pub icon_tools:bool,
     pub recent: Vec<Color>,
     #[serde(skip)]
     pub recent_changed: bool,

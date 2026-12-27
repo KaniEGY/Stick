@@ -229,7 +229,7 @@ impl Engine {
         let bytes = data.len()
             + std::mem::size_of_val(stroke.points.as_slice())
             + std::mem::size_of::<Entry>();
-        if let Some(k) = key.filter(|_| bytes <= CACHE_BYTES && stroke.brush_texture_id.is_none()) {
+        if let Some(k) = key.filter(|_| bytes <= CACHE_BYTES && (stroke.brush_texture_id.is_none() || crate::hybrid::pencil(stroke.brush_texture_id.as_deref()).is_some())) {
             while self.bytes + bytes > CACHE_BYTES || self.geometry.len() >= CACHE_ENTRIES {
                 // Never evict another visible stroke to cache this one. Otherwise
                 // 513 strokes in stable draw order would miss every frame.
@@ -282,6 +282,8 @@ impl Engine {
 thread_local! {
     static ENGINE:RefCell<Option<Engine>>=const{RefCell::new(None)};
 }
+
+pub(crate) fn available()->bool{ENGINE.with(|v|v.borrow().is_some())}
 
 pub(crate) fn begin(state: Option<&egui_wgpu::RenderState>, enabled: bool) {
     ENGINE.with(|e| {

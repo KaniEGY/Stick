@@ -60,12 +60,12 @@ impl StickApp {
                         });
                         ui.separator();
                         ui.add_space(5.);
-                        ui.label(RichText::new(tr(lang,"What are you here to do?","انت داخل تعمل ايه ؟"))
+                        ui.label(RichText::new(tr(lang,"Start","ابدأ مشروعك"))
                             .size(21.).strong().color(C::from_rgb(228,235,250)));
                         let mut modes=[
                             (Icon::Draw,tr(lang,"Drawing","رسم"),tr(lang,"Brushes, color and layers","فرش وألوان وليرات"),SKY),
                             (Icon::Animate,tr(lang,"Animation","أنيميشن"),tr(lang,"Frames, timing and sound","فريمات وتوقيت وصوت"),LILAC),
-                            (Icon::Online,tr(lang,"Online","أونلاين"),tr(lang,"Create or join a room","أنشئ غرفة أو ادخل بدعوة"),MINT),
+                            (Icon::Online,tr(lang,"Online","أونلاين"),tr(lang,"Create or join a room","الغرف والدعوات"),MINT),
                         ];
                         if self.config.vip() {
                             for (item,color) in modes.iter_mut().zip([C::from_rgb(255,201,77),C::from_rgb(255,229,161),C::from_rgb(226,162,74)]){item.3=color;}
@@ -94,16 +94,16 @@ impl StickApp {
                         ui.horizontal_wrapped(|ui|{
                             self.update_button(ui,lang);
                             self.vip_star(ui,lang);
-                            if control(ui,Icon::Undo,&tr(lang,"Recover project","استرجاع مشروع"),MINT,true,false).clicked(){
+                            if control(ui,Icon::Undo,&tr(lang,"Recover project","استرجاع"),MINT,true,false).clicked(){
                                 self.show_recovery_dialog=true;
                             }
-                            if control(ui,Icon::Help,&tr(lang,"Feature guide","دليل المميزات"),LILAC,true,false).clicked(){
+                            if control(ui,Icon::Help,&tr(lang,"Feature guide","الدليل"),LILAC,true,false).clicked(){
                                 self.show_features_guide=true;
                             }
-                            if control(ui,Icon::Chat,&tr(lang,"Report a bug or suggest a feature","بلّغ عن مشكلة أو اقترح ميزة"),MINT,true,false).clicked(){
+                            if control(ui,Icon::Chat,&tr(lang,"Feedback","ملاحظات"),MINT,true,false).clicked(){
                                 self.show_feedback_dialog=true;
                             }
-                            if control(ui,Icon::Heart,&tr(lang,"Supporters","المتبرعين"),ROSE,true,false).clicked(){
+                            if control(ui,Icon::Heart,&tr(lang,"Supporters","الداعمين"),ROSE,true,false).clicked(){
                                 self.show_support_dialog=true;
                             }
                             ui.menu_button(if rtl{"AR"}else{"EN"},|ui|{

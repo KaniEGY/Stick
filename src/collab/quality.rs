@@ -28,7 +28,7 @@ impl Probe {
             self.last = Some((now, elapsed.as_millis().max(1) as u16));
         }
     }
-    fn value(&self, now: Instant) -> Option<u16> {
+    pub(super) fn value(&self, now: Instant) -> Option<u16> {
         let (when, ms) = self.last?;
         (now.saturating_duration_since(when) < STALE).then_some(ms)
     }
@@ -88,6 +88,14 @@ impl OnlineSession {
             .iter()
             .filter_map(|(&id, (_, _, r))| Some((id, r.probe.as_ref()?.value(now)?)))
             .collect();
+        // Avoid churn when jitter swaps two otherwise similar candidates.
+        if h.succession.load(Ordering::Acquire) && values.len()==peers.len() && values.len()>=2 {
+            let current = h.designated.lock().ok().and_then(|v|*v);
+            if let (Some(old), Some(new))=(current,mesh::successor(&peers)) {
+                let latency=|id|values.iter().find(|v|v.0==id).map(|v|v.1).unwrap_or(u16::MAX);
+                if latency(new).saturating_add(30)<latency(old) {h.announce_network(&peers);}
+            }
+        }
         for (tx, _, route) in peers.values_mut() {
             if let Some(probe) = &mut route.probe {
                 if probe
@@ -132,7 +140,7 @@ mod tests {
             level: 1,
             protocol: 12,
             mode: OnlineMode::Drawing,
-            quality: true,
+            quality: true, assist:false,
         };
         let mut json = serde_json::to_value(hello).unwrap();
         json["Hello"].as_object_mut().unwrap().remove("quality");

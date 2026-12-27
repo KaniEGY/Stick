@@ -6,11 +6,6 @@ impl StickApp {
         egui::CollapsingHeader::new(tr(lang, "Colors", "الألوان"))
             .default_open(expanded)
             .show(ui, |ui| {
-                ui.label(tr(
-                    lang,
-                    "Click a swatch or use the custom color picker:",
-                    "اختار لون جاهز أو افتح منتقي الألوان:",
-                ));
                 ui.horizontal_wrapped(|ui| {
                     for (rgb, en_name) in BASIC_COLORS {
                         let color = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
@@ -151,13 +146,15 @@ impl StickApp {
             tr(
                 lang,
                 "Stabilizer, tip & dynamics",
-                "مثبت اليد وشكل الفرشة والديناميكية",
+                "الثبات وشكل السن",
             ),
             |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(tr(lang, "Stabilizer:", "مثبت اليد:"));
+                if ui.checkbox(&mut self.config.paint.raw_pen,tr(lang,"Direct input","استجابة فورية"))
+                    .on_hover_text(tr(lang,"Skip position smoothing. Pressure is preserved.","من غير تأخير المثبّت، مع حساسية الضغط")).changed(){self.config.save();}
+                ui.add_enabled_ui(!self.config.paint.raw_pen,|ui|ui.horizontal(|ui| {
+                    ui.label(tr(lang, "Stabilizer", "الثبات"));
                     ui.add(egui::Slider::new(&mut self.stabilizer_strength, 0.0..=0.75));
-                });
+                }));
                 ui.collapsing(
                     tr(lang, "Brush dynamics", "ديناميكية الفرشة"),
                     |ui| {
@@ -236,7 +233,7 @@ impl StickApp {
             brush_texture_id: self
                 .active_custom_brush
                 .as_ref()
-                .map(|id| format!("custom:{id}")),
+                .map(|id| format!("custom:{id}")).or_else(||self.brush_library.pencil.map(|v|v.key.to_string())),
         }
     }
 
@@ -264,6 +261,7 @@ impl StickApp {
             tr(lang, "Blend ink", "الدمج")
         } else if self.motion.active {
             tr(lang, "Wiggle", "متحرّكة")
+        }else if let Some(p)=self.brush_library.pencil{tr(lang,p.en,p.ar)
         } else if let Some(meta) = self
             .custom_brushes
             .iter()
@@ -604,7 +602,7 @@ impl StickApp {
                                         1.,
                                     );
                                     if hit.clicked() {
-                                        self.motion.active = false;
+                                        self.motion.active = false; self.brush_library.pencil=None;
                                         self.active_custom_brush = None;
                                         self.active_krita_brush = KritaBrushPreset::GPenInk;
                                         self.active_tool_ui = ActiveToolUI::Brush;
@@ -622,7 +620,7 @@ impl StickApp {
                                     let is_sel = !self.motion.active
                                         && !self.extras.gradient.active
                                         && self.active_custom_brush.is_none()
-                                        && self.active_krita_brush == preset;
+                                        && self.brush_library.pencil.is_none() && self.active_krita_brush == preset;
                                     let resp = self.brush_library.swatch(
                                         ui,
                                         &short_name,
@@ -633,7 +631,7 @@ impl StickApp {
                                     );
                                     if resp.on_hover_text(fix_ar(preset.label())).clicked() {
                                         self.extras.gradient.active = false;
-                                        self.motion.active = false;
+                                        self.motion.active = false; self.brush_library.pencil=None;
                                         self.active_custom_brush = None;
                                         self.active_krita_brush = preset;
                                         self.brush_opacity = preset.default_opacity();
@@ -643,6 +641,25 @@ impl StickApp {
                                     }
                                 }
 
+                                for v in hybrid::PENCILS{
+                                    let preset=KritaBrushPreset::GraphitePencil;
+                                    if !self.brush_library.matches(Some(preset),v.en,v.ar){continue}
+                                    found=true;
+                                    let selected=self.brush_library.pencil.is_some_and(|p|p.key==v.key);
+                                    let resp=self.brush_library.swatch(ui,&tr(lang,v.en,v.ar),preset,Some(v.key),selected,false);
+                                    if resp.on_hover_text(format!("{} px · {}%",v.size,(v.opacity*100.).round())).clicked(){
+                                        self.extras.gradient.active=false;self.motion.active=false;
+                                        self.active_custom_brush=None;
+                                        self.active_krita_brush=preset;
+                                        self.brush_library.pencil=Some(v);
+                                        self.brush_opacity=v.opacity;
+                                        self.brush_size=v.size;
+                                        self.brush_tip_shape=BrushTipShape::Round;
+                                        self.play_sfx(SfxType::UiClick);
+                                        self.active_tool_ui=ActiveToolUI::Brush;
+                                        self.extras.picker_open=false;
+                                    }
+                                }
                                 for meta in &self.custom_brushes {
                                     if !self.brush_library.matches(None, &meta.name, &meta.name) {
                                         continue;
@@ -695,7 +712,7 @@ impl StickApp {
                                                 meta.disabled_reason.clone();
                                         } else {
                                             self.extras.gradient.active = false;
-                                            self.motion.active = false;
+                                            self.motion.active = false; self.brush_library.pencil=None;
                                             self.active_custom_brush = Some(meta.id.clone());
                                             self.active_krita_brush = KritaBrushPreset::GPenInk;
                                             self.brush_size = meta.default_size.clamp(1.0, 120.0);
@@ -789,7 +806,7 @@ impl StickApp {
             self.custom_brushes.retain(|b| b.id != id);
             if self.active_custom_brush.as_deref() == Some(id.as_str()) {
                 self.extras.gradient.active = false;
-                self.motion.active = false;
+                self.motion.active = false; self.brush_library.pencil=None;
                 self.active_custom_brush = None;
                 self.active_krita_brush = KritaBrushPreset::GPenInk;
                 self.brush_opacity = KritaBrushPreset::GPenInk.default_opacity();
@@ -812,7 +829,7 @@ impl StickApp {
                 .is_some_and(|id| selected.iter().any(|selected_id| selected_id == id))
             {
                 self.extras.gradient.active = false;
-                self.motion.active = false;
+                self.motion.active = false; self.brush_library.pencil=None;
                 self.active_custom_brush = None;
                 self.active_krita_brush = KritaBrushPreset::GPenInk;
                 self.brush_opacity = KritaBrushPreset::GPenInk.default_opacity();

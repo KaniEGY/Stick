@@ -370,10 +370,11 @@ use crate::brush_engine::{visit_round_marks, RoundMark};
 
 const GEOMETRY_CACHE_BYTES: usize = 24 * 1024 * 1024;
 const GEOMETRY_CACHE_ENTRIES: usize = 4096;
-const GEOMETRY_ENTRY_BYTES: usize = 512 * 1024;
+const GEOMETRY_ENTRY_BYTES: usize = 1024 * 1024;
 
+type MarkMesh = (RoundMark, f32, Option<crate::hybrid::Surface>);
 struct PreparedBrushGeometry {
-    marks: Vec<(RoundMark, f32)>,
+    marks: Vec<MarkMesh>,
     lines: Vec<(u32, Vec<(f32, f32)>)>,
 }
 
@@ -407,7 +408,8 @@ impl PreparedBrushGeometry {
                     lines.push((bits, map_centerline(stroke, *width, |x,y| (x,y))));
                 }
             }
-            marks.push((mark, flow));
+            let surface=if let RoundMark::Outline(p)=&mark {crate::hybrid::Surface::new(p)}else{None};
+            marks.push((mark, flow, surface));
         });
         Self { marks, lines }
     }
@@ -420,8 +422,8 @@ impl PreparedBrushGeometry {
         use std::mem::size_of;
         512 + source.points.capacity() * size_of::<crate::project::StrokePoint>()
             + source.brush_texture_id.as_ref().map_or(0, String::capacity)
-            + self.marks.capacity() * size_of::<(RoundMark, f32)>()
-            + self.marks.iter().map(|(m, _)| match m {
+            + self.marks.capacity() * size_of::<MarkMesh>()
+            + self.marks.iter().map(|(m, _, mesh)| mesh.as_ref().map_or(0,crate::hybrid::Surface::bytes)+match m {
                 RoundMark::Outline(p) => p.capacity() * size_of::<(f32, f32)>(),
                 _ => 0,
             }).sum::<usize>()
@@ -432,6 +434,7 @@ impl PreparedBrushGeometry {
 
 pub(crate) fn geometry_hash(stroke: &Stroke) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    stroke.brush_texture_id.hash(&mut h);
     stroke.base_width.to_bits().hash(&mut h);
     stroke.is_vector.hash(&mut h);
     std::mem::discriminant(&stroke.brush_preset).hash(&mut h);
@@ -449,7 +452,7 @@ pub(crate) fn geometry_hash(stroke: &Stroke) -> u64 {
 // unrelated artwork. Bit equality also preserves signed zero semantics.
 pub(crate) fn same_geometry(a: &Stroke, b: &Stroke) -> bool {
     a.base_width.to_bits() == b.base_width.to_bits()
-        && a.is_vector == b.is_vector && a.brush_preset == b.brush_preset
+        && a.brush_texture_id == b.brush_texture_id && a.is_vector == b.is_vector && a.brush_preset == b.brush_preset
         && a.tip_shape == b.tip_shape && a.points.len() == b.points.len()
         && a.points.iter().zip(&b.points).all(|(p, q)| {
             p.x.to_bits() == q.x.to_bits() && p.y.to_bits() == q.y.to_bits()
@@ -595,12 +598,12 @@ fn draw_stroke_impl<F: Fn(egui::Pos2) -> egui::Pos2>(
     // Raster tip shapes are handled by the shared continuous-stroke engine.
     // Never stamp square/triangle polygons repeatedly along the path.
 
-    let prepared = if cache && stroke.points.len() >= 2 && stroke.points.len() <= 4096 {
+    let prepared = if cache && stroke.points.len() >= 2 && stroke.points.len() <= 16384 {
         Some(BRUSH_GEOMETRY_CACHE.with(|cache| cache.borrow_mut().get(stroke)))
     } else { None };
     let screen = |x,y| to_screen(egui::pos2(x+ox,y+oy));
     let mut screen_pts: Option<Vec<egui::Pos2>> = None;
-    let mut paint = |mark: &RoundMark, flow: f32| {
+    let mut paint = |mark: &RoundMark, flow: f32, cached: Option<&crate::hybrid::Surface>| {
         let ink = egui::Color32::from_rgba_unmultiplied(c[0],c[1],c[2], (eff_alpha as f32 * flow) as u8);
         let width = match mark {
             RoundMark::Dot(dab) => {
@@ -608,6 +611,15 @@ fn draw_stroke_impl<F: Fn(egui::Pos2) -> egui::Pos2>(
                 return;
             }
             RoundMark::Outline(outline) => {
+                let temporary;
+                let surface=if prepared.is_some(){cached}else{
+                    temporary=crate::hybrid::Surface::new(outline);
+                    temporary.as_ref()
+                };
+                if let Some(surface)=surface {
+                    painter.add(egui::Shape::mesh(surface.tinted(screen,ink)));
+                    return;
+                }
                 let path: Vec<_> = outline.iter().map(|&(x,y)| screen(x,y)).collect();
                 if let Some(mesh) = crate::fill_render::solid_polygon_mesh(&path, ink) {
                     painter.add(egui::Shape::mesh(mesh));
@@ -703,11 +715,11 @@ fn draw_stroke_impl<F: Fn(egui::Pos2) -> egui::Pos2>(
         }
     };
     if let Some(prepared) = &prepared {
-        for (mark, flow) in &prepared.marks {
-            paint(mark, *flow);
+        for (mark, flow, surface) in &prepared.marks {
+            paint(mark, *flow, surface.as_ref());
         }
     } else {
-        visit_round_marks(stroke, |mark, flow| paint(&mark, flow));
+        visit_round_marks(stroke, |mark, flow| paint(&mark, flow, None));
     }
 }
 

@@ -1,6 +1,7 @@
 //! Opt-in, per-room Iroh transport. No global discovery or saved endpoint key.
 //! The LAN protocol runs over a private in-process socket pair. Neither side
 //! exposes a local TCP forwarding service or accepts arbitrary destinations.
+use crate::collab::mesh::{Channels,Mesh,PEER};
 use iroh::{defaults::prod, endpoint::{presets,Connection}, Endpoint, EndpointAddr, RelayMode, RelayUrl};
 use std::{io, net::{Ipv4Addr,TcpListener,TcpStream}, sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}, thread, time::Duration};
 use tokio::time::{sleep,timeout};
@@ -72,8 +73,9 @@ pub fn valid(target:&str,remote:Option<&str>)->bool {
     parse(target).is_some_and(|addr|remote.is_none_or(|id|addr.id.to_string()==id))
 }
 
-async fn endpoint() -> Result<(Endpoint,String),String> {
-    let builder=Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]);
+async fn endpoint(peer:bool) -> Result<(Endpoint,String),String> {
+    let mut protocols=vec![ALPN.to_vec()];if peer{protocols.push(PEER.to_vec());}
+    let builder=Endpoint::builder(presets::Minimal).alpns(protocols);
     #[cfg(test)]
     if LOCAL_TEST.load(Ordering::Relaxed) {
         let ep=builder.relay_mode(RelayMode::Disabled).bind().await.map_err(|e|e.to_string())?;
@@ -120,6 +122,7 @@ async fn serve(ep:Endpoint,address:String,service:Service){
                 tokio::spawn(async move {
                     let _permit=permit;
                     let Ok(Ok(conn))=timeout(SETUP,async move {incoming.await}).await else {return};
+                    if conn.alpn()!=ALPN{return;}
                     let Ok((local,bridge))=pair() else {return};
                     (accept)(local,conn.remote_id().to_string());
                     let _=pipe(bridge,conn,true).await;
@@ -142,7 +145,7 @@ pub fn host(running:Arc<AtomicBool>,link:Invite,standby:Option<Standby>,
         rt.block_on(async move {
             tokio::select! {
                 _=stopped(running)=>{},
-                result=timeout(SETUP,endpoint())=>match result {
+                result=timeout(SETUP,endpoint(false))=>match result {
                     Ok(Ok((ep,addr)))=>serve(ep,addr,service).await,
                     Ok(Err(err))=>(service.failed)(err),
                     Err(_)=>(service.failed)("Internet relay unavailable. Try LAN.".into()),
@@ -153,17 +156,17 @@ pub fn host(running:Arc<AtomicBool>,link:Invite,standby:Option<Standby>,
     Ok(())
 }
 
-fn destination(target:&str)->Result<EndpointAddr,String>{
+pub(crate) fn destination(target:&str)->Result<EndpointAddr,String>{
     let addr=parse(target).ok_or("Invalid Stick internet invitation")?;
     #[cfg(test)]
     if LOCAL_TEST.load(Ordering::Relaxed) {
-        let port=local_ports().lock().unwrap()[&addr.id.to_string()];
+        let port=*local_ports().lock().unwrap().get(&addr.id.to_string()).ok_or("Unknown local endpoint")?;
         return Ok(EndpointAddr::new(addr.id).with_ip_addr((Ipv4Addr::LOCALHOST,port).into()));
     }
     Ok(addr)
 }
 
-pub fn dial(target:&str,running:Arc<AtomicBool>,standby:Standby)->Result<(TcpStream,String),String>{
+pub fn dial(target:&str,running:Arc<AtomicBool>,standby:Standby,peers:Option<(Arc<Mesh>,Channels)>)->Result<(TcpStream,String),String>{
     let addr=destination(target)?;
     let rt=runtime()?;
     let (local,bridge)=pair().map_err(|e|e.to_string())?;
@@ -173,9 +176,9 @@ pub fn dial(target:&str,running:Arc<AtomicBool>,standby:Standby)->Result<(TcpStr
     thread::Builder::new().stack_size(8*1024*1024).name("Stick Internet guest".into()).spawn(move ||{
         rt.block_on(async move {
             let result=tokio::select! {
-                _=stopped(running)=>return,
+                _=stopped(running.clone())=>return,
                 result=timeout(SETUP,async {
-                    let (ep,home)=endpoint().await?;
+                    let (ep,home)=endpoint(peers.is_some()).await?;
                     let conn=ep.connect(addr,ALPN).await.map_err(|e|e.to_string())?;
                     Ok::<_,String>((ep,home,conn))
                 })=>result
@@ -184,7 +187,11 @@ pub fn dial(target:&str,running:Arc<AtomicBool>,standby:Standby)->Result<(TcpStr
                 if tx.send(Ok(home.clone())).is_err(){return;}
                 // Continue pumping the final receipt while egui adopts this endpoint.
                 let bridge_task=tokio::spawn(pipe(bridge,conn,false));
-                if let Ok(service)=promotion.await {
+                let task=peers.as_ref().map(|(m,io)|tokio::spawn(m.clone().run(ep.clone(),io.clone(),running.clone())));
+                let result=promotion.await;
+                if let Some(task)=task{task.abort();let _=task.await;}
+                if let Some((m,_))=peers{m.shutdown();}
+                if let Ok(service)=result {
                     serve(ep,home,service).await;
                 }else{
                     let _=timeout(Duration::from_millis(500),bridge_task).await;

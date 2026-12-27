@@ -2,7 +2,7 @@
 name = "Stick"
 authors = ["Hady (هادي)"]
 repository = "https://github.com/KaniEGY/Stick"
-version = "5.1.0"
+version = "6.0.0"
 edition = "2021"
 build = "build.rs"
 
@@ -29,6 +29,7 @@ gif = "0.14.2"
 rfd = "0.15"
 image = "0.25"
 tiny-skia = "0.11"
+lyon_tessellation = "1.0"
 earcutr = "0.5"
 ureq = { version = "2.10", features = ["json"] }
 arabic_reshaper = "0.3"

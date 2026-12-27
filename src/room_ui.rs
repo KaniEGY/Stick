@@ -6,6 +6,9 @@ use egui::{self,vec2,Color32 as C,RichText,Ui};
 #[derive(Default)]
 pub struct RoomView {
     tab:u8,
+    sharing:bool,
+    cap:u32,
+    backup:bool,
     pub avatars:std::collections::HashMap<u64,egui::TextureHandle>,
     hide_avatar:bool,
     invite_only:bool,
@@ -278,6 +281,7 @@ impl StickApp {
             let start=if self.online_internet {OnlineSession::host_internet}else{OnlineSession::host_room};
             let session=start(title,pass,self.online_capacity,self.online_mode,project.clone(),name,level)?;
             self.project=project;self.undo_stack.clear();self.redo_stack.clear();
+            if self.online_internet&&self.room_view.backup{session.backup_enabled(true);}
             session.configure_listing(self.room_view.cover.clone(),!self.room_view.invite_only);
             self.room_view.cover.clear();
             self.online_code_input=session.room_code.clone();
@@ -309,9 +313,14 @@ impl StickApp {
             }
             self.online_session=Some(if visit{
                 OnlineSession::request_visit(address,name,level,self.online_mode)?
+            }else if address.starts_with("iroh-")&&self.room_view.sharing{
+                OnlineSession::join_assisted(address,pass,name,level,self.online_mode,self.room_view.cap)?
             }else{OnlineSession::join_room(address,pass,name,level,self.online_mode)?});
             self.extras.chat.requesting=visit;
         }
+        // Consent applies to this room only, including a host handoff.
+        self.room_view.sharing=false;
+        self.room_view.backup=false;
         self.online_password.clear();
         self.online_message.clear();
         Ok(())
@@ -439,12 +448,22 @@ impl StickApp {
             online_invite::parse_invite(&self.online_invite_input).map_or(true,|v|v.address.starts_with("iroh-"))};
         if creating || self.room_view.tab!=1 || selected.is_some_and(|r|r.locked) {
             paragraph(ui,lang,"Password · leave blank for open rooms, otherwise 4+ characters",
-                "كلمة السر اختيارية • سيبها فاضية للغرفة المفتوحة، أو اكتب ٤ حروف أو أرقام على الأقل",SKY);
+                "كلمة السر • اختياري للمضيف، ٤ رموز أو أكتر",SKY);
             ui.add(egui::TextEdit::singleline(&mut self.online_password).password(true).char_limit(128).desired_width(f32::INFINITY));
         }
         if online {
-            paragraph(ui,lang,"Encrypted Iroh connection via n0 relays. Peers may see your IP. Use a unique password and send it separately.",
-                "الاتصال مشفّر عبر خوادم ربط خارجية. المشاركين ممكن يشوفوا عنوان جهازك. اختار كلمة سر خاصة بالغرفة وابعتها لوحدها.",muted);
+            paragraph(ui,lang,"Encrypted · peers may see your IP. Send passwords separately.","اتصال مشفّر • عنوان IP ممكن يظهر للأعضاء. ابعت كلمة السر لوحدها.",muted);
+            if creating{
+                ui.checkbox(&mut self.room_view.backup,label("Elect a backup host on disconnect","مضيف بديل عند الانقطاع"))
+                    .on_hover_text(label("Requires at least two guests and all guests sharing. Last synced copy only.","لازم ضيفين على الأقل وكل الضيوف مشاركين. بيكمّل من آخر نسخة وصلت للبديل."));
+            }else{
+                ui.checkbox(&mut self.room_view.sharing,label("Share room data · P2P","مشاركة بيانات الغرفة • P2P"));
+                if self.room_view.sharing{
+                    if self.room_view.cap==0{self.room_view.cap=256;}
+                    ui.add(egui::Slider::new(&mut self.room_view.cap,64..=2048).logarithmic(true).suffix(" KiB/s").text(label("Upload","حد الرفع")));
+                    ui.small(label("Room only · may take over if host drops","للغرفة بس • ممكن تستلم الاستضافة عند الانقطاع"));
+                }
+            }
         }else{
             paragraph(ui,lang,"Direct TCP is unencrypted. Use a trusted network.","الاتصال المباشر غير مشفّر. استخدم شبكة موثوقة.",muted);
         }

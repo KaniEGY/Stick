@@ -4,10 +4,66 @@ use crate::{
     fix_ar, studio_ui, tr, AppLang, StickApp, WorkspaceMode,
 };
 use egui::{Context, Ui};
+use studio_ui::{action,Icon,SKY,MINT,ROSE};
+type DeviceNames=Result<Vec<(String,usize)>,String>;
+#[derive(Default)]
+struct Picker{
+    open:bool, devices:[Vec<(String,usize)>;2],
+    loading:Option<std::sync::mpsc::Receiver<[DeviceNames;2]>>,
+}
+impl Picker{
+    fn scan(&mut self,ctx:&Context){
+        if self.loading.is_some(){return}
+        let (tx,rx)=std::sync::mpsc::sync_channel(1);
+        self.loading=Some(rx);
+        let ctx=ctx.clone();
+        let _=std::thread::Builder::new().name("Audio devices".into()).spawn(move||{
+            let _=tx.send([OnlineSession::audio_choices(true),OnlineSession::audio_choices(false)]);
+            ctx.request_repaint();
+        });
+    }
+    fn view(&mut self,ui:&mut Ui,s:&OnlineSession,lang:AppLang,error:&mut String){
+        let t=|en:&str,ar:&str|tr(lang,en,ar);
+        if let Some(rx)=&self.loading{
+            match rx.try_recv(){
+                Ok(list)=>{
+                    self.loading=None;
+                    for(i,names)in list.into_iter().enumerate(){match names{Ok(names)=>self.devices[i]=names,Err(e)=>*error=e}}
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected)=>{self.loading=None;*error=t("Device scan failed","تعذّر فحص الصوت");}
+                _=>{ui.spinner();ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));}
+            }
+        }
+        for (i,kind) in [Icon::Mic,Icon::Headphones].into_iter().enumerate(){
+            let input=i==0;
+            let current=s.audio_choice(input);
+            let label=|choice:&Option<(String,usize)>|match choice{
+                None=>t("System default","افتراضي الجهاز"),
+                Some((name,k))=>fix_ar(&if *k>1{format!("{name} ({k})")}else{name.clone()})
+            };
+            ui.horizontal(|ui|{
+                let (rect,resp)=ui.allocate_exact_size(egui::vec2(26.,25.),egui::Sense::hover());
+                studio_ui::icon(ui.painter(),rect.center(),18.,kind,SKY);
+                resp.on_hover_text(if input{t("Input","المايك")}else{t("Output","السماعة")});
+                let mut selected=current.clone();
+                egui::ComboBox::from_id_salt(("devices",i)).width(ui.available_width().min(305.)).selected_text(label(&current)).show_ui(ui,|ui|{
+                    ui.set_max_width(303.);
+                    ui.selectable_value(&mut selected,None,label(&None));
+                    for key in &self.devices[i]{
+                        let v=Some(key.clone());
+                        ui.selectable_value(&mut selected,v.clone(),label(&v));
+                    }
+                });
+                if selected!=current{s.choose_audio(input,selected);}
+            });
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Tools {
     pub offline: bool,
+    picker:Picker,
     requests: std::collections::VecDeque<u64>,
     sent: Option<std::time::Instant>,
     block: Option<(u64, String)>,
@@ -16,6 +72,9 @@ pub(crate) struct Tools {
     unit: usize,
     pub notice: Option<String>,
     error: String,
+}
+fn slash(ui:&Ui,r:egui::Rect){
+    ui.painter().line_segment([r.center()+egui::vec2(-9.,-9.),r.center()+egui::vec2(9.,9.)],egui::Stroke::new(2_f32,ROSE));
 }
 impl Tools {
     pub fn request(&mut self, id: u64) {
@@ -53,9 +112,9 @@ impl Tools {
         let admin = s.rules.moderators.contains(&id);
         let muted = s.rules.muted.contains(&id);
         let label = if s.mic() {
-            t("Mic ON • People", "المايك شغّال • الأعضاء")
+            t("● People", "● الأعضاء")
         } else {
-            t("People & voice", "الأعضاء والصوت")
+            t("People", "الأعضاء")
         };
         ui.menu_button(
             egui::RichText::new(label).color(if s.mic() {
@@ -75,25 +134,28 @@ impl Tools {
                         ),
                     );
                 }
-                ui.horizontal_wrapped(|ui| {
-                    let mut mic = s.mic();
-                    let mut hear = s.hearing();
-                    if ui
-                        .add_enabled(
-                            !muted,
-                            egui::Checkbox::new(&mut mic, t("Microphone", "المايك")),
-                        )
-                        .changed()
-                    {
-                        s.set_mic(mic);
+                ui.horizontal_wrapped(|ui|{
+                    let mic=s.mic();let hear=s.hearing();
+                    let a=action(ui,Icon::Mic,if mic{t("Turn off microphone","اقفل المايك")}else{t("Turn on microphone","افتح المايك")},if mic{MINT}else{SKY},!muted,mic);
+                    if !mic{slash(ui,a.rect);}
+                    if a.clicked(){s.set_mic(!mic);}
+                    let b=action(ui,Icon::Headphones,if hear{t("Deafen","اقفل السماعة")}else{t("Listen","افتح السماعة")},if hear{MINT}else{SKY},true,hear);
+                    if !hear{slash(ui,b.rect);}
+                    if b.clicked(){s.set_hearing(!hear);}
+                    if action(ui,Icon::Mixer,t("Audio devices","أجهزة الصوت"),SKY,true,self.picker.open).clicked(){
+                        self.picker.open = !self.picker.open;
+                        if self.picker.open{self.picker.scan(ui.ctx());}
                     }
-                    if ui.checkbox(&mut hear, t("Speakers", "السماعة")).changed() {
-                        s.set_hearing(hear);
-                    }
-                    if muted {
-                        ui.colored_label(studio_ui::ROSE, t("Muted", "مكتوم"));
+                    if self.picker.open&&action(ui,Icon::Update,t("Refresh devices","تحديث الأجهزة"),MINT,self.picker.loading.is_none(),false).clicked(){self.picker.scan(ui.ctx());}
+                    if muted{ui.colored_label(ROSE,t("Muted by room","مكتوم في الغرفة"));}
+                    if s.internet{
+                        let (cap,count,up,down)=s.sharing();
+                        if cap!=0{
+                            ui.colored_label(MINT,format!("P2P · {count}")).on_hover_text(format!("{} · {cap} KiB/s   ↑ {} KiB   ↓ {} KiB",t("Peer links","روابط مباشرة"),up/1024,down/1024));
+                        }
                     }
                 });
+                if self.picker.open{self.picker.view(ui,s,lang,&mut self.error);}
                 if s.mic() {
                     let peak = s.mic_level();
                     let color = if peak >= 97 {
@@ -122,10 +184,7 @@ impl Tools {
                         s.set_speaker_volume(volume);
                     }
                 }
-                ui.small(t(
-                    "Everyone in the room can hear an open mic. Use headphones.",
-                    "كل الموجودين يقدروا يسمعوا المايك المفتوح. يفضّل تستخدم سماعات.",
-                ));
+                if s.mic(){ui.small(t("Mic audible to room","المايك مفتوح للغرفة"));}
                 if admin {
                     ui.colored_label(
                         studio_ui::MINT,
@@ -168,6 +227,8 @@ impl Tools {
                                     let color=if ms<100 {studio_ui::MINT} else if ms<220 {egui::Color32::from_rgb(245,186,79)} else {studio_ui::ROSE};
                                     ui.colored_label(color,format!("{ms} ms")).on_hover_text(t("Round trip to host","زمن الذهاب والرجوع للمضيف"));
                                 }
+                                if let Some(ms)=s.peer_ping(who){ui.colored_label(MINT,format!("P2P {ms} ms")).on_hover_text(t("Peer round trip","الزمن بين الجهازين"));}
+                                if s.backup_id()==Some(who){ui.colored_label(SKY,t("Backup","بديل"));}
                                 if !silent && s.speaking(who) {
                                     ui.colored_label(studio_ui::MINT,t("Speaking","بيتكلم"));
                                 }
@@ -184,6 +245,16 @@ impl Tools {
                                     ui.small(t("Viewer", "مشاهد"));
                                 }
                             });
+                            if who!=id{
+                                ui.push_id(("mix",who),|ui|ui.horizontal(|ui|{
+                                    let (mut gain,mute)=s.mix_for(who);
+                                    let local=studio_ui::action(ui,if mute||gain==0{Icon::Muted}else{Icon::Speaker},if mute{t("Unmute for me","اسمعه عندي")}else{t("Mute for me","كتم عندي بس")},if mute{ROSE}else{MINT},true,mute);
+                                    if local.clicked(){s.set_mix(who,if mute&&gain==0{100}else{gain},!mute);}
+                                    ui.spacing_mut().slider_width=136.;
+                                    if ui.add(egui::Slider::new(&mut gain,0..=200).suffix("%")).on_hover_text(t("Your mix only","مستوى الصوت عندك بس")).changed(){s.set_mix(who,gain,false);}
+                                    if ui.small_button("100%").on_hover_text(t("Reset","افتراضي")).clicked(){s.set_mix(who,100,false);}
+                                }));
+                            }
                             ui.horizontal_wrapped(|ui| {
                                 if s.is_host
                                     && who != 0
@@ -201,9 +272,9 @@ impl Tools {
                                     && (who != id || silent)
                                     && ui
                                         .small_button(if silent {
-                                            t("Unmute", "فك الكتم")
+                                            t("Unmute for room", "فك الكتم للجميع")
                                         } else {
-                                            t("Mute", "كتم")
+                                            t("Mute for room", "كتم للجميع")
                                         })
                                         .clicked()
                                 {

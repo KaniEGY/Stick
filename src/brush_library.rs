@@ -4,6 +4,7 @@ use egui::{Color32,Ui};
 
 #[derive(Default)]
 pub struct Library {
+    pub pencil:Option<crate::hybrid::Pencil>,
     pub category: usize,
     pub query: String,
     pub engine: crate::brush_dynamics::Dynamics,
@@ -62,7 +63,7 @@ impl Library {
         let ink=Color32::from_rgb(238,242,251);
         painter.text(rect.left_top()+egui::vec2(10.0,5.0),egui::Align2::LEFT_TOP,
             label,egui::FontId::proportional(12.5),ink);
-        if let Some(id)=custom.filter(|_|!unavailable) {
+        if let Some(id)=custom.filter(|v|!unavailable && !v.starts_with("sketch:")) {
             let icon=egui::Rect::from_min_size(rect.right_top()+egui::vec2(-25.,4.),egui::vec2(18.,18.));
             crate::custom_brush::draw_icon(&painter,icon,id);
         }
@@ -73,13 +74,13 @@ impl Library {
         }
         let origin=rect.left_top()+egui::vec2(12.0,36.0);
         let span=(rect.width()-24.0).max(1.0);
-        let width=match preset {
+        let width=crate::hybrid::pencil(custom).map_or_else(||match preset {
             Preset::Fineliner=>2.0,
             Preset::Watercolor | Preset::SoftAirbrush | Preset::ChiselMarker | Preset::Velvet | Preset::SoftShade | Preset::Mist=>12.0,
             Preset::Bristle | Preset::Linen=>19.0,
             Preset::GraphitePencil | Preset::SketchPencil=>4.0,
             _=>7.0,
-        };
+        },|v|v.size.min(16.));
         let mut points=Vec::with_capacity(49);
         for i in 0..=48 {
             let t=i as f32/48.0;
@@ -92,7 +93,7 @@ impl Library {
         self.engine.finish(&mut points,width);
         let stroke=Stroke{ ink_id: 0,points,color:ink.to_array(),base_width:width,is_vector:false,
             brush_preset:preset,fill_color:None,opacity:preset.default_opacity(),
-            brush_texture_id:custom.map(|id|format!("custom:{id}")),tip_shape:BrushTipShape::Round};
+            brush_texture_id:custom.map(|id|if id.starts_with("sketch:"){id.to_owned()}else{format!("custom:{id}")}),tip_shape:BrushTipShape::Round};
         crate::brushes::draw_stroke_cached(&painter,&stroke,None,1.0,1.0,0.0,0.0,
             &|p|origin+p.to_vec2());
         response

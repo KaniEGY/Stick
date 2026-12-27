@@ -77,6 +77,7 @@ mod launcher;
 mod app_mark;
 mod studio_ui;
 mod brush_dynamics;
+mod hybrid;
 mod brush_library;
 mod brush_picker;
 mod internet;
@@ -2639,6 +2640,7 @@ impl StickApp {
                 OnlineEvent::Members(n) => self.online_members = n,
                 OnlineEvent::Roster(roster) => {
                     if let Some(session) = &mut self.online_session {
+                        session.retain_mix(&roster);
                         session.sketches.retain(|id,_|roster.iter().any(|p|p.id==*id && p.can_draw));
                         session.cursors.retain_members(|id| roster.iter().any(|p| p.id == id));
                     }
@@ -2663,6 +2665,10 @@ impl StickApp {
                 OnlineEvent::HostHandoff { address, promote, title, room_code, limit, project, transfer } => {
                     let (name,level)=self.room_artist();
                     let Some(old)=self.online_session.take() else {continue};
+                    let project=if promote && project.is_none(){
+                        let mut copy=collab::public_project(self.project.clone());
+                        owned_layers::promote(&mut copy,old.member_id());Some(copy)
+                    }else{project};
                     self.online_room_name=title.clone();
                     self.online_code_input=room_code.clone();
                     self.room_tools=Default::default();
@@ -2843,6 +2849,7 @@ impl StickApp {
         self.active_custom_brush=None;
         self.active_krita_brush=KritaBrushPreset::GPenInk;
         self.extras.gradient.active=false;
+        self.brush_library.pencil=None;
         self.motion.active=true;
         self.brush_opacity=1.;
     }
@@ -4189,6 +4196,9 @@ impl StickApp {
                 (raw.x, raw.y), stabilization);
             egui::pos2(x, y)
         });
+        let filtered=if self.active_tool_ui==ActiveToolUI::Brush {
+            if self.config.paint.raw_pen{raw}else{hybrid::follow(raw,filtered,self.zoom_level,stabilization)}
+        }else{filtered};
         let position = self.current_stroke.as_ref().and_then(|s| s.points.last())
             .map_or(filtered, |p| self.snap_drawing_point(egui::pos2(p.x, p.y), filtered));
         self.stabilized_cursor = Some(position);
@@ -4196,7 +4206,7 @@ impl StickApp {
         // Sample in screen-space units at high zoom.
         let sample_spacing = if self.active_tool_ui==ActiveToolUI::Brush {
             self.active_custom_brush.as_deref().and_then(|id|self.custom_brushes.iter().find(|b|b.id==id))
-                .map_or((1.5/self.zoom_level.max(1.0)).max(0.25),|meta|
+                .map_or((0.72/self.zoom_level.max(0.5)).max(0.08),|meta|
                     custom_brush::recommended_sample_spacing(meta,self.brush_size,self.zoom_level))
         } else {(1.5/self.zoom_level.max(1.0)).max(0.25)};
         if let Some(stroke) = &mut self.current_stroke {
@@ -4233,7 +4243,7 @@ impl StickApp {
                 else if self.extras.gradient.active {Some(self.extras.gradient.descriptor())}
                 else if self.motion.active && self.active_custom_brush.is_none() {Some(self.motion.descriptor())}
                 else {
-                self.active_custom_brush.as_ref().map(|id| format!("custom:{id}"))
+                self.active_custom_brush.as_ref().map(|id| format!("custom:{id}")).or_else(||self.brush_library.pencil.map(|p|p.key.to_owned()))
             },
             tip_shape: if vector { self.vector_pen_cap } else { self.brush_tip_shape },
         });
@@ -5624,6 +5634,19 @@ impl StickApp {
         self.status_message = format!("Canvas / مقاسات اللوحة: {width} × {height}");
     }
 
+    fn allow_new_layer(&self)->bool{
+        self.online_session.as_ref().is_none_or(|s|s.can_draw() && self.project.layers.len()<256)
+    }
+    fn add_blank_layer(&mut self){
+        if !self.allow_new_layer()||self.editing_symbol_name.is_some(){return}
+        self.save_undo_state();
+        self.clear_cel_selection();
+        self.advanced_selected_cels.clear();
+        let pos=if self.online_session.as_ref().is_some_and(|s|!s.can_reorder()){self.project.layers.len()}else{0};
+        let layer=Layer{exposure_end:1,room_key:0,annotations:Default::default(),name:format!("Layer_{}",self.project.layers.len()+1),visible:true,locked:false,is_guide:false,is_pose_rig:false,background:None,is_reference:false,xp_first_paint_rewarded:false,opacity:1.,effect:LayerEffectPreset::None,keyframes:std::collections::BTreeMap::from([(1,Default::default())])};
+        self.project.layers.insert(pos,layer);
+        self.active_layer_idx=pos;self.has_unsaved_changes=true;
+    }
     fn tool_rail(&mut self,ctx:&egui::Context,lang:AppLang,initial_width:f32) {
         // Keep keyboard hints in the narrow rail. Dragging back reveals tool names.
         desktop::sliding_dock(ctx,true,self.config.show_left_dock,initial_width,|ui| {
@@ -5638,7 +5661,11 @@ impl StickApp {
                         self.config.show_left_dock=false;
                         self.config.save();
                     }
-                    if !compact {ui.strong(tr(lang, "Drawing Tools", "أدوات الرسم"));}
+                    if studio_ui::action(ui,studio_ui::Icon::Palette,tr(lang,"Switch tool grid / list","شبكة أو قائمة"),studio_ui::SKY,true,self.config.paint.icon_tools).clicked(){
+                        self.config.paint.icon_tools = !self.config.paint.icon_tools;
+                        self.config.save();
+                    }
+                    if !compact {ui.strong(tr(lang, "Tools", "الأدوات"));}
                 });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui|{
@@ -5698,8 +5725,14 @@ impl StickApp {
                 });
                 ui.separator();
                 egui::ScrollArea::vertical().max_height((ui.available_height()-if compact {65.}else{88.}).max(60.)).auto_shrink([false, false]).show(ui, |ui| {
+                    let grid=self.config.paint.icon_tools;
+                    let width=ui.available_width();
+                    let cols=(((width+4.)/42.) as usize).clamp(1,4);
+                    let cell=if grid{((width+4.)/cols as f32-4.).clamp(32.,64.)}else{width.max(64.)};
+                    let layout=if grid {egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true)}else{egui::Layout::top_down(egui::Align::Min)};
+                    ui.allocate_ui_with_layout(egui::vec2(width,if grid{44.}else{0.}),layout,|ui|{
                     for tool in TOOLBAR_ITEMS {
-                        if matches!(tool,ActiveToolUI::VectorPen|ActiveToolUI::Text|ActiveToolUI::HandCanvas) {
+                        if !grid && matches!(tool,ActiveToolUI::VectorPen|ActiveToolUI::Text|ActiveToolUI::HandCanvas) {
                             ui.add_space(2.);ui.separator();
                         }
                         let selected = self.active_tool_ui == tool;
@@ -5710,10 +5743,10 @@ impl StickApp {
                             self.selection_mode_color()
                         } else { get_tool_ui_color(tool) };
                         let key = tool_shortcut(tool, &self.config);
-                        let width = ui.available_width().max(64.0);
                         let (rect, response) = ui.allocate_exact_size(
-                            egui::vec2(width, 34.0), egui::Sense::click()
+                            egui::vec2(cell,if grid{44.}else{34.}), egui::Sense::click()
                         );
+                        let glow=ctx.animate_bool_with_time(response.id.with("tool"),response.hovered(),0.1);
                         let bg = if selected {tool_color.gamma_multiply(0.17)}
                             else if response.hovered(){egui::Color32::from_rgb(48,59,76)}
                             else {egui::Color32::from_white_alpha(4)};
@@ -5734,10 +5767,11 @@ impl StickApp {
                                     2.0,egui::Color32::from_rgb(rgb[0],rgb[1],rgb[2]));
                             }
                         }
-                        let icon_rect=egui::Rect::from_center_size(rect.left_center()+egui::vec2(if compact{17.}else{22.},0.),egui::vec2(25.,25.));
+                        let origin=if grid{rect.center()}else{rect.left_center()+egui::vec2(if compact{17.}else{22.},0.)};
+                        let icon_rect=egui::Rect::from_center_size(origin,egui::Vec2::splat(25.+2.*glow));
                         let pad=icon_rect.expand(1.0);
                         ui.painter().rect_filled(pad,7.,tool_color.gamma_multiply(if selected {0.19}else{0.075}));
-                        let hint_width=if !key.is_empty() && key.chars().count()<=3 {31.0}else{0.0};
+                        let hint_width=if !grid && !key.is_empty() && key.chars().count()<=3 {31.0}else{0.0};
                         if hint_width>0.0 {
                             let cap=egui::Rect::from_center_size(rect.right_center()-egui::vec2(19.,0.),egui::vec2(25.,19.));
                             ui.painter().rect_filled(cap,4.,egui::Color32::from_black_alpha(56));
@@ -5755,7 +5789,7 @@ impl StickApp {
                         } else {
                             draw_tool_ui_icon(ui.painter(), icon_rect, tool, selected);
                         }
-                        if !compact {
+                        if !compact && !grid {
                         ui.painter().with_clip_rect(ui.clip_rect().intersect(egui::Rect::from_min_max(
                             rect.min,rect.max-egui::vec2(hint_width+6.,0.)))).text(
                             rect.left_center() + egui::vec2(43.0, 0.0),
@@ -5873,11 +5907,12 @@ impl StickApp {
                             self.right_panel_tab = 0;
                             self.play_sfx(SfxType::ToolSelect(tool as u8));
                         }
-                        ui.add_space(3.0);
+                        if !grid{ui.add_space(3.0);}
                     }
+                    });
                 });
                 ui.separator();
-                let help=tr(lang,"Keyboard shortcuts","شرح الاختصارات");
+                let help=tr(lang,"Keyboard shortcuts","الاختصارات");
                 let guide=if compact {"F1".to_owned()}else{format!("{help}   F1")};
                 if ui.small_button(guide).on_hover_text(help).clicked(){ self.show_shortcuts_dialog=true; }
                 if !compact {ui.label(tr(lang, "Current color", "اللون الحالي"));}
@@ -6759,6 +6794,9 @@ impl eframe::App for StickApp {
                 self.config.show_right_dock=right;
                 self.config.save();
             }
+            if ctx.input_mut(|i|i.consume_key(egui::Modifiers::CTRL,egui::Key::Num1)){
+                self.zoom_level=1.;self.pan_offset=egui::Vec2::ZERO;self.extras.fit=false;
+            }
             if ctx.input_mut(|i|i.consume_key(egui::Modifiers::CTRL,egui::Key::D)){
                 self.clear_cel_selection();
                 self.advanced_selected_cels.clear();
@@ -7020,7 +7058,7 @@ impl eframe::App for StickApp {
         }
 
         if self.show_shortcuts_dialog {
-            egui::Window::new(tr(lang, "Keyboard Shortcuts (F1)", "شرح الاختصارات (F1)"))
+            egui::Window::new(tr(lang, "Keyboard Shortcuts (F1)", "الاختصارات (F1)"))
                 .default_width(390.0)
                 .resizable(true)
                 .collapsible(false)
@@ -7043,6 +7081,9 @@ impl eframe::App for StickApp {
                         }
                         ui.separator();
                         for (en, ar, key) in [
+                            ("New layer", "طبقة جديدة", "Ctrl+Shift+N"),
+                            ("Duplicate layer", "نسخ الطبقة", "Ctrl+J"),
+                            ("Actual size", "الحجم الطبيعي", "Ctrl+1"),
                             ("Save", "حفظ", "Ctrl+S"),
                             ("Save As", "حفظ باسم", "Ctrl+Shift+S"),
                             ("Reference board", "صورة مرجعية", "Ctrl+Shift+R"),
@@ -7851,13 +7892,13 @@ impl eframe::App for StickApp {
                     if !session.can_draw(){ui.colored_label(studio_ui::ROSE,tr(lang,"View only","مشاهدة فقط"));}
                     if host {
                         ui.colored_label(egui::Color32::from_rgb(245, 193, 82),
-                            tr(lang, "HOST: Your PC is the room server", "هوست: جهازك هو سيرفر الغرفة"));
+                            tr(lang, "Host", "المضيف"));
                         if session.internet {
                             room_ui::listing_controls(ui,lang,session);
                             let target=session.internet_invite.lock().ok().and_then(|value|value.clone());
                             if let Some(target)=target {
                                 if let Ok(invite)=online_invite::make_invite(&target,&code,self.online_mode==OnlineMode::Animation) {
-                                    if ui.button(tr(lang,"Copy internet invite","نسخ دعوة الإنترنت")).clicked() {
+                                    if ui.button(tr(lang,"Copy internet invite","نسخ الدعوة")).clicked() {
                                         ui.output_mut(|out|out.copied_text=invite);
                                         self.status_message=tr(lang,"Invite copied. Send the password separately.","اتنسخت الدعوة. ابعت كلمة السر لوحدها.");
                                     }
@@ -7915,6 +7956,11 @@ impl eframe::App for StickApp {
                         }
                         ui.menu_button(tr(lang, "Host controls", "إدارة الغرفة"), |ui| {
                             ui.set_min_width(300.0);
+                            if session.internet{
+                                let mut backup=session.backup_requested();
+                                if ui.checkbox(&mut backup,tr(lang,"Backup host","مضيف بديل")).changed(){session.backup_enabled(backup);}
+                                if backup&&session.backup_id().is_none(){ui.small(tr(lang,"Needs 2+ guests, all sharing","لازم ضيفين على الأقل ومشاركة كل الضيوف"));}
+                            }
                             ui.horizontal_wrapped(|ui|{
                                 if ui.button(if self.online_mode==OnlineMode::Drawing{tr(lang,"Switch to animation","تحويل لأنيميشن")}else{tr(lang,"Switch to drawing","تحويل لرسم")}).clicked(){
                                     let mode=if self.online_mode==OnlineMode::Drawing{OnlineMode::Animation}else{OnlineMode::Drawing};
@@ -7927,8 +7973,8 @@ impl eframe::App for StickApp {
                                 }
                             });
                             ui.label(egui::RichText::new(tr(lang,
-                                "Host permissions • participants and tool colors",
-                                "صلاحيات الهوست • الأعضاء وألوان الأدوات")).strong());
+                                "Members",
+                                "الأعضاء والألوان")).strong());
                             ui.separator();
                             let palette: [[u8; 3]; 8] = [
                                 [64,185,250], [247,115,87], [159,125,248], [47,207,147],
@@ -7949,11 +7995,11 @@ impl eframe::App for StickApp {
                                             ui.close_menu();
                                         }
                                         let mut order=participant.can_reorder;
-                                        if ui.checkbox(&mut order,tr(lang,"Reorder own layers","تحريك ليراته فوق وتحت")).changed(){
+                                        if ui.checkbox(&mut order,tr(lang,"Reorder own layers","ترتيب الطبقات")).changed(){
                                             if let Err(err)=session.allow_reorder(participant.id,order){self.online_message=err;}
                                         }
                                         let mut allowed=participant.can_draw;
-                                        if ui.checkbox(&mut allowed,tr(lang,"Allow drawing","السماح بالرسم")).changed(){
+                                        if ui.checkbox(&mut allowed,tr(lang,"Allow drawing","الرسم")).changed(){
                                             if let Err(err)=session.allow_drawing(participant.id,allowed){self.online_message=err;}
                                         }
                                     }
@@ -8212,6 +8258,15 @@ impl eframe::App for StickApp {
                     ui.label(egui::RichText::new(format!("{:.0}%",self.zoom_level*100.0))
                         .small().color(egui::Color32::from_gray(165)));
                     self.centered_brush(ui,lang);
+                    if ui.available_width()>=156.{
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                            use studio_ui::{Icon,action,MINT,SKY,LILAC};
+                            if action(ui,Icon::Export,tr(lang,"Export · Ctrl+E","تصدير · Ctrl+E"),MINT,!self.export_running(),false).clicked(){self.show_export_studio=true;}
+                            if action(ui,Icon::Save,tr(lang,"Save · Ctrl+S","حفظ · Ctrl+S"),SKY,true,self.has_unsaved_changes).clicked(){self.trigger_save();}
+                            if action(ui,Icon::Fit,tr(lang,"Fit canvas","عرض الكانفا كاملة"),LILAC,true,false).clicked(){self.reset_view();}
+                            if action(ui,Icon::Palette,tr(lang,"Reference · Ctrl+Shift+R","صورة مرجعية · Ctrl+Shift+R"),SKY,true,self.paint.show_reference).clicked(){self.paint.show_reference = !self.paint.show_reference;}
+                        });
+                    }
                 });
             });
         }
@@ -8227,10 +8282,17 @@ impl eframe::App for StickApp {
                     }
                 });
         }
-        self.tool_rail(ctx,lang,210.);
+        self.tool_rail(ctx,lang,144.);
         // Split dock: tools keep their own scrolling upper section; layers
         // remain in a dedicated lower section, like a painting editor.
         let mut layer_menu_action: Option<(usize, layer_ops::LayerAction)> = None;
+        if !typing_in_textbox&&!self.is_playing && self.editing_symbol_name.is_none() && !pointer_down{
+            if ctx.input_mut(|i|i.consume_key(egui::Modifiers::CTRL|egui::Modifiers::SHIFT,egui::Key::N)){
+                self.add_blank_layer();
+            }else if self.allow_new_layer()&&self.owns(self.active_layer_idx)&&self.project.layers.get(self.active_layer_idx).is_some_and(|l|!l.is_pose_rig&&!l.is_perspective_guide())&&ctx.input_mut(|i|i.consume_key(egui::Modifiers::CTRL,egui::Key::J)){
+                layer_menu_action=Some((self.active_layer_idx,layer_ops::LayerAction::Duplicate));
+            }
+        }
         let mut dock_visibility_toggle: Option<usize> = None;
         let mut dock_lock_toggle: Option<usize> = None;
         let mut canvas_resize_request: Option<(u32,u32)> = None;
@@ -8258,9 +8320,9 @@ impl eframe::App for StickApp {
                 ui.selectable_value(&mut self.right_panel_tab,1,
                     tr(lang,"Sizes","المقاسات"));
                 ui.selectable_value(&mut self.right_panel_tab,3,
-                    tr(lang,"Tablet Pen","إعدادات القلم"));
+                    tr(lang,"Tablet Pen","القلم"));
                 ui.selectable_value(&mut self.right_panel_tab,4,
-                    tr(lang,"Canvas Settings","إعدادات الكانفا"));
+                    tr(lang,"Canvas Settings","الكانفا"));
                 if self.selected_media_idx.is_some() || self.selected_audio_idx.is_some() {
                     ui.selectable_value(&mut self.right_panel_tab,2,
                         tr(lang,"Media","وسائط"));
@@ -8464,29 +8526,19 @@ impl eframe::App for StickApp {
                 .auto_shrink([false, false]).show(ui, |ui| {
             let selected_is_pose_rig=self.project.layers.get(self.active_layer_idx)
                 .is_some_and(|layer|layer.is_pose_rig);
-            ui.horizontal(|ui| {
-                if ui.small_button(tr(lang, "+ New Layer", "+ لير جديد")).clicked() {
-                    self.save_undo_state();
-                    let mut kf = std::collections::BTreeMap::new();
-                    kf.insert(1, Default::default());
-                    self.advanced_selected_cels.clear();
-                    let pos=if self.online_session.as_ref().is_some_and(|s|!s.can_reorder()){self.project.layers.len()}else{0};
-                    self.project.layers.insert(pos, Layer { exposure_end:1, room_key:0, annotations:Default::default(), name: format!("Layer_{}", self.project.layers.len() + 1), visible: true, locked: false, is_guide: false, is_pose_rig: false, background: None, is_reference: false, xp_first_paint_rewarded: false, opacity: 1.0, effect: LayerEffectPreset::None, keyframes: kf });
-                    self.active_layer_idx = pos;
-                    self.has_unsaved_changes = true;
-                }
-                if ui.add_enabled(!selected_is_pose_rig,
-                    egui::Button::new(tr(lang, "Duplicate", "نسخ اللير")))
-                    .on_hover_text(tr(lang, "Duplicate selected layer", "اعمل نسخة من اللير")).clicked() {
+            ui.horizontal_wrapped(|ui| {
+                use studio_ui::{Icon,action,SKY,MINT,LILAC};
+                if action(ui,Icon::AddLayer,tr(lang,"New layer · Ctrl+Shift+N","طبقة جديدة · Ctrl+Shift+N"),MINT,self.allow_new_layer(),false).clicked(){self.add_blank_layer();}
+                let own=!selected_is_pose_rig&&self.owns(self.active_layer_idx);
+                if action(ui,Icon::Duplicate,tr(lang,"Duplicate · Ctrl+J","نسخ الطبقة · Ctrl+J"),LILAC,own&&self.allow_new_layer(),false).clicked(){
                     layer_menu_action = Some((self.active_layer_idx, layer_ops::LayerAction::Duplicate));
                 }
-                if ui.add_enabled(self.active_layer_idx > 0 && !selected_is_pose_rig, egui::Button::new("↑"))
-                    .on_hover_text(tr(lang, "Move Layer Up", "حرّك اللير لفوق")).clicked() {
-                    layer_menu_action = Some((self.active_layer_idx, layer_ops::LayerAction::MoveUp));
+                let movable=own&&self.online_session.as_ref().is_none_or(|s|s.can_reorder());
+                if action(ui,Icon::Up,tr(lang,"Move up","لفوق"),SKY,movable&&self.active_layer_idx>0,false).clicked(){
+                    layer_menu_action=Some((self.active_layer_idx,layer_ops::LayerAction::MoveUp));
                 }
-                if ui.add_enabled(self.active_layer_idx + 1 < self.project.layers.len() && !selected_is_pose_rig, egui::Button::new("↓"))
-                    .on_hover_text(tr(lang, "Move Layer Down", "حرّك اللير لتحت")).clicked() {
-                    layer_menu_action = Some((self.active_layer_idx, layer_ops::LayerAction::MoveDown));
+                if action(ui,Icon::Down,tr(lang,"Move down","لتحت"),SKY,movable&&self.active_layer_idx+1<self.project.layers.len(),false).clicked(){
+                    layer_menu_action=Some((self.active_layer_idx,layer_ops::LayerAction::MoveDown));
                 }
             });
             if let Some(al) = self.project.layers.get_mut(self.active_layer_idx).filter(|layer|!layer.is_pose_rig) {
@@ -9181,7 +9233,7 @@ impl eframe::App for StickApp {
                     if control(ui,Icon::First,"",SKY,self.current_frame>1,false).on_hover_text(tr(lang,"First frame","أول فريم")).clicked(){jump=Some(1);}
                     if control(ui,Icon::Back,"",SKY,self.current_frame>1,false).on_hover_text(tr(lang,"Previous frame","الفريم السابق")).clicked(){jump=Some(self.current_frame-1);}
                     let (transport,label)=if self.is_playing {(Icon::Pause,tr(lang,"Pause","إيقاف"))}else{(Icon::Play,tr(lang,"Play","تشغيل"))};
-                    if control(ui,transport,&label,MINT,true,true).clicked(){
+                    if studio_ui::action(ui,transport,label,MINT,true,true).clicked(){
                         self.toggle_playback(now_time);
                     }
                     if control(ui,Icon::Next,"",SKY,self.current_frame<self.timeline_length.max(30),false)
@@ -9223,42 +9275,27 @@ impl eframe::App for StickApp {
                         else if timeline_ops::owns_time(&self.project){tr(lang,"Remove selected frames and close the gap","حذف الفريمات المحددة وتقليل المدة")}
                         else {tr(lang,"Remove on selected layers only. Right-click a frame for all tracks.",
                             "حذف من الليرات المحددة بس. كليك يمين على الفريم للحذف من الكل.")};
-                    if control(ui,Icon::Delete,&format!("{}  {}",tr(lang,"Delete","حذف"),self.config.delete_frame_key),ROSE,can_delete,false)
-                        .on_hover_text(description).clicked(){self.remove_current_frames();}
+                    if studio_ui::action(ui,Icon::Delete,format!("{} · {}",description,self.config.delete_frame_key),ROSE,can_delete,false).clicked(){self.remove_current_frames();}
                     let can_extend_frame = self.current_frame < timeline_ops::MAX_TIMELINE_FRAMES
                         && self.owns(self.active_layer_idx) && self.project.layers.get(self.active_layer_idx)
                             .is_some_and(|l| !l.locked && !l.is_guide && l.end_frame()<timeline_ops::MAX_TIMELINE_FRAMES);
-                    let extend_frame_label=format!("{}  {}",tr(lang,"Extend","مد"),self.config.extend_frame_key);
-                    if control(ui,Icon::Extend,&extend_frame_label,SKY,can_extend_frame,false)
-                        .on_hover_text(tr(
-                            lang,
-                            "Hold the same drawing for one more frame without creating a keyframe.",
-                            "مد مدة نفس الرسمة فريم واحد من غير إنشاء كي فريم أو نسخة مستقلة."
-                        ))
-                        .clicked()
-                    {
+                    if studio_ui::action(ui,Icon::Extend,format!("{} · {}",tr(lang,"Extend frame","مد الفريم"),self.config.extend_frame_key),SKY,can_extend_frame,false).clicked(){
                         if self.extend_current_frame() {
                             self.play_sfx(SfxType::NewFrame);
                         }
                     }
                     let can_insert=self.current_frame<timeline_ops::MAX_TIMELINE_FRAMES &&
                         self.project.layers.get(self.active_layer_idx).is_some_and(|l|!l.locked && !l.is_perspective_guide());
-                    if control(ui,Icon::Key,&format!("{}  {}",tr(lang,"Key","مفتاح"),self.config.insert_keyframe),LILAC,can_insert,false)
+                    if studio_ui::action(ui,Icon::Key,format!("{}  {}",tr(lang,"Key","مفتاح"),self.config.insert_keyframe),LILAC,can_insert,false)
                         .clicked(){self.insert_next_keyframe(false,now_time);}
-                    if control(ui,Icon::Blank,&format!("{}  {}",tr(lang,"Blank","فاضي"),self.config.insert_blank_kf),LILAC,can_insert,false)
+                    if studio_ui::action(ui,Icon::Blank,format!("{}  {}",tr(lang,"Blank","فاضي"),self.config.insert_blank_kf),LILAC,can_insert,false)
                         .clicked(){self.insert_next_keyframe(true,now_time);}
-                    if ui.checkbox(&mut self.project.onion_skin.enabled, tr(lang, "Onion Skin", "عرض الفريمات المجاورة"))
-                        .on_hover_text(tr(lang, "Show faded previous and next frames to help animate.", "إظهار الفريمات السابقة والتالية بشفافية لتسهيل التحريك."))
-                        .changed()
-                    {
-                        self.has_unsaved_changes = true;
+                    if studio_ui::action(ui,Icon::Onion,tr(lang,"Onion skin","جلد البصل"),MINT,true,self.project.onion_skin.enabled).clicked(){
+                        self.project.onion_skin.enabled = !self.project.onion_skin.enabled;
+                        self.has_unsaved_changes=true;
                     }
-                    if ui.button(tr(lang,"Motion path","مسار الحركة")).clicked(){
-                        self.open_motion_path(ctx);
-                    }
-                    if ui.button(tr(lang,"Frame marks","علامات الفريمات")).clicked() {
-                        edit_marks = true;
-                    }
+                    if studio_ui::action(ui,Icon::Motion,tr(lang,"Motion path","مسار الحركة"),SKY,true,self.path_editor.is_some()).clicked(){self.open_motion_path(ctx);}
+                    if studio_ui::action(ui,Icon::Palette,tr(lang,"Frame marks","علامات الفريمات"),LILAC,true,false).clicked(){edit_marks=true;}
                     ui.separator();
                     ui.group(|ui|{
                         ui.horizontal(|ui|{
@@ -12047,7 +12084,7 @@ impl eframe::App for StickApp {
                         // Live marker input must stay cheap even for long loops:
                         // never rebuild raster textures or concave meshes every frame.
                         draw_marker_live_preview(&painter,preview,scale,&to_screen);
-                    } else {
+                    } else if !hybrid::draw(&painter,preview,scale,&to_screen,self.config.paint.preview) {
                         draw_stroke_pro(&painter, preview, None, 1.0, scale, 0.0, 0.0, &to_screen);
                     }
                 }
@@ -12224,7 +12261,7 @@ impl eframe::App for StickApp {
                     &draft,&self.pending_brush_name,self.pending_brush_icon_path.as_deref())
                 {
                     Ok(meta) => {
-                        self.extras.gradient.active=false;self.motion.active=false;
+                        self.extras.gradient.active=false;self.motion.active=false;self.brush_library.pencil=None;
                         self.active_custom_brush=Some(meta.id.clone());
                         self.active_krita_brush=KritaBrushPreset::GPenInk;
                         self.brush_size=meta.default_size.clamp(1.0,120.0);
@@ -12743,6 +12780,31 @@ mod tool_discovery_tests {
         apply_interface_preset(&mut cfg,7);
         assert_eq!(cfg.ui_style_preset,7);
         assert_eq!(cfg.ui_accent_color,[0,216,255,255]);
+    }
+
+    #[test]
+    fn tools_fit_in_grid_in_both_languages(){
+        for lang in [AppLang::English,AppLang::Arabic] {
+            for width in [94.,144.,230.] {
+                let ctx=egui::Context::default();
+                let mut app=StickApp::new(&ctx);
+                app.config.show_left_dock=true;
+                app.config.paint.icon_tools=true;
+                let input=egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1250.,1100.))),..Default::default()};
+                let out=ctx.run(input,|ctx|app.tool_rail(ctx,lang,width));
+                let name=tool_display_name(ActiveToolUI::Brush,lang);
+                assert!(!out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==name)));
+                let cells:Vec<_>=out.shapes.iter().filter_map(|s|match &s.shape{
+                    egui::Shape::Rect(t) if (t.rect.height()-44.).abs()<0.05&&t.rect.width()>=32.=>Some(t.rect),
+                    _=>None
+                }).collect();
+                assert_eq!(cells.len(),TOOLBAR_ITEMS.len());
+                for (i,c) in cells.iter().enumerate(){
+                    assert!(c.right()<=width+2. && c.bottom()<1100., "width {width}, cell {c:?}");
+                    assert!(!cells[..i].iter().any(|b|c.intersects(*b)));
+                }
+            }
+        }
     }
 
     #[test]

@@ -40,6 +40,7 @@ pub enum Icon {
     Draw, Animate, Online, Open, Update, Help, Heart, Chat, Arrow, Settings,
     First, Back, Play, Pause, Next, Last, PreviousKey, NextKey, Delete, Extend,
     Key, Blank, Loop, Undo, Redo, Erase, Nib,
+    Mic, Speaker, Headphones, Mixer, Muted, AddLayer, Duplicate, Up, Down, Onion, Save, Export, Fit, Motion, Palette,
 }
 
 pub fn icon(painter:&Painter,center:Pos2,size:f32,kind:Icon,ink:C) {
@@ -58,6 +59,35 @@ pub fn icon(painter:&Painter,center:Pos2,size:f32,kind:Icon,ink:C) {
             if filled {ink} else {C::TRANSPARENT},line));
     };
     match kind {
+        Mic=>{
+            painter.rect_stroke(Rect::from_min_max(p(-3.6,-10.),p(3.6,2.)),3.5*s,line);
+            path(&[(-7.,-2.),(-7.,1.),(-5.,4.),(-2.,5.5),(2.,5.5),(5.,4.),(7.,1.),(7.,-2.)]);
+            path(&[(0.,6.),(0.,10.)]);path(&[(-4.,10.),(4.,10.)]);
+        }
+        Headphones=>{
+            path(&[(-9.,4.),(-9.,-2.),(-7.,-6.),(-4.,-8.),(0.,-9.),(4.,-8.),(7.,-6.),(9.,-2.),(9.,4.)]);
+            for x in [-7.,7.]{painter.rect_filled(Rect::from_center_size(p(x,5.),vec2(5.,9.)*s),2.*s,ink);}
+        }
+        Speaker|Muted=>{
+            path(&[(-10.,-3.),(-6.,-3.),(-1.,-8.),(-1.,8.),(-6.,3.),(-10.,3.),(-10.,-3.)]);
+            if kind==Muted{path(&[(3.,-3.),(9.,3.)]);path(&[(3.,3.),(9.,-3.)]);}
+            else{path(&[(3.,-4.),(5.,-2.),(5.,2.),(3.,4.)]);path(&[(6.,-7.),(9.,-4.),(10.,0.),(9.,4.),(6.,7.)]);}
+        }
+        Mixer=>for (x,y) in [(-7.,-4.),(0.,4.),(7.,-1.)]{
+            path(&[(x,-9.),(x,y-2.)]);path(&[(x,y+2.),(x,9.)]);painter.circle_filled(p(x,y),2.6*s,ink);
+        },
+        AddLayer|Duplicate=>{
+            painter.rect_stroke(Rect::from_min_max(p(-5.,-9.),p(9.,5.)),2.*s,line);
+            path(&[(-9.,-5.),(-9.,9.),(5.,9.)]);
+            if kind==AddLayer{path(&[(2.,-6.),(2.,2.)]);path(&[(-2.,-2.),(6.,-2.)]);}
+        }
+        Up|Down=>{let d=if kind==Down{-1.}else{1.};path(&[(-7.,-2.*d),(0.,-9.*d),(7.,-2.*d)]);path(&[(0.,-9.*d),(0.,9.*d)]);}
+        Onion=>for (x,a) in [(-4.,0.5),(4.,1.)]{painter.circle_stroke(p(x,0.),6.3*s,Stroke::new(2.*s,ink.gamma_multiply(a)));},
+        Save=>{path(&[(-9.,-9.),(5.,-9.),(9.,-5.),(9.,9.),(-9.,9.),(-9.,-9.)]);path(&[(-5.,-8.),(-5.,-2.),(4.,-2.),(4.,-8.)]);path(&[(-5.,9.),(-5.,3.),(5.,3.),(5.,9.)]);}
+        Export=>{path(&[(-9.,3.),(-9.,9.),(9.,9.),(9.,3.)]);path(&[(0.,4.),(0.,-10.)]);path(&[(-6.,-4.),(0.,-10.),(6.,-4.)]);}
+        Fit=>for dx in [-1.,1.]{for dy in [-1.,1.]{path(&[(4.*dx,8.*dy),(10.*dx,8.*dy),(10.*dx,2.*dy)]);}},
+        Motion=>{path(&[(-8.,6.),(-6.,0.),(-2.,-3.),(3.,0.),(8.,-6.)]);for (x,y) in [(-8.,6.),(8.,-6.)]{painter.circle_filled(p(x,y),3.*s,ink);}}
+        Palette=>{for (x,y) in [(-5.,-5.),(5.,-5.),(5.,5.),(-5.,5.)]{painter.circle_stroke(p(x,y),3.5*s,line);}}
         Draw=>{
             path(&[(-8.,3.),(4.,-9.),(6.,-9.),(9.,-6.),(9.,-4.),(-3.,8.),(-10.,10.),(-8.,3.),(-3.,8.)]);
             path(&[(2.,-7.),(7.,-2.)]);
@@ -138,17 +168,24 @@ pub fn icon(painter:&Painter,center:Pos2,size:f32,kind:Icon,ink:C) {
     }
 }
 
+pub fn action(ui:&mut Ui,kind:Icon,description:String,tint:C,enabled:bool,active:bool)->Response{
+    let response=control(ui,kind,"",tint,enabled,active);
+    response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,enabled,description.clone()));
+    response.on_hover_text(description)
+}
+
 pub fn control(ui:&mut Ui,kind:Icon,label:&str,tint:C,enabled:bool,active:bool)->Response {
     let text=ui.painter().layout_no_wrap(label.to_owned(),FontId::proportional(12.5),LIGHT);
     let w=if label.is_empty(){29.0}else{text.size().x+39.0};
     let (r,res)=ui.allocate_exact_size(vec2(w,28.0),if enabled{Sense::click()}else{Sense::hover()});
     let painter=ui.painter();
     let hot=enabled && res.hovered();
-    let fill=if active {tint.gamma_multiply(0.26)} else if hot {C::from_rgb(56,68,87)} else {C::from_rgb(38,45,59)};
+    let anim=ui.ctx().animate_bool_with_time(res.id.with("hover"),hot,0.105);
+    let fill=if active {tint.gamma_multiply(0.24+0.09*anim)} else {C::from_rgb(48+(29.*anim) as u8,40+(21.*anim) as u8,39+(10.*anim) as u8)};
     painter.rect_filled(r,6.,fill);
     if hot || active {painter.rect_stroke(r.shrink(0.5),6.,Stroke::new(1_f32,tint.gamma_multiply(0.8)));}
     let x=if label.is_empty(){r.center()}else{r.left_center()+vec2(15.,0.)};
-    icon(painter,x,18.,kind,if enabled{tint}else{C::from_gray(105)});
+    icon(painter,x,18.+anim*1.8,kind,if enabled{tint}else{C::from_gray(105)});
     if !label.is_empty(){
         painter.galley(r.left_center()+vec2(29.,-text.size().y/2.),text,LIGHT);
     }
@@ -175,14 +212,15 @@ pub fn mode_card(ui:&mut Ui,width:f32,compact:bool,kind:Icon,
     let (r,res)=ui.allocate_exact_size(vec2(width,if compact{78.}else{171.}),Sense::click());
     let p=ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
     let hover=res.hovered();
-    p.rect_filled(r,15.,C::from_rgb(27,34,49));
-    p.rect_filled(r,15.,accent.gamma_multiply(if hover{0.13}else{0.044}));
+    let glow=ui.ctx().animate_bool_with_time(res.id.with("card"),hover,0.16);
+    p.rect_filled(r,15.,C::from_rgb(41,33,34));
+    p.rect_filled(r,15.,accent.gamma_multiply(0.05+0.08*glow));
     p.rect_stroke(r.shrink(0.7),15.,Stroke::new(1.1_f32,if hover{accent}else{accent.gamma_multiply(0.32)}));
     let dir=if rtl{-1.0}else{1.0};
     let side=if rtl{r.right()}else{r.left()};
     let center=egui::pos2(side+dir*39.,r.top()+39.);
     p.rect_filled(Rect::from_center_size(center,vec2(42.,42.)),12.,accent.gamma_multiply(0.14));
-    icon(&p,center,25.,kind,accent);
+    icon(&p,center,25.+2.*glow,kind,accent);
     let arrow=egui::pos2(side+dir*(width-23.),r.top()+if compact{38.}else{25.});
     icon(&p,arrow,18.,Icon::Arrow,if hover{accent}else{MUTED});
     if !compact {

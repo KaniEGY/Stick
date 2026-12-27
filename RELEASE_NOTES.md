@@ -1,4 +1,4 @@
-# Stick 5.1.0
+# Stick 6.0.0
 
 **Stick من صنع هادي** · **Created by Hady** · [ابلكاش انميشن على يوتيوب](https://www.youtube.com/@%D8%A7%D8%A8%D9%84%D9%83%D8%A7%D8%B4-%D8%A7%D9%86%D9%85%D9%8A%D8%B4%D9%86)
 
@@ -6,32 +6,33 @@
 
 ### إيه الجديد؟
 
-- من «الغرف الموجودة» اضغط النجمة جنب الغرفة، أو احفظ رابط صاحبك من «انضمام لغرفة». هتلاقي آخر ١٢ دعوة ثبّتها في «الدعوات المحفوظة». الروابط بتتحفظ على جهازك من غير الباسورد، وممكن تحتاج دعوة جديدة لو الهوست قفل الغرفة.
-- افتح استوديو التصدير بـ Ctrl+E. من «فيديو و GIF» فعّل «نطاق الفريمات» واختار أول وآخر فريم، أو استخدم نطاق التكرار الحالي. التصدير بيشمل الفريمين وبيقص صوت الفيديو على نفس التوقيت.
-- من «الكاميرا» في استوديو التصدير اختار فريم، كبّر واسحب المعاينة. اختار فريم تاني وعدّل الزوم أو موضع الكاميرا. الحركة بتتطبّق على الفيديو و GIF فقط. الكاميرا محلية للجلسة، واختيار «حفظ الإعداد» بيحفظ إعداد واحد على جهازك عشان تستخدمه تاني.
-- من «مراحل الرسم» راجع لحد آخر ١٠٠ خطوة تراجع متاحة أوفلاين بنفس مقاس الكانفا. اختار السرعة وصدّر فيديو MP4 أو GIF صامت. راجع الخطوات قبل المشاركة عشان ممكن تظهر فيها رسومات اتمسحت.
-- لتحريك الفم جهّز لير شفاف خاص بالفم فيه تلات رسمات بالترتيب، مقفول ونص مفتوح ومفتوح. استورد ملف كلام، اختار اللير، ومن القائمة اختار «تحريك الفم بالصوت». اضبط الحساسية واضغط «إنشاء لير الفم». الأداة بتستخدم شدة الصوت وبتنشئ مفاتيح قابلة للتعديل أوفلاين. بتخفي اللير الأصلي وتقدر ترجّعه بـ Ctrl+Z.
-- لو بتحدّث من نسخة أقدم، جرّب «النسخ والاسترجاع» من المشروع، والصورة المرجعية بـ Ctrl+Shift+R، و«تلوين داخل الحدود» من الفرش، و«مسار الحركة» في الأنيميشن. اختار «تحديث البرنامج» على باقي أجهزة الغرفة.
+- افتح الفرش من نص الشريط العلوي واختار «اسكتش». أضفنا تخطيط خفيف 2H، سنون HB، رصاص غامق 6B، تهشير وتظليل جانبي. لو عايز القلم يتبع إيدك مباشرة، افتح «الثبات وشكل السن» وفعّل «استجابة فورية».
+- المعاينة التلقائية بتستخدم Lyon لضغط القلم، وWGPU للخامات المدعومة على الأجهزة المتوافقة. وضع «الأداء» بيخفف المعاينة أكتر. الرسم المحفوظ بيحتفظ بتفاصيل الخط.
+- بدّل بين شبكة الأيقونات والقائمة من أعلى الأدوات. وقف على أيقونة عشان تشوف وظيفتها. جرّب Ctrl+Shift+N لطبقة جديدة، Ctrl+J لنسخ طبقتك، Ctrl+1 لعرض 100%، وR لعرض الكانفا كاملة.
+- من «الأعضاء» افتح أيقونة أجهزة الصوت لاختيار المايك والسماعة. لكل عضو مستوى صوت عندك من 0% لحد 200% وزر كتم محلي. المضيف والمشرف المصرّح له يقدروا يكتموا للجميع. اختيار الأجهزة للجلسة الحالية.
+- في غرف الإنترنت، بعد لصق الدعوة أو اختيار غرفة، فعّل «مشاركة بيانات الغرفة • P2P» وحدّد حد الرفع. الأعضاء المشاركين يقدروا يوزعوا أجزاء من المشروع عند الدخول، ويتبادلوا معاينات الرسم والصوت لما الاتصال مناسب. المضيف بيفضل مسؤول عن التعديلات النهائية والصلاحيات وبيكمّل الأجزاء الناقصة. تابع البنج وحركة البيانات من «الأعضاء».
+- المشاركة اختيارية للغرفة الحالية، بتستهلك من باقتك وممكن يظهر عنوان IP للأعضاء. حد الرفع يخص بيانات المشاركة الإضافية، ومش كل استهلاك البرنامج. مش لازم تفعّلها عشان تدخل.
+- المضيف يقدر يفعّل «مضيف بديل عند الانقطاع». الإنقاذ التلقائي محتاج ضيفين على الأقل، وكل الضيوف مفعّلين المشاركة ومتصلين ببعض وبلغوا بفقد الاتصال. الغرفة بتكمل من آخر نسخة وصلت للبديل، وممكن آخر تغييرات ما تكونش لحقت تتزامن. احفظ نسخة محلية من الشغل المهم.
 
 ### المشاكل اللي اتصلحت
 
-- لو بعض خوادم الدليل ما ردّتش، باقي الردود مش هتمسح غرفة ظهرت مؤخرًا لمدة أقصاها ٣٠ ثانية من آخر ظهور، مع احترام انتهاء الإعلان أو وصول إشعار الإخفاء. البحث الكامل بيمسح النتائج القديمة.
-- استيراد الصوت بقى في الخلفية مع إمكانية الإلغاء. الموجة بتتقرأ لحد نهاية الصوت أو حد التايم لاين حسب تردد التسجيل وعدد القنوات. الملفات القديمة تقدر تحلّل أصلها لتحريك الفم.
-- التصدير بيحافظ على حركة الكاميرا فوق الفريمات الثابتة. تصدير مراحل الرسم بيحمي ملفات الصوت والصور اللي اتشالت من المشروع ولسه موجودة في الخطوات المختارة.
+- قلّلنا التأخير بين المؤشر وطرف الفرشة مع الزوم، وكلفة إعادة تجهيز الخطوط الطويلة عند التحريك والتكبير.
+- صغّرنا العناوين العربية، وضبطنا توزيع الأدوات في الأشرطة الضيقة. أضفنا أزرار للحفظ والتصدير وعرض اللوحة في المساحات المناسبة.
+- كتم الغرفة بيشتغل على صوت المشاركة كمان، وبيفضل فعّال مع نقل الاستضافة. حدّثوا كل أجهزة الغرفة عشان تستخدموا المزايا الجديدة.
 
 ## English (US)
 
 ### What's new
 
-- Use the star in Available rooms or beside an invitation. Join room → Saved invitations keeps up to 12 links on this device without passwords. If a host closes the room, ask for a fresh link.
-- Press Ctrl+E and select Frame range under Video & GIF. Choose inclusive start and end frames or use the current loop. Video audio follows the same edit.
-- In Camera, select a frame, zoom and drag the preview, then change the view at another frame. Choose easing and export video or GIF. The camera stays local to the session. Save preset stores one reusable camera setup on this device.
-- In Time-lapse, review up to 100 retained offline undo steps with the same canvas size. Set the speed and export a silent MP4 or GIF. Check older steps for deleted artwork before sharing.
-- Use a transparent mouth layer with three drawings in order, closed, half open and open. Import a voice clip, select that layer and choose Mouth from voice. Adjust sensitivity and create editable keys offline from audio volume. The original is hidden. Ctrl+Z restores it.
-- Updating from an older build? Try Project → Versions & recovery, Ctrl+Shift+R for references, Paint inside in Brushes and Motion path in Animation. Use Check for updates on each room computer.
+- Open the brush picker and choose Sketch for 2H, HB, 6B, Crosshatch and Side shading. Turn on Direct input in Stabilizer, tip & dynamics to skip positional smoothing while retaining pressure.
+- Hybrid previews use Lyon for pressure ink and WGPU on supported texture paths with a software fallback. Performance mode further reduces preview work. The saved stroke retains its detail.
+- Switch the tool rail between a grid and a list. Hover over icons for hints. Use Ctrl+Shift+N for a new layer, Ctrl+J to duplicate your layer, Ctrl+1 for 100% and R to fit the canvas.
+- Open People to choose input and output devices for this session. Set each person's local volume from 0% to 200% or mute just for yourself. Hosts and authorized moderators can mute for the room.
+- On Internet rooms, select Share room data · P2P after pasting an invite or choosing a room. Participating guests can exchange verified project pieces during admission, voice and live ink previews where links are suitable. The host remains responsible for committed edits, permissions and missing pieces. See People for latency and traffic.
+- Sharing is optional per room. It uses data and may reveal your IP address to peers. The upload limit applies to shared payload, not total application traffic.
+- Hosts can enable a backup for unexpected disconnects. Recovery requires at least two guests, all sharing, connected to each other and reporting the loss. It resumes from the backup's last synced copy. Recent edits may be missing. Keep a local save of important work.
 
 ### Bugs fixed
 
-- Partial directory responses keep recently seen rooms for up to 30 seconds, respecting expiry and explicit withdrawals. Complete scans clear absent listings.
-- Audio import now runs in the background with cancellation. It reads the waveform up to the file or timeline limit using the recording's actual sample rate and channel count. Older projects can analyze an existing source file for mouth poses.
-- Camera changes render on held drawings. A time-lapse cannot overwrite images or audio referenced by the selected earlier steps, even after they were removed from the project.
+- Reduced zoom-dependent tip lag, cached long pressure outlines and fixed grid spacing in narrow panels.
+- Room mutes also apply to direct audio and carry over on host transfer. Update everyone in the room to use the new features.

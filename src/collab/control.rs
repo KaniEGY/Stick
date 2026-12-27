@@ -171,7 +171,8 @@ impl HostShared {
         Ok(())
     }
 
-    pub(super) fn voice(&self, id: u64, body: String) {
+    pub(super) fn voice(&self, id: u64, body: String) {self.relay_voice(id,body,&[]);}
+    pub(super) fn relay_voice(&self,id:u64,body:String,skip:&[u64]){
         if !super::voice::valid(&body) {
             return;
         }
@@ -179,8 +180,8 @@ impl HostShared {
         if (id != 0 && !peers.contains_key(&id)) || self.rules.lock().unwrap().muted.contains(&id) {
             return;
         }
-        for (other, (tx, _, _)) in peers.iter() {
-            if id != *other {
+        for (other, (tx, _, route)) in peers.iter() {
+            if id != *other && (!route.assist||!skip.contains(other)) {
                 let _ = tx.send(Packet::Voice {
                     id,
                     body: body.clone(),

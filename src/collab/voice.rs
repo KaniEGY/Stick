@@ -13,6 +13,7 @@ use std::sync::atomic::AtomicU8;
 struct Levels {
     volume: AtomicU8,
     peak: AtomicU8,
+    individual: Mutex<HashMap<u64, (u8, bool)>>,
     talking: Mutex<HashMap<u64, Instant>>,
 }
 impl Default for Levels {
@@ -21,6 +22,7 @@ impl Default for Levels {
             volume: AtomicU8::new(85),
             peak: AtomicU8::new(0),
             talking: Default::default(),
+            individual: Default::default(),
         }
     }
 }
@@ -55,6 +57,21 @@ impl Levels {
             v.get(&id)
                 .is_some_and(|t| now.saturating_duration_since(*t) < Duration::from_millis(420))
         })
+    }
+    fn mix(&self, id: u64) -> (u8, bool) {
+        self.individual
+            .lock()
+            .ok()
+            .and_then(|v| v.get(&id).copied())
+            .unwrap_or((100, false))
+    }
+    fn output(&self, id: u64) -> f32 {
+        let (gain, mute) = self.mix(id);
+        if mute {
+            0.
+        } else {
+            self.gain() * (f32::from(gain.min(200)) / 100.)
+        }
     }
     fn gain(&self) -> f32 {
         self.volume.load(Ordering::Relaxed).min(100) as f32 / 100.
@@ -176,21 +193,30 @@ struct Talker {
     queue: Arc<Mutex<Jitter>>,
     last: Instant,
 }
-fn playback(rx: mpsc::Receiver<Audio>, active: &AtomicBool, levels: &Levels) -> Result<(), String> {
-    let (_stream, handle) = rodio::OutputStream::try_default().map_err(|e| e.to_string())?;
+fn playback(
+    rx: mpsc::Receiver<Audio>,
+    active: &AtomicBool,
+    levels: &Levels,
+    device: Choice,
+) -> Result<(), String> {
+    let (_stream, handle) = if let Some(choice) = device {
+        rodio::OutputStream::try_from_device(&device_named(false, &choice)?)
+    } else {
+        rodio::OutputStream::try_default()
+    }
+    .map_err(|e| e.to_string())?;
     let mut talkers: HashMap<u64, Talker> = HashMap::new();
-    let mut gain = levels.gain();
+    let mut updated = Instant::now();
     while active.load(Ordering::Acquire) {
         let item = rx.recv_timeout(Duration::from_millis(80));
         if !active.load(Ordering::Acquire) {
             break;
         }
-        let next = levels.gain();
-        if next != gain {
-            gain = next;
-            for t in talkers.values() {
-                t.sink.set_volume(gain);
+        if updated.elapsed() >= Duration::from_millis(35) {
+            for (&who, t) in &talkers {
+                t.sink.set_volume(levels.output(who));
             }
+            updated = Instant::now();
         }
         talkers.retain(|_, t| t.last.elapsed() < Duration::from_secs(2));
         let (id, data, when) = match item {
@@ -208,7 +234,7 @@ fn playback(rx: mpsc::Receiver<Audio>, active: &AtomicBool, levels: &Levels) -> 
             let sink = rodio::Sink::try_new(&handle).map_err(|e| e.to_string())?;
             let decoder = Decoder::new(RATE, Channels::Mono).map_err(|e| e.to_string())?;
             let queue = Arc::new(Mutex::new(Jitter::default()));
-            sink.set_volume(gain);
+            sink.set_volume(levels.output(id));
             sink.append(Output {
                 queue: queue.clone(),
                 block: [0.; SAMPLES],
@@ -369,14 +395,19 @@ fn open<T: cpal::SizedSample + Copy + 'static>(
         .map_err(|e| e.to_string())
 }
 fn record(
+    device: Choice,
     active: &AtomicBool,
     running: &AtomicBool,
     levels: &Levels,
     send: impl Fn(String),
 ) -> Result<(), String> {
-    let dev = cpal::default_host()
-        .default_input_device()
-        .ok_or("No microphone / مفيش مايك")?;
+    let dev = if let Some(choice) = device {
+        device_named(true, &choice)?
+    } else {
+        cpal::default_host()
+            .default_input_device()
+            .ok_or("No microphone / مفيش مايك")?
+    };
     let conf = dev.default_input_config().map_err(|e| e.to_string())?;
     let (tx, rx) = mpsc::sync_channel(6);
     let mut enc = encoder().map_err(|e| e.to_string())?;
@@ -427,8 +458,42 @@ fn record(
     Ok(())
 }
 
+type DeviceKey = (String, usize);
+type Choice = Option<DeviceKey>;
+fn named(input: bool) -> Result<Vec<(DeviceKey, cpal::Device)>, String> {
+    let host = cpal::default_host();
+    let mut counts = HashMap::new();
+    let devices: Vec<_> = if input {
+        host.input_devices()
+            .map_err(|e| e.to_string())?
+            .take(96)
+            .collect()
+    } else {
+        host.output_devices()
+            .map_err(|e| e.to_string())?
+            .take(96)
+            .collect()
+    };
+    Ok(devices
+        .into_iter()
+        .filter_map(|d| {
+            let name = d.name().ok()?;
+            let count = counts.entry(name.clone()).or_insert(0);
+            *count += 1;
+            Some(((name, *count), d))
+        })
+        .collect())
+}
+fn device_named(input: bool, key: &(String, usize)) -> Result<cpal::Device, String> {
+    named(input)?
+        .into_iter()
+        .find_map(|(name, d)| (name == *key).then_some(d))
+        .ok_or_else(|| "Device unavailable / الجهاز مش متصل".to_string())
+}
 #[derive(Default)]
 pub(super) struct Devices {
+    input: Mutex<Choice>,
+    output: Mutex<Choice>,
     pub(super) speaker: Speaker,
     mic: Mutex<Arc<AtomicBool>>,
     levels: Levels,
@@ -443,6 +508,55 @@ impl Devices {
     }
 }
 impl OnlineSession {
+    pub(crate) fn mix_for(&self, id: u64) -> (u8, bool) {
+        self.devices.levels.mix(id)
+    }
+    pub(crate) fn set_mix(&self, id: u64, gain: u8, mute: bool) {
+        if let Ok(mut map) = self.devices.levels.individual.lock() {
+            if map.len() <= MAX_MEMBERS || map.contains_key(&id) {
+                map.insert(id, (gain.min(200), mute));
+            }
+        }
+    }
+    pub(crate) fn retain_mix(&self, users: &[Participant]) {
+        if let Ok(mut map) = self.devices.levels.individual.lock() {
+            map.retain(|id, _| users.iter().any(|m| m.id == *id));
+        }
+    }
+    pub(crate) fn audio_choices(input: bool) -> Result<Vec<(String, usize)>, String> {
+        named(input).map(|list| list.into_iter().map(|(key, _)| key).collect())
+    }
+    pub(crate) fn audio_choice(&self, input: bool) -> Choice {
+        (if input {
+            &self.devices.input
+        } else {
+            &self.devices.output
+        })
+        .lock()
+        .unwrap()
+        .clone()
+    }
+    pub(crate) fn choose_audio(&self, input: bool, choice: Choice) {
+        if self.audio_choice(input) == choice {
+            return;
+        }
+        let on = if input { self.mic() } else { self.hearing() };
+        *(if input {
+            &self.devices.input
+        } else {
+            &self.devices.output
+        })
+        .lock()
+        .unwrap() = choice;
+        if on {
+            if input {
+                self.set_mic(true)
+            } else {
+                self.set_hearing(true)
+            }
+        }
+    }
+
     pub(crate) fn speaking(&self, id: u64) -> bool {
         if id == self.member_id() {
             self.mic_level() >= 3
@@ -481,6 +595,8 @@ impl OnlineSession {
         }
         let active = Arc::new(AtomicBool::new(true));
         *state = active.clone();
+        let choice = self.devices.input.lock().unwrap().clone();
+        let mesh = self.mesh.clone();
         let (host, tx, running, devices) = (
             self.host.clone(),
             self.outgoing.clone(),
@@ -488,14 +604,20 @@ impl OnlineSession {
             self.devices.clone(),
         );
         thread::spawn(move || {
-            if let Err(err) = record(&active, &running, &devices.levels, |body| {
+            if let Err(err) = record(choice, &active, &running, &devices.levels, |body| {
                 if let Some(h) = &host {
                     h.voice(0, body);
                 } else if let Some(out) = &tx {
-                    let _ = out.send(Packet::Voice {
-                        id: 0,
-                        body,
-                        queued: Instant::now(),
+                    let data = mesh::Live::Voice(body.clone());
+                    let sent = mesh.send(&data);
+                    let _ = out.send(if sent.is_empty() {
+                        Packet::Voice {
+                            id: 0,
+                            body,
+                            queued: Instant::now(),
+                        }
+                    } else {
+                        Packet::Sent(sent, data)
                     });
                 }
             }) {
@@ -521,8 +643,9 @@ impl OnlineSession {
         let active = Arc::new(AtomicBool::new(true));
         *state = active.clone();
         let devices = self.devices.clone();
+        let choice = devices.output.lock().unwrap().clone();
         thread::spawn(move || {
-            if let Err(err) = playback(rx, &active, &devices.levels) {
+            if let Err(err) = playback(rx, &active, &devices.levels, choice) {
                 if active.load(Ordering::Acquire) {
                     *devices.error.lock().unwrap() = Some(err);
                 }
@@ -707,4 +830,18 @@ mod tests {
         assert!(!valid("bad"));
         assert!(!valid(&"A".repeat(640)));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn member_gain_and_local_mute_are_independent() {
+    let first = Levels::default();
+    let other = Levels::default();
+    first.individual.lock().unwrap().insert(12, (180, false));
+    assert!((first.output(12) - 1.53).abs() < 0.001);
+    assert_eq!(first.output(99), 0.85);
+    first.individual.lock().unwrap().insert(12, (180, true));
+    assert_eq!(first.output(12), 0.);
+    assert_eq!(other.output(12), 0.85);
+    assert_eq!(first.mix(12).0, 180);
 }

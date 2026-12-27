@@ -31,12 +31,16 @@ pub enum TextureBrush {
     SoftShade,
     Bristle,
     Linen,
+    Draft, Mechanical, BlackLead, Hatch, SideLead,
 }
 
 impl TextureBrush {
     pub fn for_stroke(stroke: &Stroke) -> Option<Self> {
         if stroke.is_vector {
             return None;
+        }
+        if stroke.brush_preset==KritaBrushPreset::GraphitePencil{
+            if let Some(pencil)=crate::hybrid::pencil(stroke.brush_texture_id.as_deref()){return Some(pencil.texture)}
         }
         match stroke.brush_preset {
             KritaBrushPreset::Watercolor => Some(Self::Watercolor),
@@ -64,7 +68,7 @@ impl TextureBrush {
     }
 
     fn mask(self, tip: BrushTipShape) -> &'static [u8; AREA] {
-        const N: usize = (TextureBrush::Linen as usize + 1) * 6;
+        const N: usize = (TextureBrush::SideLead as usize + 1) * 6;
         static MASKS: [OnceLock<[u8; AREA]>; N] = [const { OnceLock::new() }; N];
         MASKS[self as usize * 6 + tip as usize].get_or_init(|| self.make_mask(tip))
     }
@@ -129,6 +133,11 @@ impl TextureBrush {
                 _ => ((inside-0.04)*8.0-grain*0.65).clamp(0.0,1.0),
             };
             let ink = match self {
+                Self::Draft => (0.12+0.35*grain)*radial.sqrt(),
+                Self::Mechanical => if grain<0.04{0.2}else{0.72+0.26*grain},
+                Self::BlackLead => (0.34+0.64*grain)*(0.75+0.25*radial),
+                Self::Hatch => if (y+2)%8<2{0.48+0.51*grain}else{0.0},
+                Self::SideLead => (0.16+0.47*noise((y*157+603001) as u32))*(0.42+0.58*grain)*radial.sqrt(),
                 // Coherent rows of hairs follow the stroke tangent. Sparse bundles
                 // leave parallel breaks even where several dabs overlap.
                 Self::Bristle => {
@@ -236,6 +245,9 @@ impl TextureBrush {
         match self {
             Self::Bristle => 0.13,
             Self::Linen => 0.23,
+            Self::Draft|Self::Mechanical=>0.14,
+            Self::BlackLead|Self::SideLead=>0.18,
+            Self::Hatch=>0.19,
             Self::Velvet | Self::Mist | Self::SoftShade => 0.15,
             Self::Airbrush => 0.12,
             Self::Watercolor => 0.16,
@@ -256,6 +268,7 @@ impl TextureBrush {
         match self {
             Self::Sketch | Self::Graphite | Self::SoftSketch => 0.58,
             Self::SketchBrush => 0.54,
+            Self::Hatch|Self::SideLead=>0.7,
             Self::Dry | Self::Chalk | Self::Charcoal | Self::Pastel => 0.48,
             Self::Watercolor => 0.35,
             Self::Bristle => 0.62,
@@ -278,6 +291,11 @@ impl TextureBrush {
             Self::Airbrush=>(1.55,1.55),
             Self::Sketch=>(0.82,0.72),
             Self::Graphite=>(0.72,0.62),
+            Self::Draft=>(0.7,0.65),
+            Self::Mechanical=>(0.86,0.86),
+            Self::BlackLead=>(0.98,0.92),
+            Self::Hatch=>(0.68,1.),
+            Self::SideLead=>(0.54,1.12),
             Self::Calligraphy=>(1.20,0.62),
             Self::SoftSketch=>(0.95,0.82),
             Self::SketchBrush=>(1.08,0.90),
@@ -336,6 +354,11 @@ impl TextureBrush {
             };
             let r = dab.radius*radius_scale;
             let flow=match self {
+                Self::Draft=>0.08+0.34*pressure,
+                Self::Mechanical=>0.24+0.53*pressure,
+                Self::BlackLead=>0.23+0.68*pressure,
+                Self::Hatch=>0.21+0.60*pressure,
+                Self::SideLead=>0.17+0.41*pressure,
                 Self::Bristle=>(0.18+0.60*pressure)*(0.83+0.17*variation),
                 Self::Linen=>0.12+0.53*pressure.powf(1.2),
                 Self::Velvet=>0.18+0.36*pressure,
