@@ -4,6 +4,8 @@ pub(crate) mod control;
 mod voice;
 mod audit;
 mod quality;
+mod managed;
+pub(crate) use managed::Staff;
 pub(crate) mod mesh;
 use crate::{live_ink::Preview,owned_layers::{self,Delta}};
 use crate::project::{AniProject, Stroke};
@@ -32,7 +34,7 @@ const DISCOVER_REQUEST: &[u8] = b"STICK_STUDIO_LAN_DISCOVER_V1";
 // v12 peers understand the new brush variants in previews, edits and snapshots.
 pub const PROTOCOL: u16 = 12;
 const MAX_PACKET: usize = 8 * 1024 * 1024;
-const MAX_MEMBERS: usize = 12;
+pub(crate) const MAX_MEMBERS: usize = 16;
 const MAX_FRAME: usize = 20_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
@@ -40,6 +42,7 @@ pub enum OnlineMode { Drawing, Animation }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct RoomListing {
+    #[serde(default)] pub managed:bool,
     pub title: String,
     pub address: String,
     pub mode: OnlineMode,
@@ -105,7 +108,9 @@ pub fn avatar_bytes(data:&str)->Option<Vec<u8>>{
 struct Route { assist:bool, target:String, visitor:bool, alias:String, probe:Option<quality::Probe> }
 #[derive(Clone,Serialize,Deserialize,Debug,Default)]
 pub struct Transfer {
+    #[serde(default,skip_serializing_if="Option::is_none")] join_key:Option<managed::JoinKey>,
     #[serde(default)] rules:control::Rules,
+    #[serde(default)] host_color:Option<[u8;3]>,
     // Each redirect carries just one single-use seat. The new host alone
     // receives the seat map. Roster packets never contain credentials.
     seats:HashMap<String,Participant>,
@@ -118,7 +123,7 @@ pub struct Transfer {
 impl Transfer {
     fn validate(&self)->bool{
         let mut ids=std::collections::HashSet::new();
-        self.rules.valid() && self.blocked.valid() && (self.cover.is_empty() || avatar_bytes(&self.cover).is_some()) && self.token.len()<=64 && self.alias.chars().count()<=40 && self.seats.len()<MAX_MEMBERS &&
+        (self.join_key.is_none() || self.rules.managed) && self.rules.valid() && self.blocked.valid() && (self.cover.is_empty() || avatar_bytes(&self.cover).is_some()) && self.token.len()<=64 && self.alias.chars().count()<=40 && self.seats.len()<MAX_MEMBERS &&
             self.seats.iter().all(|(k,m)|k.len()==32 && (1..1_000_000_000).contains(&m.id)
                 && ids.insert(m.id) && valid_member(m))
     }
@@ -130,10 +135,11 @@ fn valid_member(m:&Participant)->bool {
 
 }
 
-const MEMBER_COLORS: [[u8;3];12] = [
+const MEMBER_COLORS: [[u8;3];MAX_MEMBERS + 1] = [
     [64,185,250], [247,115,87], [159,125,248], [47,207,147],
     [240,186,54], [229,98,184], [76,200,210], [244,141,68],
     [164,223,75], [128,166,251], [248,102,135], [191,150,247],
+    [254,225,120], [47,168,180], [194,157,106], [99,230,206], [178,197,218],
 ];
 fn member_color(id:u64) -> [u8;3] { MEMBER_COLORS[id as usize % MEMBER_COLORS.len()] }
 fn new_room_code() -> String {
@@ -167,6 +173,7 @@ enum Packet {
     Challenge { nonce: String, code:String },
     Auth { proof: String, route:String, seat:String, alias:String },
     RequestVisit { route:String, alias:String },
+    StaffSeat { route:String, alias:String, response:String },
     Mode(OnlineMode),
     Removed(u64),
     Audit([u8;32]),
@@ -234,6 +241,7 @@ pub enum OnlineEvent {
 fn proof(password: &str, nonce: &str) -> String {
     format!("{:x}", Sha256::digest(format!("{}:{}", nonce, password).as_bytes()))
 }
+#[cfg(test)]
 fn nonce() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
@@ -356,7 +364,8 @@ fn local_address() -> String {
 }
 
 struct HostShared {
-    succession:AtomicBool,epoch:AtomicU64,designated:Mutex<Option<u64>>,
+    join_key: Option<managed::JoinKey>,
+    epoch:AtomicU64,designated:Mutex<Option<u64>>,
     running: Arc<AtomicBool>,
     peers: Mutex<HashMap<u64, (mpsc::Sender<Packet>, Participant, Route)>>,
     local: Participant,
@@ -428,9 +437,11 @@ impl HostShared {
     fn listing(&self,address:String,port:u16)->RoomListing {
         // Never hold the mode lock while waiting for a simultaneous admission.
         let mode=*self.mode.lock().unwrap();
+        let managed=self.rules.lock().is_ok_and(|r|r.managed);
         RoomListing {
+            managed,
             title:self.title.clone(), address, mode, members:self.member_count(),
-            limit:self.limit, locked:!self.password.is_empty(), port, protocol:PROTOCOL,
+            limit:self.limit, locked:self.join_key.is_some() || !self.password.is_empty(), port, protocol:PROTOCOL,
             room_code:self.room_code.clone(),cover:self.cover.lock().unwrap().clone(),
         }
     }
@@ -583,11 +594,13 @@ fn host_peer(mut stream: TcpStream, host: Arc<HostShared>, remote:Option<String>
         return Ok(());
     }
     // Each connection gets a fresh nonce; the raw password is never transmitted.
-    let challenge = nonce();
+    let challenge = host.challenge()?;
     packet_write(&mut stream, &Packet::Challenge { nonce: challenge.clone(),code:host.room_code.clone() })?;
-    let (supplied,route,seat,visitor,alias) = match read_packet(&mut stream, &host.running,4096,deadline)? {
-        Packet::Auth { proof,route,seat,alias } => (proof,route,seat,false,alias),
-        Packet::RequestVisit {route,alias} => (String::new(),route,String::new(),true,alias),
+    let encrypted=remote.is_some();
+    let (supplied,route,seat,visitor,alias,staff) = match read_packet(&mut stream, &host.running,4096,deadline)? {
+        Packet::Auth { proof,route,seat,alias } => (proof,route,seat,false,alias,false),
+        Packet::RequestVisit {route,alias} => (String::new(),route,String::new(),true,alias,false),
+        Packet::StaffSeat{route,alias,response} => (response,route,String::new(),false,alias,true),
         _ => return Ok(()),
     };
     if alias.len()!=64 || !alias.bytes().all(|b|b.is_ascii_hexdigit()){return Ok(());}
@@ -607,7 +620,18 @@ fn host_peer(mut stream: TcpStream, host: Arc<HostShared>, remote:Option<String>
             packet_write(&mut stream,&Packet::Rejected{reason:"Visit not approved".into()})?;
             return Ok(());
         }
-    }else if supplied != proof(&host.password, &challenge) {
+    } else if staff {
+        let granted=encrypted && host.rules.lock().is_ok_and(|r|r.managed && r.active_admin.is_none() && r.delegate.is_none())
+            && managed::verify_staff(&challenge,&target,&supplied);
+        if !granted {
+            packet_write(&mut stream,&Packet::Rejected{reason:"No authorized admin seat".into()})?;
+            return Ok(());
+        }
+    } else if encrypted && !seat.is_empty() && host.rules.lock().is_ok_and(|r|r.managed) {
+        // An encrypted redirect carries its own random, single-use seat.
+        // It is consumed and checked below under the membership lock.
+    } else if !host.join_key.as_ref().map_or_else(|| supplied==proof(&host.password,&challenge),
+        |key|key.accepts(&challenge,&supplied)) {
         packet_write(&mut stream, &Packet::Rejected { reason: "Incorrect room password".into() })?;
         return Ok(());
     }
@@ -643,6 +667,17 @@ fn host_peer(mut stream: TcpStream, host: Arc<HostShared>, remote:Option<String>
         let _=out_tx.send(Packet::Welcome{project:Box::new(public_project(project)),id,can_draw,title:host.title.clone(),room_code:host.room_code.clone()});
         let current=*host.mode.lock().unwrap();
         if mode!=current{let _=out_tx.send(Packet::Mode(current));}
+        if staff {
+            let mut rules=host.rules.lock().unwrap();
+            if !rules.managed || rules.active_admin.is_some() || rules.delegate.is_some() {
+                drop(rules);
+                packet_write(&mut stream,&Packet::Rejected{reason:"No authorized admin seat".into()})?;
+                return Ok(());
+            }
+            rules.moderators.insert(id);
+            rules.delegate=Some(id);
+            rules.active_admin=Some(id);
+        }
         let _=out_tx.send(Packet::Rules(host.rules.lock().unwrap().clone()));
         let local_color = host.local_color.lock().map(|color| *color).unwrap_or(host.local.color);
         let color = (0..MEMBER_COLORS.len()).map(|offset| member_color(id.wrapping_add(offset as u64)))
@@ -653,6 +688,7 @@ fn host_peer(mut stream: TcpStream, host: Arc<HostShared>, remote:Option<String>
     }
     let _seat=PeerSeat(&host,id);
     host.announce_members();
+    if staff {host.publish_rules();}
     if assist {
         let hello=out_rx.recv().map_err(|_|io::Error::other("No initial snapshot"))?;
         mesh::send_welcome(&host,&mut stream,&hello)?;
@@ -883,7 +919,7 @@ impl OnlineSession {
         if !password.is_empty() && (!(4..=128).contains(&password.trim().chars().count()) || password.len()>512 || password.chars().any(char::is_control)){
             return Err("Use an empty password or 4–128 characters".into());
         }
-        if !(2..=MAX_MEMBERS).contains(&limit) { return Err("Room capacity must be 2–12".into()); }
+        if !(2..=MAX_MEMBERS).contains(&limit) { return Err("Room capacity must be 2–16".into()); }
         let (event_tx, event_rx) = mpsc::channel();
         let running = Arc::new(AtomicBool::new(true));
         let room_code = retained_code.filter(|code|
@@ -893,15 +929,21 @@ impl OnlineSession {
         let devices=Arc::new(voice::Devices::default());
         let mut transfer=transfer;
         transfer.rules.enhanced=true;
+        if !internet && transfer.rules.managed {return Err("Managed rooms need an encrypted connection".into());}
         let initial_rules=transfer.rules.clone();
+        let host_color=transfer.host_color.unwrap_or_else(||member_color(0));
+        let join_key=if internet && initial_rules.managed {
+            transfer.join_key.or_else(||(!password.is_empty()).then(||managed::JoinKey::derive(&room_code,&password)))
+        }else{None};
         let host = Arc::new(HostShared {
-            succession:AtomicBool::new(false),epoch:AtomicU64::new(0),designated:Mutex::new(None),
+            join_key,
+            epoch:AtomicU64::new(0),designated:Mutex::new(None),
             running: running.clone(), peers: Mutex::new(HashMap::new()),
-            local: Participant { id: 0, name: nickname, level, color: member_color(0),can_draw:true,can_reorder:true,avatar:String::new() },
+            local: Participant { id: 0, name: nickname, level, color: host_color,can_draw:true,can_reorder:true,avatar:String::new() },
             directory:Default::default(),protected:owned_layers::protected(&project),audits:Default::default(),
             cover:Mutex::new(transfer.cover),local_avatar:Mutex::new(String::new()),seats:Mutex::new(transfer.seats),
             asking:AtomicBool::new(false),transferring:AtomicBool::new(false),receipts:Mutex::new(None),
-            local_color: Mutex::new(member_color(0)),
+            local_color: Mutex::new(host_color),
             room_code: room_code.clone(),
             project: Mutex::new(project.clone()), edit_order: Mutex::new(()), password: password.clone(),
             title: title.clone(), mode:Mutex::new(mode), limit, events: event_tx,
@@ -942,15 +984,15 @@ impl OnlineSession {
     }
 
     pub fn join_room(address: String, password: String, nickname: String, level: u32, mode: OnlineMode) -> Result<Self, String> {
-        Self::join_room_internal(address, password, nickname, level, mode, false,String::new(),false,0)
+        Self::join_room_internal(address, password, nickname, level, mode, false,String::new(),false,0,None)
     }
 
     pub(crate) fn join_assisted(address:String,password:String,name:String,level:u32,mode:OnlineMode,cap:u32)->Result<Self,String>{
-        Self::join_room_internal(address,password,name,level,mode,false,String::new(),false,cap)
+        Self::join_room_internal(address,password,name,level,mode,false,String::new(),false,cap,None)
     }
 
     pub fn request_visit(address:String,nickname:String,level:u32,mode:OnlineMode)->Result<Self,String>{
-        Self::join_room_internal(address,String::new(),nickname,level,mode,false,String::new(),true,0)
+        Self::join_room_internal(address,String::new(),nickname,level,mode,false,String::new(),true,0,None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -962,14 +1004,14 @@ impl OnlineSession {
             Self::start_room(title,self.password.clone(),limit,self.mode,project,name,level,Some(code),
                 self.internet,self.internet.then(||self.standby.clone()),transfer)
         }else{
-            let mut guest=Self::join_room_internal(address,self.password.clone(),nickname,level,self.mode,true,transfer.token,false,self.mesh.cap)?;
+            let mut guest=Self::join_room_internal(address,self.password.clone(),nickname,level,self.mode,true,transfer.token,false,self.mesh.cap,None)?;
             guest.title=title;guest.room_code=code;Ok(guest)
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn join_room_internal(address: String, password: String, nickname: String,
-        level: u32, mode: OnlineMode, is_handoff: bool,seat:String,visit:bool,cap:u32) -> Result<Self, String> {
+        level: u32, mode: OnlineMode, is_handoff: bool,seat:String,visit:bool,cap:u32,staff:Option<managed::Staff>) -> Result<Self, String> {
         let address = crate::online_invite::validate_endpoint(&address)
             .map_err(|reason| reason.to_string())?;
         let internet=address.starts_with("iroh-");
@@ -1054,12 +1096,16 @@ impl OnlineSession {
                 stream.set_read_timeout(Some(Duration::from_millis(300))).map_err(|e| e.to_string())?;
                 stream.set_write_timeout(Some(Duration::from_secs(3))).map_err(|e| e.to_string())?;
                 packet_write(&mut stream, &Packet::Hello { name: nickname, level: level.min(1000), protocol: PROTOCOL, mode, quality:true,assist:share.cap!=0 }).map_err(|e| e.to_string())?;
-                let (nonce,alias) = match read_packet(&mut stream,&running_worker,4096,Some(Instant::now()+Duration::from_secs(20))).map_err(|e| e.to_string())? {
-                    Packet::Challenge { nonce,code } if code.len()==8 && code.bytes().all(|c|c.is_ascii_digit()) => (nonce,control::room_alias(&code)),
+                let (nonce,alias,code) = match read_packet(&mut stream,&running_worker,4096,Some(Instant::now()+Duration::from_secs(20))).map_err(|e| e.to_string())? {
+                    Packet::Challenge { nonce,code } if code.len()==8 && code.bytes().all(|c|c.is_ascii_digit()) => (nonce,control::room_alias(&code),code),
                     Packet::Rejected { reason } => return Err(reason),
                     _ => return Err("Unexpected room handshake".into()),
                 };
-                let auth=if visit {Packet::RequestVisit{route,alias}}else{Packet::Auth{proof:proof(&password,&nonce),route,seat,alias}};
+                let auth=if let Some(admin)=staff {
+                    if !internet {return Err("Managed rooms require Internet".into());}
+                    Packet::StaffSeat{response:admin.response(&nonce,&route),route,alias}
+                }else if visit {Packet::RequestVisit{route,alias}}
+                else {Packet::Auth{proof:managed::guest_proof(&code,&password,&nonce),route,seat,alias}};
                 packet_write(&mut stream,&auth).map_err(|e|e.to_string())?;
                 let mut greeting=read_packet(&mut stream,&running_worker,MAX_PACKET,Some(Instant::now()+Duration::from_secs(60))).map_err(|e| e.to_string())?;
                 if let Packet::Bundle(bundle)=greeting {greeting=share.receive(bundle,&mut stream,&running_worker)?;}
@@ -1080,11 +1126,15 @@ impl OnlineSession {
                 let writer = stream.try_clone().map_err(|e| e.to_string())?;
                 let writer_running = running_worker.clone();
                 thread::spawn(move || writer_loop(writer, out_rx, writer_running));
+                let mut room_policy=None;
                 while running_worker.load(Ordering::Relaxed) {
                     match packet_read(&mut stream, &running_worker) {
                         Ok(Packet::Neighbors(nodes,backup))=>share.roster(self_id.load(Ordering::Acquire),nodes,backup.map(|b|*b)),
                         Ok(Packet::Permit(id,hashes))=>share.grant(id,hashes),
                         Ok(Packet::Rules(rules)) if rules.valid()=>{
+                            if (!internet && rules.managed) || *room_policy.get_or_insert(rules.managed)!=rules.managed {
+                                return Err("Room access policy changed".into());
+                            }
                             share.rules(&rules);
                             let _=event_tx.send(OnlineEvent::Rules(rules));
                         }
@@ -1136,7 +1186,8 @@ impl OnlineSession {
                         }
                         Ok(Packet::Kicked { reason }) => return Err(reason),
                         Ok(Packet::HostHandoff { address, promote, title, room_code, limit, project,transfer }) => {
-                            if promote!=project.is_some() || !transfer.validate() || !(2..=MAX_MEMBERS).contains(&limit)
+                            if (promote && transfer.rules.managed!=room_policy.unwrap_or(false))
+                                || promote!=project.is_some() || !transfer.validate() || !(2..=MAX_MEMBERS).contains(&limit)
                                 || if internet {!crate::internet::valid(&address,None)} else {address.parse::<std::net::SocketAddr>().is_err()} {
                                 return Err("Invalid host transfer".into());
                             }
@@ -1390,19 +1441,31 @@ impl OnlineSession {
             host.broadcast(&Packet::Snapshot { project: Box::new(public_project(project)) }, None);
         }
     }
-    /// Prefer a sharing guest with low RTT on a graceful exit.
+    /// The first eligible artist in join order inherits a graceful exit.
     pub fn handoff_before_leave(&self) -> Result<bool, String> {
 
         let Some(host) = &self.host else { return Ok(false); };
-        Self::handoff(host,None)
+        Self::handoff(host,None,false)
     }
 
     // Validate again under the edit gate after the UI has flushed the host's
     // latest edits. Never wait for an acknowledgement on the UI thread.
     pub(crate) fn transfer_to_delegate(&self, id:u64) -> Result<(),String> {
+        self.start_transfer(id,false)
+    }
+
+    // Only the local host UI can choose a target directly. No packet
+    // contains this switch, including a moderator's takeover command.
+    pub(crate) fn give_host(&self,id:u64,project:&AniProject)->Result<(),String>{
+        if !self.is_host || id==0 {return Err("Host only".into());}
+        self.sync_local_changes(project)?;
+        self.start_transfer(id,true)
+    }
+
+    fn start_transfer(&self,id:u64,local_choice:bool)->Result<(),String> {
         let host=self.host.clone().ok_or("Host unavailable")?;
         thread::Builder::new().name("Stick room transfer".into()).spawn(move||{
-            if let Err(msg)=Self::handoff(&host,Some(id)){
+            if let Err(msg)=Self::handoff(&host,Some(id),local_choice){
                 if let Some((tx,_,_))=host.peers.lock().unwrap().get(&id){
                     let _=tx.send(Packet::ControlError(msg.clone()));
                 }
@@ -1412,13 +1475,13 @@ impl OnlineSession {
         Ok(())
     }
 
-    fn handoff(host:&HostShared, appointed:Option<u64>)->Result<bool,String>{
+    fn handoff(host:&HostShared, appointed:Option<u64>,local_choice:bool)->Result<bool,String>{
         let _gate = host.edit_order.lock().map_err(|_| "Room edit gate poisoned")?;
         let peers = host.peers.lock().map_err(|_| "Room participants unavailable")?;
         if host.transferring.load(Ordering::Acquire) || !host.running.load(Ordering::Acquire){return Ok(false);}
         let successor_id=if let Some(id)=appointed{
             if !peers.get(&id).is_some_and(|(_,_,r)|!r.visitor)
-                || host.rules.lock().unwrap().delegate!=Some(id){
+                || (!local_choice && host.rules.lock().unwrap().delegate!=Some(id)){
                 return Err("Delegation expired / انتهى التفويض".into());
             }
             if peers.values().any(|(_,_,r)|r.visitor){
@@ -1428,7 +1491,7 @@ impl OnlineSession {
         }else if let Some(id)=mesh::successor(&peers){id}else{return Ok(false)};
         let (_,successor,route)=&peers[&successor_id];
         let address=route.target.clone();
-        let mut transfer=Transfer{blocked:host.blocked.lock().unwrap().clone(),cover:host.cover.lock().unwrap().clone(),alias:successor.name.clone(),rules:host.rules.lock().unwrap().clone(),..Default::default()};
+        let mut transfer=Transfer{host_color:Some(successor.color),join_key:host.join_key.clone(),blocked:host.blocked.lock().unwrap().clone(),cover:host.cover.lock().unwrap().clone(),alias:successor.name.clone(),rules:host.rules.lock().unwrap().clone(),..Default::default()};
         transfer.rules.succession(successor_id,appointed.is_some());
         let mut return_token=String::new();
         if appointed.is_some(){
@@ -1667,7 +1730,7 @@ mod tests {
         let code = new_room_code();
         assert_eq!(code.len(),8);
         assert!(code.bytes().all(|b| b.is_ascii_digit()));
-        let listings = vec![RoomListing {title:"Art".into(),address:"127.0.0.1:47554".into(),
+        let listings = vec![RoomListing {managed:false,title:"Art".into(),address:"127.0.0.1:47554".into(),
             mode:OnlineMode::Drawing,members:1,limit:4,locked:false,port:TCP_PORT,protocol:PROTOCOL,
             room_code:code.clone(),cover:String::new()}];
         assert!(listings[0].valid());
@@ -1680,7 +1743,7 @@ mod tests {
     #[test]
     fn search_accepts_arabic_digits_and_lan_replies_cannot_redirect(){
         let from="192.168.0.25:47553".parse().unwrap();
-        let mut room=RoomListing{title:"مَـرسَم".into(),address:"other.net:123".into(),
+        let mut room=RoomListing{managed:false,title:"مَـرسَم".into(),address:"other.net:123".into(),
             mode:OnlineMode::Animation,members:3,limit:3,locked:true,port:TCP_PORT,
             protocol:PROTOCOL,room_code:"12804567".into(),cover:String::new()};
         assert!(room.matches("مرسم") && room.matches("# ١٢٨٠٤٥٦٧") && room.matches("۱۲۸۰۴۵۶۷"));

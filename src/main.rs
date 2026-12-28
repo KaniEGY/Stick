@@ -1978,7 +1978,6 @@ struct StickApp {
     online_mode: OnlineMode,
     online_room_name: String,
     online_password: String,
-    online_capacity: usize,
     online_address: String,
     online_invite_input: String,
     online_share_address: String,
@@ -2239,7 +2238,6 @@ impl StickApp {
             online_mode: OnlineMode::Drawing,
             online_room_name: "My Studio".to_owned(),
             online_password: String::new(),
-            online_capacity: 4,
             online_address: String::new(),
             online_invite_input: String::new(),
             online_share_address: String::new(),
@@ -2527,7 +2525,7 @@ impl StickApp {
                 }
                 OnlineEvent::ModeratorRequest(id)=>self.room_tools.request(id),
                 OnlineEvent::Decision(yes)=>self.room_tools.decision(self.config.lang,yes),
-                OnlineEvent::ControlError(e)=>self.room_tools.notice=Some(e),
+                OnlineEvent::ControlError(e)=>{self.room_tools.giving=false;self.room_tools.notice=Some(e);},
                 OnlineEvent::Rules(rules)=>{
                     if let Some(s)=&mut self.online_session{
                         s.rules=rules;
@@ -2692,11 +2690,16 @@ impl StickApp {
                     }else{project};
                     self.online_room_name=title.clone();
                     self.online_code_input=room_code.clone();
+                    let voluntary=self.room_tools.giving;
                     self.room_tools=Default::default();
                     if old.is_host && !promote {
-                        self.room_tools.notice=Some(tr(self.config.lang,
-                            "Your delegated admin has taken over. You are rejoining as a member.",
-                            "الأدمن المفوّض استلم الروم. هترجع كعضو عادي."));
+                        self.room_tools.notice=Some(if voluntary {
+                            tr_notice(self.config.lang,"Hosting transferred. You are now a member.","تم نقل الاستضافة. رجعت عضو عادي.")
+                        } else if old.rules.active_admin.is_some() {
+                            tr_notice(self.config.lang,"The admin took over the room. You are now a member.","الأدمن استلم منك الروم. رجعت عضو عادي.")
+                        } else {
+                            tr_notice(self.config.lang,"The delegate took over hosting. You are now a member.","المفوّض استلم الاستضافة. رجعت عضو عادي.")
+                        });
                         self.extras.chat=Default::default();
                     }
                     let next=old.continue_room(address,project.clone(),title,room_code,limit,*transfer,name,level);
@@ -2766,6 +2769,25 @@ impl StickApp {
         if self.online_session.is_some() || self.online_discovery.is_some() {
             ctx.request_repaint_after(Duration::from_millis(160));
         }
+        self.announce_admin();
+    }
+
+    // Roster and rules are separate packets. Wait for both, and announce
+    // only once even while avatars and permissions keep refreshing.
+    fn announce_admin(&mut self) {
+        let Some(session)=self.online_session.as_ref() else{return};
+        let Some(who)=session.rules.active_admin else {self.room_tools.announced=None;return};
+        if self.room_tools.announced==Some(who){return;}
+        let Some(person)=self.online_participants.iter().find(|p|p.id==who) else{return};
+        self.room_tools.announced=Some(who);
+        let text=if who==0 {
+            if self.config.lang==AppLang::Arabic {format!("الأدمن استلم استضافة الغرفة • {}",person.name)}
+            else {format!("Admin is now hosting • {}",person.name)}
+        } else if self.config.lang==AppLang::Arabic {
+            format!("أدمن الغرفة معانا دلوقتي • {}",person.name)
+        } else {format!("Room admin online • {}",person.name)};
+        self.extras.chat.push(room_chat::Line{id:0,name:"Stick".into(),color:[245,193,82],text:text.clone()});
+        if self.room_tools.notice.is_none(){self.room_tools.notice=Some(text);}
     }
 
     fn leave_online_session(&mut self) {
@@ -7942,7 +7964,10 @@ impl eframe::App for StickApp {
                     ui.colored_label(egui::Color32::from_rgb(60, 210, 160), tr(lang, "ONLINE", "أونلاين"));
                     ui.label(format!("{}  •  {}", fix_ar(&title), self.online_members));
                     self.extras.chat.button(ui,lang);
-                    self.room_tools.button(ui,lang,session,&self.online_participants,self.config.vip());
+                    self.room_tools.button(ui,lang,session,&self.online_participants);
+                    if session.rules.managed {
+                        ui.colored_label(egui::Color32::GOLD,tr(lang,"Managed","بإدارة Stick"));
+                    }
                     if !session.can_draw(){ui.colored_label(studio_ui::ROSE,tr(lang,"View only","مشاهدة فقط"));}
                     if host {
                         ui.colored_label(egui::Color32::from_rgb(245, 193, 82),
@@ -8010,11 +8035,6 @@ impl eframe::App for StickApp {
                         }
                         ui.menu_button(tr(lang, "Host controls", "إدارة الغرفة"), |ui| {
                             ui.set_min_width(300.0);
-                            if session.internet{
-                                let mut backup=session.backup_requested();
-                                if ui.checkbox(&mut backup,tr(lang,"Backup host","مضيف بديل")).changed(){session.backup_enabled(backup);}
-                                if backup&&session.backup_id().is_none(){ui.small(tr(lang,"Needs 2+ guests, all sharing","لازم ضيفين على الأقل ومشاركة كل الضيوف"));}
-                            }
                             ui.horizontal_wrapped(|ui|{
                                 if ui.button(if self.online_mode==OnlineMode::Drawing{tr(lang,"Switch to animation","تحويل لأنيميشن")}else{tr(lang,"Switch to drawing","تحويل لرسم")}).clicked(){
                                     let mode=if self.online_mode==OnlineMode::Drawing{OnlineMode::Animation}else{OnlineMode::Drawing};
@@ -10509,11 +10529,10 @@ impl eframe::App for StickApp {
                 && self.active_tool_ui != ActiveToolUI::HandCanvas;
             let tool_cursor = if !is_inside_workspace || any_modal_open {
                 egui::CursorIcon::Default
-            } else if show_dot {
-                if self.active_tool_ui==ActiveToolUI::Brush {egui::CursorIcon::None}
+            } else if show_dot || show_tool_icon {
+                // Keep the native hotspot responsive even between GPU frames.
+                if self.active_tool_ui==ActiveToolUI::Text {egui::CursorIcon::Text}
                 else {egui::CursorIcon::Crosshair}
-            } else if show_tool_icon {
-                egui::CursorIcon::None
             } else if space_down || self.active_tool_ui == ActiveToolUI::HandCanvas {
                 if pointer_down || ctx.input(|i| i.pointer.secondary_down()) {
                     egui::CursorIcon::Grabbing
@@ -12233,9 +12252,10 @@ impl eframe::App for StickApp {
                     } else { active_size * self.zoom_level * 0.5 })
                         * self.config.brush_cursor_scale.clamp(0.4,2.5)).clamp(2.0,500.0);
                     if self.active_tool_ui==ActiveToolUI::Brush {
-                        let r=2.8*self.config.brush_cursor_scale.clamp(0.8,2.5);
-                        painter.circle_filled(p,r+1.45,egui::Color32::BLACK);
-                        painter.circle_filled(p,r,egui::Color32::WHITE);
+                        if radius>=6.0 {
+                            painter.circle_stroke(p,radius+1.,egui::Stroke::new(1_f32,egui::Color32::WHITE));
+                            painter.circle_stroke(p,radius,egui::Stroke::new(1_f32,egui::Color32::BLACK));
+                        }
                     } else if self.active_tool_ui == ActiveToolUI::Sculpt {
                         painter.circle_stroke(p,radius,egui::Stroke::new(1.8_f32,
                             egui::Color32::from_rgb(247,141,197)));
@@ -12455,6 +12475,10 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_title("Stick").with_inner_size([1366.0, 768.0]).with_icon(generate_stick_window_icon()),
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            desired_maximum_frame_latency: Some(1),
+            ..Default::default()
+        },
         ..Default::default()
     };
     eframe::run_native("Stick", options, Box::new(|cc| Ok(Box::new(StickApp::new(&cc.egui_ctx)))))

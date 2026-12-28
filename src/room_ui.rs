@@ -7,7 +7,7 @@ use egui::{self,vec2,Color32 as C,RichText,Ui};
 pub struct RoomView {
     tab:u8,
     host_only:bool,
-    backup:bool,
+    managed:bool,
     pub avatars:std::collections::HashMap<u64,egui::TextureHandle>,
     hide_avatar:bool,
     invite_only:bool,
@@ -233,6 +233,7 @@ impl StickApp {
                     self.room_view.thumbnail(ui,&room.cover);
                     let kind=if room.address.starts_with("iroh-"){"Internet"}else{"LAN"};
                     let access=if room.protocol!=collab::PROTOCOL{label("Host needs update","المضيف محتاج يحدّث")}else if room.members>=room.limit {label("Full","كاملة")}else if room.locked{label("Locked","مقفولة")}else{label("Open","مفتوحة")};
+                    let access=if room.managed{format!("{} • {}",access,label("Managed","بإدارة Stick"))}else{access};
                     let caption=format!("{}   #{}    {}/{}   {}   {}",fix_ar(&room.title),room.room_code,room.members,room.limit,access,kind);
                     if room.protocol==collab::PROTOCOL {
                         if let Ok(url)=online_invite::make_invite(&room.address,&room.room_code,room.mode==OnlineMode::Animation){
@@ -276,11 +277,11 @@ impl StickApp {
         self.online_participants=roster;
     }
 
-    fn room_action(&mut self,creating:bool,visit:bool)->Result<(),String>{
+    fn room_action(&mut self,creating:bool,visit:bool,admin:bool)->Result<(),String>{
         let (name,level)=self.room_artist();
         let lang=self.config.lang;
         if self.pictures.busy() || self.departure.busy(){return Err(tr(lang,"Please wait a moment.","استنى لحظة لحد ما نخلّص."));}
-        let pass=if visit {String::new()}else{self.online_password.clone()};
+        let pass=if visit || admin {String::new()}else{self.online_password.clone()};
         if creating {
             let title=self.online_room_name.trim().to_owned();
             if title.is_empty()||title.chars().count()>48{return Err(tr(lang,"Use a room name of 1–48 characters.","اكتب اسم غرفة من حرف واحد لحد ٤٨ حرف."));}
@@ -290,10 +291,11 @@ impl StickApp {
             let mut project=self.project.clone();
             project.total_frames=self.timeline_length.max(1);
             crate::owned_layers::start(&mut project);
-            let start=if self.online_internet {OnlineSession::host_internet}else{OnlineSession::host_room};
-            let session=start(title,pass,self.online_capacity,self.online_mode,project.clone(),name,level)?;
+            let start=if self.online_internet && self.room_view.managed {OnlineSession::host_managed}
+                else if self.online_internet {OnlineSession::host_internet}else{OnlineSession::host_room};
+            let session=start(title,pass,collab::MAX_MEMBERS,self.online_mode,project.clone(),name,level)?;
+            self.room_view.managed=false;
             self.project=project;self.undo_stack.clear();self.redo_stack.clear();
-            if self.online_internet&&self.room_view.backup{session.backup_enabled(true);}
             session.configure_listing(self.room_view.cover.clone(),!self.room_view.invite_only);
             self.room_view.cover.clear();
             self.online_code_input=session.room_code.clone();
@@ -314,23 +316,26 @@ impl StickApp {
                     let room=self.online_rooms.iter().chain(&self.room_view.public)
                         .find(|r|r.protocol==collab::PROTOCOL && r.address==self.room_view.selected && r.room_code==self.online_code_input)
                         .ok_or_else(||tr(lang,"Select a room first.","اختار غرفة الأول."))?;
-                    if !visit && room.locked && pass.trim().chars().count()<4 {return Err(tr(lang,"Enter the room password","اكتب كلمة سر الغرفة"));}
+                    if !visit && !admin && room.locked && pass.trim().chars().count()<4 {return Err(tr(lang,"Enter the room password","اكتب كلمة سر الغرفة"));}
                     self.online_mode=room.mode;
                     room.address.clone()
                 }
                 _=>self.online_address.trim().to_owned()
             };
-            if !pass.is_empty() && pass.trim().chars().count()<4 {
+            if !admin && !visit && !pass.is_empty() && pass.trim().chars().count()<4 {
                 return Err(tr(lang,"Enter the room password.","اكتب كلمة سر الغرفة، ٤ حروف أو أرقام على الأقل."));
             }
-            self.online_session=Some(if visit{
+            self.online_session=Some(if admin{
+                let staff=self.extras.staff.clone().ok_or_else(||tr(lang,"Activate admin mode first.","فعّل كود الأدمن الأول."))?;
+                let cap=if self.room_view.host_only{0}else{collab::mesh::AUTO_CAP};
+                OnlineSession::join_managed(address,name,level,self.online_mode,staff,cap)?
+            }else if visit{
                 OnlineSession::request_visit(address,name,level,self.online_mode)?
             }else if address.starts_with("iroh-")&&!self.room_view.host_only{
                 OnlineSession::join_assisted(address,pass,name,level,self.online_mode,collab::mesh::AUTO_CAP)?
             }else{OnlineSession::join_room(address,pass,name,level,self.online_mode)?});
             self.extras.chat.requesting=visit;
         }
-        self.room_view.backup=false;
         self.online_password.clear();
         self.online_message.clear();
         Ok(())
@@ -344,6 +349,7 @@ impl StickApp {
         ui.spacing_mut().button_padding=vec2(10.,7.);
         ui.horizontal_wrapped(|ui|{
             if studio_ui::control(ui,Icon::Back,&label("Home","الرئيسية"),SKY,true,false).clicked(){
+                self.room_view.managed=false;
                 self.leave_online_session();self.online_password.clear();self.online_message.clear();
                 self.online_enabled=false;self.online_discovery=None;self.online_rooms.clear();
                 self.workspace_mode=WorkspaceMode::Launcher;
@@ -354,6 +360,7 @@ impl StickApp {
         });
         if matches!(self.online_page,ChooseMode) {
             self.online_page=CreateRoom;
+            self.room_view.managed=false;
             self.room_view.tab=0;
             self.online_password.clear();
             self.online_share_address.clear();
@@ -366,30 +373,44 @@ impl StickApp {
             return;
         }
         let previous=self.online_page;
-        ui.horizontal_wrapped(|ui|{
-            ui.selectable_value(&mut self.online_page,CreateRoom,RichText::new(label("Create room","إنشاء غرفة")).size(18.).strong());
-            if ui.selectable_label(self.online_page==JoinRoom && self.room_view.tab!=1,RichText::new(label("Join room","انضمام لغرفة")).size(18.).strong()).clicked(){
-                self.online_page=JoinRoom;
-                self.room_view.tab=0;
-                self.online_password.clear();
-            }
-            if ui.selectable_label(self.online_page==JoinRoom && self.room_view.tab==1,RichText::new(label("Available rooms","الغرف الموجودة")).size(18.).strong()).clicked(){
-                self.online_page=JoinRoom;
-                self.room_view.tab=1;
-                self.room_view.last_scan=None;
-                self.room_view.query.clear();
-                self.room_view.selected.clear();
-                self.online_password.clear();
+        ui.horizontal_wrapped(|ui| {
+            let page=if self.online_page==CreateRoom {0} else if self.room_view.tab==1 {2} else {1};
+            for (index,(kind,tint,en,ar)) in [
+                (Icon::RoomCreate,MINT,"Create room","إنشاء غرفة"),
+                (Icon::RoomJoin,SKY,"Join room","انضمام لغرفة"),
+                (Icon::RoomList,LILAC,"Available rooms","الغرف الموجودة")
+            ].into_iter().enumerate() {
+                let selected=page==index;
+                let (rect,hit)=ui.allocate_exact_size(vec2(56.,41.),egui::Sense::click());
+                let glow=ui.ctx().animate_bool_with_time(hit.id.with("over"),hit.hovered()||selected,0.12);
+                let ink=if selected || hit.hovered(){tint}else{C::from_rgb(204,201,205)};
+                ui.painter().rect_filled(rect,9.,C::from_rgb(47,41,43));
+                ui.painter().rect_filled(rect,9.,tint.gamma_multiply(0.14*glow));
+                ui.painter().rect_stroke(rect.shrink(0.5),9.,egui::Stroke::new(1_f32,tint.gamma_multiply(0.18+0.62*glow)));
+                studio_ui::icon(ui.painter(),rect.center(),21.+glow*2.,kind,ink);
+                let desc=label(en,ar);
+                hit.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,true,desc.clone()));
+                if hit.on_hover_text(desc).clicked() && !selected {
+                    self.online_password.clear();
+                    self.online_message.clear();
+                    self.online_page=if index==0 {CreateRoom}else{JoinRoom};
+                    self.room_view.tab=usize::from(index==2) as u8;
+                    if index==2 {
+                        self.room_view.last_scan=None;
+                        self.room_view.query.clear();
+                        self.room_view.selected.clear();
+                    }
+                }
             }
         });
-        if previous!=self.online_page {self.online_password.clear();self.online_message.clear();}
+        if previous!=self.online_page {self.room_view.managed=false;self.online_password.clear();self.online_message.clear();}
         ui.separator();
         let creating=self.online_page==CreateRoom;
         let mut route_changed=false;
         if creating {
             heading(ui,lang,Icon::Online,"Your computer is the room server","جهازك هو سيرفر الغرفة",MINT);
-            paragraph(ui,lang,"You host the project. When you leave, Stick looks for a suitable guest to take over.",
-                "جهازك بيشارك المشروع الحالي. لما تخرج، البرنامج بيدوّر على عضو اتصاله مناسب يستلم الاستضافة.",muted);
+            paragraph(ui,lang,"Up to 16 people. The first eligible member takes over automatically.",
+                "لحد ١٦ شخص. أول عضو مؤهّل بيستلم الاستضافة تلقائيًا.",muted);
             ui.horizontal_wrapped(|ui|{
                 route_changed|=ui.selectable_value(&mut self.online_internet,true,label("Internet","إنترنت")).changed();
                 route_changed|=ui.selectable_value(&mut self.online_internet,false,"LAN / Tailscale").changed();
@@ -439,15 +460,12 @@ impl StickApp {
             paragraph(ui,lang,"Save your work first. Your computer may become the next host.",
                 "احفظ شغلك قبل الدخول. جهازك ممكن يبقى سيرفر الغرفة لما الهوست يخرج.",MINT);
         }
-        if route_changed {self.online_password.clear();self.online_message.clear();}
+        if route_changed {self.room_view.managed=false;self.online_password.clear();self.online_message.clear();}
         if creating||self.room_view.tab==2 {
             ui.horizontal_wrapped(|ui|{
                 ui.selectable_value(&mut self.online_mode,OnlineMode::Drawing,label("Drawing","رسم"));
                 ui.selectable_value(&mut self.online_mode,OnlineMode::Animation,label("Animation","أنيميشن"));
             });
-        }
-        if creating {
-            ui.add(egui::Slider::new(&mut self.online_capacity,2..=12).integer().text(label("People including you","العدد معاك")));
         }
         let selected=self.online_rooms.iter().chain(&self.room_view.public).find(|r|r.address==self.room_view.selected);
         if !creating && self.room_view.tab==1 && selected.is_none(){
@@ -464,12 +482,19 @@ impl StickApp {
         if online {
             paragraph(ui,lang,"Encrypted · peers may see your IP. Send passwords separately.","اتصال مشفّر • عنوان IP ممكن يظهر للأعضاء. ابعت كلمة السر لوحدها.",muted);
             if creating{
-                ui.checkbox(&mut self.room_view.backup,label("Elect a backup host on disconnect","مضيف بديل عند الانقطاع"))
-                    .on_hover_text(label("Requires at least two guests and all guests sharing. Last synced copy only.","لازم ضيفين على الأقل وكل الضيوف مشاركين. بيكمّل من آخر نسخة وصلت للبديل."));
+                ui.checkbox(&mut self.room_view.managed,label("Allow Stick admin access","السماح بإدارة Stick"));
+                if self.room_view.managed {
+                    paragraph(ui,lang,"Anyone with the shared admin code can join without the room password and take over. Use only for supervised sessions.",
+                        "أي حد معاه كود الأدمن المشترك يقدر يدخل من غير باسورد الغرفة ويستلم إدارتها بالكامل. فعّلها بس للغرف المخصّصة للإشراف.",ROSE);
+                }
             }else{
+                if self.room_view.tab==1 && selected.is_some_and(|r|r.managed) {
+                    paragraph(ui,lang,"Managed room · a code holder can join and take over, even if locked.",
+                        "غرفة مُدارة • حامل كود الأدمن يقدر يدخل ويستلمها حتى لو مقفولة.",SKY);
+                }
                 paragraph(ui,lang,"Auto P2P · this room only · up to 150 ms and 256 KiB/s. You can become backup host.","مشاركة تلقائية للغرفة بس • لحد ١٥٠ مللي ثانية و٢٥٦ كيلوبايت/ث. ممكن تستلم الاستضافة لو المضيف فصل.",muted);
                 ui.checkbox(&mut self.room_view.host_only,label("Host only · save data","توفير البيانات • المضيف بس"))
-                    .on_hover_text(label("Skip peer traffic and backup hosting on this device.","يوقف المشاركة المباشرة والاستضافة البديلة على جهازك."));
+                    .on_hover_text(label("Skip sharing and sudden-loss recovery. A departing host can still pass you the room.","يوقف المشاركة والتعافي من الانقطاع المفاجئ. ممكن تستلم لو المضيف خرج عادي."));
             }
         }else{
             paragraph(ui,lang,"Direct TCP is unencrypted. Use a trusted network.","الاتصال المباشر غير مشفّر. استخدم شبكة موثوقة.",muted);
@@ -477,13 +502,22 @@ impl StickApp {
         if self.user_profile.avatar_path.is_some(){
             ui.checkbox(&mut self.room_view.hide_avatar,label("Hide my artist photo in this room","إخفاء صورة الفنان داخل الغرفة"));
         }
-        let allow_request=!creating && self.config.vip() && match self.room_view.tab {
+        let managed=online && !creating && self.extras.staff.is_some() && match self.room_view.tab {
+            0=>online_invite::parse_invite(&self.online_invite_input).is_ok(),
+            1=>selected.is_some_and(|r|r.managed),
+            _=>false,
+        };
+        let allow_request=!creating && !managed && self.config.vip() && match self.room_view.tab {
             0=>online_invite::parse_invite(&self.online_invite_input).is_ok(),
             1=>selected.is_some_and(|r|r.locked || r.members>=r.limit),
             _=>false,
         };
-        if allow_request && ui.button(egui::RichText::new(label("VIP • Ask host for a visitor seat","VIP • طلب دخول كضيف من صاحب الغرفة")).color(C::from_rgb(255,204,95))).clicked(){
-            if let Err(e)=self.room_action(false,true){self.online_message=e;}
+        if managed && ui.add_sized([ui.available_width(),35.],egui::Button::new(RichText::new(label("Join as admin","دخول كأدمن")).color(C::GOLD))).clicked() {
+            if let Err(e)=self.room_action(false,false,true){self.online_message=e;}
+            return;
+        }
+        if allow_request && ui.button(egui::RichText::new(label("Ask to visit","طلب دخول كضيف")).color(C::from_rgb(255,204,95))).clicked(){
+            if let Err(e)=self.room_action(false,true,false){self.online_message=e;}
             return;
         }
         let action=if !creating {label("Join room","دخول الغرفة")}
@@ -492,10 +526,11 @@ impl StickApp {
             else {label("Create and list publicly","إنشاء وإظهار الغرفة للجميع")};
         if ui.add_sized([ui.available_width(),42.],egui::Button::new(RichText::new(action).size(17.).strong().color(C::WHITE))
             .fill(C::from_rgb(26,119,107)).rounding(9.)).clicked(){
-            if let Err(e)=self.room_action(creating,false){self.online_message=e;}
+            if let Err(e)=self.room_action(creating,false,false){self.online_message=e;}
         }
         if !self.online_message.is_empty(){
             let msg=match self.online_message.as_str() {
+                "No authorized admin seat"=>label("Private room or admin seat taken","غرفة خاصة أو مقعد الأدمن مشغول"),
                 "Incorrect room password"=>label("Incorrect room password","كلمة السر مش صحيحة"),
                 "Internet relay unavailable. Try LAN."|"No supported relay available"=>label("Cannot reach the relay. Retry or choose LAN.","خادم الربط مش متاح. جرّب تاني أو اختار الشبكة المحلية."),
                 "Internet room unreachable. Ask for a fresh invitation or try LAN."=>label("Ask for a fresh invitation or try LAN.","اطلب دعوة جديدة من المضيف أو جرّب الشبكة المحلية."),
@@ -558,7 +593,7 @@ impl StickApp {
     }
 }
 type Step=(Icon,&'static str,&'static str,&'static str,&'static str);
-const ROOM_STEPS:[Step;7]=[
+const ROOM_STEPS:[Step;8]=[
     (Icon::Online,"Find a room","العثور على غرفة","Choose Internet and Show in available rooms. Check the listing status above the canvas. To join, search by name or eight-digit ID, or paste a full invite. After a transfer the new host can list the room again.",
     "اختار إنترنت وظهور الغرفة للجميع. راقب حالة النشر فوق اللوحة. ابحث بالاسم أو رقم الغرفة أو الصق الدعوة كاملة. لو الاستضافة اتنقلت، المضيف الجديد يقدر يظهر الغرفة من فوق اللوحة."),
     (Icon::Online,"01   Host","١   إنشاء غرفة","Update both devices. Choose drawing or animation and enter a name. An optional password needs at least four characters.",
@@ -569,8 +604,10 @@ const ROOM_STEPS:[Step;7]=[
     "احفظ شغلك. اختار انضمام لغرفة والصق الرابط كامل واكتب كلمة السر لو الغرفة مقفولة. اتصال الإنترنت بيستخدم خوادم ربط خارجية، والمشاركين ممكن يشوفوا عنوان جهازك."),
     (Icon::Settings,"04   Permissions","٤   صلاحيات الأعضاء","Open People to mute, disable chat, restrict drawing or remove members. Delegate hosting lets one trusted member take over and return you to a regular seat.",
     "افتح الأعضاء للكتم أو منع الشات والرسم أو الطرد. «تفويض الاستلام» يسمح لعضو موثوق يستلم الروم وترجع عضو عادي."),
-    (Icon::Loop,"05   Leave","٥   نقل الاستضافة","Your device hosts the project. Leave room looks for a suitable successor. Copy a new invite after a transfer. Sudden power or network loss can interrupt the room.",
-    "جهازك بيستضيف المشروع. عند المغادرة البرنامج بيدوّر على عضو اتصاله مناسب يستلم الاستضافة. انسخ دعوة جديدة بعد النقل. انقطاع الكهرباء أو الشبكة فجأة ممكن يوقف الغرفة."),
+    (Icon::RoomJoin,"Managed rooms","الغرف المُدارة","Only enable Stick admin access for supervised rooms. Anyone with the shared code can enter without a password. Use the star, Join as admin and People → Admin • Take control. Everyone sees a notice.",
+    "فعّل إدارة Stick للغرف المخصّصة للإشراف بس. أي حد معاه الكود يقدر يدخل من غير باسورد. فعّل الكود من النجمة، اختار دخول كأدمن، ومن الأعضاء استلم الروم. الكل هيشوف تنبيه."),
+    (Icon::Loop,"05   Leave","٥   نقل الاستضافة","The first eligible member takes over. Automatic recovery after a sudden loss needs all peers connected and sharing, and a backup at 150 ms or less. Copy a new invite after a transfer.",
+    "أول عضو مؤهّل بيستلم الاستضافة. لو المضيف فصل فجأة، لازم كل الأجهزة تكون مشاركة ومتصلة ببعض وبنج البديل ١٥٠ مللي ثانية أو أقل. انسخ دعوة جديدة بعد النقل."),
     (Icon::Help,"Local network","الشبكة المحلية","Use room search, the 8-digit code or a direct address on a trusted network. LAN uses TCP 47554 and UDP 47553. Keep the firewall enabled. Tailscale is optional.",
     "ابحث عن الغرفة على شبكة موثوقة أو استخدم عنوان الجهاز. كود الـ٨ أرقام للغرف المكتشفة بس. الاتصال المحلي غير مشفّر. سيب جدار الحماية شغّال."),
 ];
@@ -613,7 +650,7 @@ mod tests{
         let mut view=RoomView::default();
         let now=std::time::Instant::now();
         let scan=||crate::room_directory::test_search(vec![
-            collab::RoomListing{title:"Room".into(),room_code:"12345678".into(),address:"test".into(),
+            collab::RoomListing{managed:false,title:"Room".into(),room_code:"12345678".into(),address:"test".into(),
                 port:0,protocol:collab::PROTOCOL,mode:OnlineMode::Drawing,members:2,limit:2,locked:true,cover:String::new()}],1,now);
         view.accept_search(Some(scan()));
         assert!(view.partial);

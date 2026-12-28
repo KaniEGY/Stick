@@ -37,7 +37,7 @@ pub fn chrome(style:&mut egui::Style) {
 
 #[derive(Clone,Copy,PartialEq)]
 pub enum Icon {
-    Draw, Animate, Online, Open, Update, Help, Heart, Chat, Arrow, Settings,
+    RoomCreate, RoomJoin, RoomList, Draw, Animate, Online, Open, Update, Help, Heart, Chat, Arrow, Settings,
     First, Back, Play, Pause, Next, Last, PreviousKey, NextKey, Delete, Extend,
     Key, Blank, Loop, Undo, Redo, Erase, Nib,
     YouTube, Instagram, ExtraFrames, Home, Mic, Speaker, Headphones, Mixer, Muted, AddLayer, Duplicate, Up, Down, Onion, Save, Export, Fit, Motion, Reference, Palette, Dropper,
@@ -59,6 +59,22 @@ pub fn icon(painter:&Painter,center:Pos2,size:f32,kind:Icon,ink:C) {
             if filled {ink} else {C::TRANSPARENT},line));
     };
     match kind {
+        RoomCreate=>{
+            painter.rect_stroke(Rect::from_min_max(p(-10.,-9.),p(6.,7.)),3.*s,line);
+            painter.circle_filled(p(6.,6.),7.3*s,C::from_rgb(32,45,45));
+            painter.circle_stroke(p(6.,6.),6.*s,line);
+            path(&[(3.,6.),(9.,6.)]);path(&[(6.,3.),(6.,9.)]);
+        }
+        RoomJoin=>{
+            path(&[(-2.,-5.),(-2.,-10.),(9.,-10.),(9.,10.),(-2.,10.),(-2.,5.)]);
+            path(&[(-11.,0.),(4.,0.)]);path(&[(-1.,-5.),(4.,0.),(-1.,5.)]);
+        }
+        RoomList=>{
+            for y in [-7.,0.,7.]{
+                painter.rect_filled(Rect::from_center_size(p(-8.,y),vec2(4.*s,4.*s)),1.*s,ink);
+                path(&[(-2.,y),(10.,y)]);
+            }
+        }
         YouTube=>{
             painter.rect_filled(Rect::from_min_max(p(-12.,-8.5),p(12.,8.5)),4.8*s,ink);
             painter.add(Shape::convex_polygon(vec![p(-2.7,-4.2),p(4.8,0.),p(-2.7,4.2)],C::WHITE,Stroke::NONE));

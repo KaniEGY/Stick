@@ -368,7 +368,43 @@ struct Entry {
     painted: u64,
 }
 #[derive(Default)]
-struct Cache(VecDeque<Entry>);
+struct Cache {
+    entries: VecDeque<Entry>,
+    tiles: usize,
+    points: usize,
+}
+
+impl Cache {
+    fn take(&mut self, index: usize) -> Entry {
+        let entry = self.entries.remove(index).unwrap();
+        self.tiles -= entry.coat.tiles.len();
+        self.points -= entry.source.points.len();
+        entry
+    }
+
+    fn remember(&mut self, entry: Entry, frame: u64, ctx: &egui::Context) {
+        // The previous fixed 160-entry LRU re-rasterized the entire scene
+        // every pass at 161 strokes. Charge actual pixel and point budgets.
+        self.tiles += entry.coat.tiles.len();
+        self.points += entry.source.points.len();
+        self.entries.push_front(entry);
+        while self.entries.len() > CACHE_TILES || self.tiles > CACHE_TILES || self.points > 2_000_000 {
+            // In a sequential scan keep the hot set rather than evicting
+            // every entry immediately before it is about to be reused.
+            let last = self.entries.len() - 1;
+            let keep_previous = self.entries[last].painted.saturating_add(1) == frame
+                && !self.entries[0].live;
+            let old = self.take(if keep_previous {0} else {last});
+            if old.painted == frame {
+                for tile in old.coat.tiles.values() {
+                    if let Some(texture) = &tile.texture {
+                        crate::menu_motion::pin(ctx, texture);
+                    }
+                }
+            }
+        }
+    }
+}
 type Shared = Arc<Mutex<Cache>>;
 
 fn appendable(old: &Stroke, new: &Stroke) -> bool {
@@ -408,16 +444,16 @@ pub fn preview(
         1.
     };
     let frame = p.ctx().cumulative_pass_nr();
-    let entries = &mut cache.0;
+    let entries = &cache.entries;
     let hit = entries
         .iter()
-        .position(|e| e.zoom == zoom && crate::brushes::same_geometry(&e.source, s));
+        .rposition(|e| e.zoom == zoom && crate::brushes::same_geometry(&e.source, s));
     let mut entry = if let Some(i) = hit {
-        entries.remove(i).unwrap()
+        cache.take(i)
     } else if let Some(i) = entries.iter().take(6).position(|e| {
         live && e.live && e.painted != frame && e.zoom == zoom && appendable(&e.source, s)
     }) {
-        let mut e = entries.remove(i).unwrap();
+        let mut e = cache.take(i);
         let len = e.source.points.len();
         e.coat.work = 0;
         e.coat.add(s, len);
@@ -445,21 +481,7 @@ pub fn preview(
         .show(p, map, Color32::from_rgba_unmultiplied(r, g, b, a));
     entry.live = live;
     entry.painted = frame;
-    entries.push_front(entry);
-    let mut sum = entries.iter().map(|e| e.coat.tiles.len()).sum::<usize>();
-    while entries.len() > 160 || sum > CACHE_TILES {
-        let old = entries.pop_back().unwrap();
-        sum -= old.coat.tiles.len();
-        // The cache may fill up within one pass. The renderer still needs
-        // evicted tiles that already contributed a mesh to this frame.
-        if old.painted == frame {
-            for tile in old.coat.tiles.values() {
-                if let Some(texture) = &tile.texture {
-                    crate::menu_motion::pin(p.ctx(), texture);
-                }
-            }
-        }
-    }
+    cache.remember(entry, frame, p.ctx());
     true
 }
 
@@ -531,7 +553,30 @@ mod tests {
         assert!(drawn.len() >= 180);
         assert!(out.textures_delta.free.iter().all(|id| !drawn.contains(id)));
         let after = ctx.run(Default::default(), |_| {});
-        assert!(after.textures_delta.free.iter().any(|id| drawn.contains(id)));
+        assert!(after.textures_delta.free.iter().all(|id| !drawn.contains(id)));
+        let again = ctx.run(Default::default(), |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            for i in 0..180 {
+                let mut s = pen();
+                s.points[0].x += i as f32 * 0.125;
+                assert!(preview(&p, &s, 1., &|at| at, [20, 30, 50, 88], false));
+            }
+        });
+        assert!(again.textures_delta.set.is_empty());
+        // Force real eviction in a single pass as well.
+        let crowded = ctx.run(Default::default(), |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            for i in 0..=CACHE_TILES {
+                let mut s = pen();
+                s.points[0].x += i as f32 * 0.01;
+                assert!(preview(&p, &s, 1., &|at| at, [20, 30, 50, 88], false));
+            }
+        });
+        let ids: std::collections::HashSet<_> = crowded.shapes.iter()
+            .map(|item| item.shape.texture_id()).collect();
+        assert!(crowded.textures_delta.free.iter().all(|id| !ids.contains(id)));
+        let after = ctx.run(Default::default(), |_| {});
+        assert!(after.textures_delta.free.iter().any(|id| ids.contains(id)));
     }
 
     #[test]

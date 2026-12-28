@@ -5,12 +5,21 @@ use std::collections::HashSet;
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub(crate) struct Rules {
+    // Chosen by the room creator, never by an arriving participant.
+    #[serde(default)]
+    pub managed: bool,
+    #[serde(default)]
+    pub former_host: Option<u64>,
+    // Only a verified managed-room admission can set this. Zero identifies
+    // the current host. Ordinary moderators and delegates are distinct.
+    #[serde(default)]
+    pub active_admin: Option<u64>,
     pub moderators: HashSet<u64>,
     pub muted: HashSet<u64>,
     #[serde(default)]
     pub read_only_chat: HashSet<u64>,
     // A host can explicitly entrust ONE connected member with full
-    // succession. This is separate from ordinary moderation, VIP and RTT.
+    // succession. This is separate from ordinary moderation, managed access and RTT.
     #[serde(default)]
     pub delegate: Option<u64>,
     #[serde(default)]
@@ -19,7 +28,8 @@ pub(crate) struct Rules {
 
 impl Rules {
     pub(super) fn valid(&self) -> bool {
-        self.muted.len() <= MAX_MEMBERS + 1
+        self.active_admin.is_none_or(|id| self.managed && (id==0 || self.delegate==Some(id)))
+            && self.muted.len() <= MAX_MEMBERS + 1
             && self.moderators.len() <= MAX_MEMBERS
             && self.read_only_chat.len() <= MAX_MEMBERS + 1
             && self
@@ -27,6 +37,8 @@ impl Rules {
                 .is_none_or(|id| id != 0 && self.moderators.contains(&id))
     }
     pub(super) fn forget(&mut self, id: u64) {
+        if self.active_admin==Some(id) {self.active_admin=None;}
+        if self.former_host==Some(id) {self.former_host=None;}
         self.muted.remove(&id);
         self.read_only_chat.remove(&id);
         self.moderators.remove(&id);
@@ -35,8 +47,19 @@ impl Rules {
         }
     }
     pub(super) fn succession(&mut self, next: u64, returning: bool) {
-        self.delegate = None;
+        self.former_host = returning.then_some(next);
+        if self.delegate == Some(next) { self.delegate = None; }
         self.moderators.remove(&next);
+        match self.active_admin {
+            Some(0) if returning => {
+                self.active_admin=Some(next);
+                self.moderators.insert(next);
+                self.delegate=Some(next);
+            }
+            Some(0) => self.active_admin=None,
+            Some(id) if id==next => self.active_admin=Some(0),
+            _ => {}
+        }
         for group in [&mut self.muted, &mut self.read_only_chat] {
             let prior = group.remove(&0);
             if group.remove(&next) && !returning {
@@ -143,7 +166,7 @@ impl HostShared {
             return Err("Room is moving".into());
         }
         match action {
-            Action::Delegate(on) if actor == 0 && id != 0 && !peers[&id].2.visitor => {
+            Action::Delegate(on) if actor == 0 && id != 0 && !rules.managed && !peers[&id].2.visitor => {
                 if on {
                     rules.moderators.insert(id);
                     rules.delegate = Some(id);
@@ -171,7 +194,7 @@ impl HostShared {
                     rules.read_only_chat.insert(id);
                 }
             }
-            Action::Moderator(enabled) if actor == 0 && id != 0 => {
+            Action::Moderator(enabled) if actor == 0 && id != 0 && rules.active_admin!=Some(id) => {
                 let _ = peers[&id].0.send(Packet::Decision(enabled));
                 if enabled {
                     rules.moderators.insert(id);

@@ -137,12 +137,12 @@ fn backup_is_reselected_at_151_ms_and_suspended_when_all_are_slow() -> Result<()
     let _lock = TRANSPORT.lock().unwrap_or_else(|e| e.into_inner());
     let _guard = Reset;
     let (host, target, doc) = room()?;
-    host.backup_enabled(true);
     let a = join(&target, "First", &doc)?;
     let b = join(&target, "Second", &doc)?;
     let (first, second) = (a.member_id(), b.member_id());
     until(|| host.ping_ms(first).is_some() && host.ping_ms(second).is_some());
-    set_latencies(&host, &[(first, 30), (second, 150)]);
+    set_latencies(&host, &[(first, 145), (second, 15)]);
+    assert_eq!(host.backup_id(), Some(first));
     until(|| a.backup_id() == Some(first) && b.backup_id() == Some(first));
     set_latencies(&host, &[(first, 151), (second, 150)]);
     until(|| a.backup_id() == Some(second) && b.backup_id() == Some(second));
@@ -155,11 +155,24 @@ fn backup_is_reselected_at_151_ms_and_suspended_when_all_are_slow() -> Result<()
 }
 
 #[test]
+fn automatic_recovery_also_works_for_a_single_guest() -> Result<(), String> {
+    let _lock = TRANSPORT.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = Reset;
+    let (host, target, doc) = room()?;
+    let guest = join(&target, "First", &doc)?;
+    set_latencies(&host, &[(guest.member_id(), 25)]);
+    until(|| guest.backup_id() == Some(guest.member_id()));
+    host.close();
+    drop(host);
+    wait_bounded(&guest, |e| matches!(e, OnlineEvent::HostHandoff {promote:true,..}), 85)?;
+    Ok(())
+}
+
+#[test]
 fn assisted_host_loss_needs_unanimous_guests_and_retains_seats() -> Result<(), String> {
     let _lock = TRANSPORT.lock().unwrap_or_else(|e| e.into_inner());
     let _guard = Reset;
     let (host, target, doc) = room()?;
-    host.backup_enabled(true);
     let a = join(&target, "First", &doc)?;
     let b = join(&target, "Second", &doc)?;
     set_latencies(&host, &[(a.member_id(), 15), (b.member_id(), 85)]);
@@ -222,8 +235,6 @@ fn assisted_snapshot_uses_two_guests_and_host_for_changed_data() -> Result<(), S
     );
     assert!(u > 0 && v > 0);
     assert_eq!(c.sharing().3, u + v);
-    assert!(c.backup_id().is_none());
-    host.backup_enabled(true);
     until(|| c.backup_id().is_some());
     let mut classic = OnlineSession::join_room(
         target,
@@ -270,7 +281,6 @@ fn explicit_offline_with_an_active_backup_closes_the_room_for_everyone() -> Resu
     let _lock = TRANSPORT.lock().unwrap_or_else(|e| e.into_inner());
     let _guard = Reset;
     let (host, target, doc) = room()?;
-    host.backup_enabled(true);
     let a = join(&target, "First", &doc)?;
     let b = join(&target, "Second", &doc)?;
     until(|| a.backup_id().is_some() && b.backup_id().is_some() && a.sharing().1 == 1);
@@ -402,4 +412,134 @@ fn swap_hosts_preserves_distinct_drawing_ownership() {
     );
     owned_layers::swap_host(&mut p, 2);
     assert_eq!(p, original);
+}
+fn wait_address(host:&OnlineSession) -> String {
+    until(||host.internet_invite.lock().unwrap().is_some());
+    let url=host.internet_invite.lock().unwrap().clone().unwrap();
+    url
+}
+
+#[test]
+fn managed_admission_announcement_transfer_return_and_password() -> Result<(), String> {
+    let _lock = TRANSPORT.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard=Reset;
+    crate::internet::use_loopback(true);
+    let doc=AniProject::default();
+    let host=OnlineSession::host_managed("Studio".into(),"9876".into(),6,OnlineMode::Drawing,doc.clone(),"Original".into(),1)?;
+    let target=wait_address(&host);
+    let observer=join(&target,"Artist",&doc)?;
+    let mut staff=OnlineSession::join_managed(target,"Director".into(),1,OnlineMode::Drawing,managed::test_role(),mesh::AUTO_CAP)?;
+    assert_eq!(connected(&mut staff)?,doc);
+    let id=staff.member_id();
+    for session in [&host,&observer,&staff] {
+        wait(session,|e|matches!(e,OnlineEvent::Rules(r) if r.managed && r.delegate==Some(id) && r.moderators.contains(&id)))?;
+    }
+    assert!(observer.give_host(id,&doc).is_err());
+    let h=host.host.as_ref().unwrap();
+    assert!(h.moderate(observer.member_id(),id,control::Action::TakeOver).is_err());
+    h.moderate(id,id,control::Action::TakeOver)?;
+    wait(&host,|e|matches!(e,OnlineEvent::TakeOver(who) if *who==id))?;
+    host.transfer_to_delegate(id)?;
+    let next=follow(staff,true)?;
+    let mut prior=follow(host,false)?;
+    let mut artist=follow(observer,false)?;
+    assert_eq!(connected(&mut prior)?,doc);
+    assert_eq!(connected(&mut artist)?,doc);
+    assert!(next.is_host && !prior.is_host);
+    assert_eq!(next.rules.former_host,Some(prior.member_id()));
+    assert_eq!(next.rules.active_admin,Some(0));
+    let new_host=next.host.as_ref().unwrap();
+    assert_ne!(new_host.local.color,new_host.peers.lock().unwrap()[&prior.member_id()].1.color);
+    let mut duplicate=OnlineSession::join_managed(wait_address(&next),"Other".into(),1,OnlineMode::Drawing,managed::test_role(),mesh::AUTO_CAP)?;
+    assert!(connected(&mut duplicate).unwrap_err().contains("authorized"));
+    assert!(!next.rules.moderators.contains(&prior.member_id()));
+    let target=wait_address(&next);
+    let mut wrong=OnlineSession::join_room(target.clone(),"wrong".into(),"Visitor".into(),1,OnlineMode::Drawing)?;
+    assert!(connected(&mut wrong).unwrap_err().contains("password"));
+    let newcomer=join(&target,"More",&doc)?;
+    next.give_host(prior.member_id(),&doc)?;
+    let restored=follow(prior,true)?;
+    let mut old_admin=follow(next,false)?;
+    let mut artist=follow(artist,false)?;
+    let mut newcomer=follow(newcomer,false)?;
+    for s in [&mut old_admin,&mut artist,&mut newcomer] {assert_eq!(connected(s)?,doc);}
+    assert!(restored.is_host && !old_admin.is_host);
+    assert!(restored.host.as_ref().unwrap().join_key.is_some());
+    assert_eq!(restored.rules.active_admin,Some(old_admin.member_id()));
+    assert_eq!(restored.rules.delegate,restored.rules.active_admin);
+    assert!(restored.rules.valid());
+    restored.end_session()?;
+    Ok(())
+}
+
+#[test]
+fn private_rooms_never_offer_a_staff_seat() -> Result<(),String> {
+    let _lock = TRANSPORT.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard=Reset;
+    let (host,target,_)=room()?;
+    let mut staff=OnlineSession::join_managed(target,"Director".into(),1,OnlineMode::Drawing,managed::test_role(),mesh::AUTO_CAP)?;
+    assert!(connected(&mut staff).unwrap_err().contains("authorized"));
+    assert_eq!(host.host.as_ref().unwrap().member_count(),1);
+    host.end_session()?;
+    Ok(())
+}
+
+#[test]
+fn admin_notice_waits_for_roster_and_does_not_repeat() -> Result<(),String> {
+    let _lock = TRANSPORT.lock().unwrap_or_else(|e|e.into_inner());
+    let _guard=Reset;
+    let (mut host,_,_)=room()?;
+    let mut member=host.host.as_ref().unwrap().local.clone();
+    member.id=4;
+    member.name="Director".into();
+    host.rules.managed=true;
+    host.rules.moderators.insert(4);
+    host.rules.delegate=Some(4);
+    let mut app=crate::StickApp::new(&egui::Context::default());
+    app.online_session=Some(host);
+    app.online_participants=vec![member.clone()];
+    app.announce_admin();
+    assert!(app.room_tools.notice.is_none()); // A regular delegate isn't a code holder.
+    for (lang,word) in [(crate::AppLang::Arabic,"أدمن"),(crate::AppLang::English,"admin")] {
+        app.config.lang=lang;
+        app.room_tools=Default::default();
+        app.online_participants.clear();
+        app.online_session.as_mut().unwrap().rules.active_admin=Some(4);
+        app.announce_admin();
+        assert!(app.room_tools.notice.is_none());
+        app.online_participants.push(member.clone());
+        app.announce_admin();
+        let message=app.room_tools.notice.take().unwrap();
+        assert!(message.contains(word) && message.contains("Director"));
+        app.announce_admin();
+        assert!(app.room_tools.notice.is_none());
+    }
+    app.online_session.take().unwrap().end_session()?;
+    Ok(())
+}
+
+#[test]
+fn sixteen_person_room_keeps_all_seats_and_rejects_overflow() -> Result<(),String> {
+    let _lock=TRANSPORT.lock().unwrap_or_else(|e|e.into_inner());
+    let _guard=Reset;
+    crate::internet::use_loopback(true);
+    let doc=AniProject::default();
+    let host=OnlineSession::host_internet("Full studio".into(),"9876".into(),16,OnlineMode::Drawing,doc.clone(),"Host".into(),1)?;
+    let target=wait_address(&host);
+    let mut guests=Vec::new();
+    for n in 1..=16 {
+        let mut guest=OnlineSession::join_room(target.clone(),"9876".into(),format!("Artist {n}"),1,OnlineMode::Drawing)?;
+        if n==16 {
+            assert!(connected(&mut guest).unwrap_err().contains("full"));
+        }else{
+            assert_eq!(connected(&mut guest)?,doc);
+            guests.push(guest);
+        }
+    }
+    assert_eq!(host.host.as_ref().unwrap().member_count(),16);
+    let OnlineEvent::Roster(people)=wait(&guests[0],|e| matches!(e,OnlineEvent::Roster(r) if r.len()==16))?
+        else {unreachable!()};
+    assert_eq!(people.iter().map(|p|p.color).collect::<std::collections::HashSet<_>>().len(),16);
+    host.end_session()?;
+    Ok(())
 }

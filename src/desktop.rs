@@ -1,4 +1,4 @@
-//! Per-installation presentation state. Cosmetic VIP status is never a network credential.
+//! Local activation and presentation. The room host enforces its own access policy.
 use crate::*;
 use egui::{vec2, Color32 as C, RichText};
 const GOLD: C = C::from_rgb(255, 208, 102);
@@ -9,6 +9,7 @@ pub struct Extras {
     pub picker_open: bool,
     pub vip_open: bool,
     code: String,
+    pub(crate) staff: Option<collab::Staff>,
     invalid: bool,
     until: f64,
     pub gradient: blend::Gradient,
@@ -26,10 +27,9 @@ impl AppConfig {
         !self.vip_build.is_empty() && self.vip_build == updater::embedded_build_version()
     }
 }
+#[cfg(test)]
 fn valid_code(code: &str) -> bool {
-    use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(code.as_bytes()))
-        == "0166c7ec13e72cdd14ad7a02182f00119378abed713338f2e22e6202ff77b34f"
+    collab::Staff::activate(code).is_some()
 }
 pub fn gold(style: &mut egui::Style) {
     let v = &mut style.visuals;
@@ -190,7 +190,7 @@ impl StickApp {
             ));
         }
         if hit
-            .on_hover_text(tr(lang, "Admin privileges", "صلاحيات الأدمن"))
+            .on_hover_text(tr(lang, "Admin code", "كود الأدمن"))
             .clicked()
         {
             self.extras.vip_open = true;
@@ -215,7 +215,7 @@ impl StickApp {
                             ui.vertical_centered(|ui| {
                                 ui.set_width(150.);
                                 ui.colored_label(GOLD, "S Y S T E M");
-                                ui.label(RichText::new("VIP").size(46.).strong().color(GOLD));
+                                ui.label(RichText::new("ADMIN").size(34.).strong().color(GOLD));
                             });
                         });
                 });
@@ -226,7 +226,7 @@ impl StickApp {
         }
         let mut show = true;
         let mut close = false;
-        egui::Window::new(tr(lang, "Admin privileges", "صلاحيات الأدمن"))
+        egui::Window::new(tr(lang, "Admin code", "كود الأدمن"))
             .id("system_vip".into())
             .open(&mut show)
             .collapsible(true)
@@ -242,19 +242,20 @@ impl StickApp {
                 ui.set_width(310.);
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new("S Y S T E M    /    V I P")
+                        RichText::new("S Y S T E M    /    A D M I N")
                             .color(GOLD)
                             .strong()
                             .size(18.),
                     );
                     ui.separator();
-                    if self.config.vip() {
-                        ui.label(tr(lang, "Gold style enabled", "الواجهة الدهبية مفعّلة"));
-                        ui.label(tr(lang,"Open People & voice inside the room and request admin access from the host.","جوه الغرفة افتح الأعضاء والصوت واطلب صلاحيات الأدمن من المضيف."));
+                    if self.extras.staff.is_some() {
+                        ui.label(tr(lang, "Admin mode enabled", "وضع الأدمن مفعّل"));
+                        ui.label(tr(lang,"In a managed room choose Join as admin. Open People to take over.","اختار دخول كأدمن في غرفة بتسمح بإدارة Stick. من الأعضاء تقدر تستلم الروم."));
                         if ui
-                            .button(tr(lang, "Turn off VIP", "إلغاء وضع VIP"))
+                            .button(tr(lang, "Deactivate admin mode", "إلغاء وضع الأدمن"))
                             .clicked()
                         {
+                            self.extras.staff=None;
                             self.config.vip_build.clear();
                             self.config.save();
                             close = true;
@@ -281,7 +282,8 @@ impl StickApp {
                             .clicked()
                             || (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                         {
-                            if valid_code(&self.extras.code) {
+                            if let Some(staff)=collab::Staff::activate(&self.extras.code) {
+                                self.extras.staff=Some(staff);
                                 self.config.vip_build = updater::embedded_build_version().into();
                                 self.config.save();
                                 self.extras.until = now + 3.;
@@ -294,8 +296,8 @@ impl StickApp {
                     }
                     ui.small(tr(
                         lang,
-                        "Resets on update. Guest entry requires host approval.",
-                        "التفعيل لحد التحديث الجاي. دخول الضيف بموافقة المضيف.",
+                        "The code stays the same. Activate each session.",
+                        "الكود ثابت. فعّله مرة مع كل تشغيل.",
                     ));
                 });
             });
@@ -323,6 +325,7 @@ mod tests {
         config.vip_build.push_str(".other");
         assert!(!config.vip());
         assert!(!valid_code(""));
+        assert!(!valid_code("Eslam"));
     }
     #[test]
     fn rails_slide_in_opposite_directions_and_return_to_saved_sizes(){

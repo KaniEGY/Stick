@@ -66,6 +66,9 @@ pub(crate) struct Tools {
     picker:Picker,
     requests: std::collections::VecDeque<u64>,
     delegate_confirm: Option<(u64, String)>,
+    give_confirm: Option<(u64, String)>,
+    pub(crate) announced: Option<u64>,
+    pub(crate) giving: bool,
     block: Option<(u64, String)>,
     reason: String,
     amount: u32,
@@ -85,15 +88,15 @@ impl Tools {
     pub fn decision(&mut self, lang: AppLang, yes: bool) {
         self.error.clear();
         self.notice = Some(if yes {
-            tr(
+            crate::tr_notice(
                 lang,
-                "You can now moderate this room from People & voice.",
-                "بقيت أدمن الغرفة. افتح الأعضاء والصوت للتحكم في الأعضاء.",
+                "You can now moderate this room from People.",
+                "بقيت مشرف في الغرفة. افتح الأعضاء عشان تستخدم أدوات الإشراف.",
             )
         } else {
-            tr(
+            crate::tr_notice(
                 lang,
-                "The host declined or revoked room access.",
+                "The host declined or revoked moderation access.",
                 "المضيف رفض الطلب أو سحب صلاحيات الإشراف.",
             )
         });
@@ -104,7 +107,6 @@ impl Tools {
         lang: AppLang,
         s: &OnlineSession,
         people: &[Participant],
-        vip: bool,
     ) {
         let t = |en: &str, ar: &str| tr(lang, en, ar);
         let id = s.member_id();
@@ -191,14 +193,14 @@ impl Tools {
                 if admin {
                     ui.colored_label(
                         studio_ui::MINT,
-                        t("Room admin • active", "أدمن الغرفة • الصلاحيات مفعّلة"),
+                        if s.rules.active_admin==Some(id) {t("Admin • active", "صلاحيات الأدمن مفعّلة")}
+                        else {t("Moderator • active", "صلاحيات الإشراف مفعّلة")},
                     );
                 }
-                if !s.is_host && (s.rules.delegate==Some(id) || vip || admin) {
-                    let ready = s.rules.delegate==Some(id);
-                    if ui.add_enabled(ready,egui::Button::new(t("Take over room","استلام إدارة الروم")))
-                        .on_disabled_hover_text(t("The host must first designate you in People.","المضيف يفعّل تفويض الاستلام من الأعضاء مرة واحدة."))
-                        .clicked(){
+                if !s.is_host && admin && s.rules.delegate==Some(id) {
+                    let caption=if s.rules.active_admin==Some(id){t("Admin • Take control","أدمن • استلام الروم")}
+                        else{t("Accept hosting","استلام الاستضافة")};
+                    if ui.button(egui::RichText::new(caption).strong().color(egui::Color32::GOLD)).clicked() {
                         self.error=s.moderate(id,Action::TakeOver).err().unwrap_or_default();
                         ui.close_menu();
                     }
@@ -232,14 +234,16 @@ impl Tools {
                                 if who == 0 {
                                     ui.small(t("Host", "مضيف"));
                                 }
-                                if moderator {
+                                if moderator && s.rules.active_admin!=Some(who) {
                                     ui.colored_label(studio_ui::MINT, t("Moderator", "مشرف"));
                                 }
                                 if silent {
                                     ui.colored_label(studio_ui::ROSE, t("Muted", "مكتوم"));
                                 }
-                                if s.rules.delegate==Some(who) {
-                                    ui.colored_label(SKY,t("Designated admin","أدمن مفوّض"));
+                                if s.rules.active_admin==Some(who) {
+                                    ui.colored_label(egui::Color32::GOLD,t("Admin","أدمن"));
+                                } else if s.rules.delegate==Some(who) {
+                                    ui.colored_label(SKY,t("Hosting delegate","مفوّض بالاستضافة"));
                                 }
                                 if s.rules.read_only_chat.contains(&who) {
                                     ui.small(t("Chat off","الشات مقفول"));
@@ -260,7 +264,7 @@ impl Tools {
                             }
                             ui.horizontal_wrapped(|ui| {
                                 if s.is_host
-                                    && who != 0
+                                    && who != 0 && s.rules.active_admin!=Some(who)
                                     && ui
                                         .small_button(if moderator {
                                             t("Revoke moderator", "سحب الإشراف")
@@ -272,11 +276,18 @@ impl Tools {
                                     action = Some((who, Action::Moderator(!moderator)));
                                 }
                                 if s.is_host && who!=0 {
-                                    if s.rules.delegate==Some(who){
+                                    let label=if s.rules.former_host==Some(who) {
+                                        t("Return hosting","رجّع الاستضافة")
+                                    } else {t("Make host","تعيين مضيف")};
+                                    if ui.small_button(label).clicked(){
+                                        self.give_confirm=Some((who,p.name.clone()));
+                                        ui.close_menu();
+                                    }
+                                    if !s.rules.managed && s.rules.delegate==Some(who){
                                         if ui.small_button(t("Revoke takeover","سحب التفويض")).clicked(){
                                             action=Some((who,Action::Delegate(false)));
                                         }
-                                    }else if ui.small_button(t("Delegate hosting…","تفويض الاستلام…")).clicked(){
+                                    }else if !s.rules.managed && ui.small_button(t("Delegate hosting…","تفويض الاستلام…")).clicked(){
                                         self.delegate_confirm=Some((who,p.name.clone()));
                                         ui.close_menu();
                                     }
@@ -451,6 +462,28 @@ impl StickApp {
             return;
         };
         if s.is_host {
+            if let Some((id,name))=self.room_tools.give_confirm.clone(){
+                let mut close=!self.online_participants.iter().any(|p|p.id==id && p.name==name);
+                if !close {
+                    egui::Window::new(t("Change host","نقل الاستضافة")).id("stick-give-host".into())
+                        .collapsible(false).show(ctx,|ui|{
+                            ui.set_width(325.);
+                            ui.strong(format!("#{}  {}",id,fix_ar(&name)));
+                            ui.label(t("This member will control the room. You will rejoin as a member.","العضو ده هيستلم إدارة الغرفة وهترجع عضو عادي."));
+                            ui.horizontal(|ui|{
+                                if ui.button(t("Cancel","إلغاء")).clicked(){close=true;}
+                                if ui.button(t("Transfer","نقل الاستضافة")).clicked(){
+                                    match s.give_host(id,&self.project){
+                                        Ok(())=>self.room_tools.giving=true,
+                                        Err(e)=>self.room_tools.notice=Some(e),
+                                    }
+                                    close=true;
+                                }
+                            });
+                        });
+                }
+                if close{self.room_tools.give_confirm=None;}
+            }
             if let Some((id,name))=self.room_tools.delegate_confirm.clone(){
                 let mut close=!self.online_participants.iter().any(|p|p.id==id && p.name==name);
                 if !close {
@@ -480,7 +513,7 @@ impl StickApp {
             if let Some(&id) = self.room_tools.requests.front() {
                 if let Some(p) = self.online_participants.iter().find(|p| p.id == id) {
                     let mut choice = None;
-                    egui::Window::new(t("Admin request","طلب صلاحيات الأدمن")).id("room_role".into()).collapsible(true).resizable(true).movable(true).show(ctx,|ui|{
+                    egui::Window::new(t("Moderator request","طلب صلاحيات الإشراف")).id("room_role".into()).collapsible(true).resizable(true).movable(true).show(ctx,|ui|{
                         ui.set_width(350.);
                         ui.strong(format!("#{}  {}",id,fix_ar(&p.name)));
                         ui.label(t("Allow this person to mute anyone, restrict drawing or layer order and remove or block members in this room?","تسمح للعضو ده بكتم أي شخص ومنع الرسم وترتيب الليرات والطرد والحظر من الغرفة دي؟"));

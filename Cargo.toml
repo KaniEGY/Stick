@@ -2,7 +2,7 @@
 name = "Stick"
 authors = ["Hady (هادي)"]
 repository = "https://github.com/KaniEGY/Stick"
-version = "6.2.1"
+version = "6.3.0"
 edition = "2021"
 build = "build.rs"
 
@@ -36,6 +36,7 @@ arabic_reshaper = "0.3"
 unicode-bidi = "0.3"
 fontdue = "0.9"
 sha2 = "0.10"
+ring = "0.17"
 base64 = "0.22"
 getrandom = "0.2"
 keyring = { version = "3.6", default-features = false, features = ["windows-native"] }

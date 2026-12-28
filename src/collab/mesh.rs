@@ -82,6 +82,7 @@ struct Map {
     links: HashMap<u64, Link>,
     dialing: HashSet<u64>,
     muted: HashSet<u64>,
+    managed: bool,
     latency: HashMap<u64, u16>,
     updated: Option<Instant>,
     backup: Option<Backup>,
@@ -183,7 +184,9 @@ impl Mesh {
         });
     }
     pub(super) fn rules(&self, r: &control::Rules) {
-        self.state.lock().unwrap().muted = r.muted.clone();
+        let mut m=self.state.lock().unwrap();
+        m.managed=r.managed;
+        m.muted = r.muted.clone();
     }
     pub(super) fn latency(&self, values: &[(u64, u16)]) {
         if self.cap != 0 && values.len() <= MAX_MEMBERS {
@@ -441,20 +444,6 @@ fn members(p: &Members) -> Vec<Node> {
         })
         .collect()
 }
-fn rank(id: u64, r: &Route) -> (bool, u16, u64) {
-    (
-        !r.assist,
-        if r.assist {
-            r.probe
-                .as_ref()
-                .and_then(|q| q.value(Instant::now()))
-                .unwrap_or(u16::MAX)
-        } else {
-            0
-        },
-        id,
-    )
-}
 fn measured(p: &Members, id: u64) -> Option<u16> {
     p.get(&id)?
         .2
@@ -467,9 +456,8 @@ fn measured(p: &Members, id: u64) -> Option<u16> {
 fn backup_candidate(p: &Members) -> Option<u64> {
     p.iter()
         .filter(|(_, (_, _, r))| r.assist && !r.visitor)
-        .filter_map(|(&id, _)| Some((measured(p, id)?, id)))
+        .filter_map(|(&id, _)| measured(p, id).map(|_|id))
         .min()
-        .map(|v| v.1)
 }
 
 pub(super) fn successor(p: &Members) -> Option<u64> {
@@ -481,13 +469,12 @@ pub(super) fn successor(p: &Members) -> Option<u64> {
                     .and_then(|q| q.value(Instant::now()))
                     .is_none_or(|ms| ms <= MAX_RTT)
         })
-        .min_by_key(|(id, (_, _, r))| rank(**id, r))
+        .min_by_key(|(id, _)| **id)
         .map(|(&id, _)| id)
 }
 impl HostShared {
     pub(super) fn reconsider_backup(&self, p: &Members) {
-        if !self.succession.load(Ordering::Acquire)
-            || p.len() < 2
+        if p.is_empty()
             || !p.values().all(|(_, _, r)| r.assist)
             || self.transferring.load(Ordering::Acquire)
             || !self.running.load(Ordering::Acquire)
@@ -499,22 +486,13 @@ impl HostShared {
         if old == best {
             return;
         }
-        // No hysteresis at the hard ceiling. Inside it, avoid reshuffling
-        // the backup on minor variations in the round-trip time.
-        if let (Some(a), Some(b)) = (
-            old.and_then(|v| measured(p, v)),
-            best.and_then(|v| measured(p, v)),
-        ) {
-            if b.saturating_add(30) >= a {
-                return;
-            }
-        }
+        // Join order is stable across pings. Change the plan only when
+        // the oldest eligible guest changes, including the 150 ms cutoff.
         self.announce_network(p);
     }
     pub(super) fn announce_network(&self, p: &Members) {
         let nodes = members(p);
-        let backup = if self.succession.load(Ordering::Acquire)
-            && nodes.len() >= 2
+        let backup = if !nodes.is_empty()
             && nodes.len() == p.len()
         {
             self.make_plan(p)
@@ -552,7 +530,9 @@ impl HostShared {
     fn make_plan(&self, p: &Members) -> Option<Backup> {
         let next = backup_candidate(p)?;
         let mut transfer = Transfer {
+            join_key: self.join_key.clone(),
             alias: p[&next].1.name.clone(),
+            host_color: Some(p[&next].1.color),
             blocked: self.blocked.lock().ok()?.clone(),
             cover: self.cover.lock().ok()?.clone(),
             rules: self.rules.lock().ok()?.clone(),
@@ -578,22 +558,10 @@ impl HostShared {
     }
 }
 impl OnlineSession {
-    pub(crate) fn backup_requested(&self) -> bool {
-        self.host
-            .as_ref()
-            .is_some_and(|h| h.succession.load(Ordering::Acquire))
-    }
-    pub(crate) fn backup_enabled(&self, enable: bool) {
-        if let Some(h) = &self.host {
-            h.succession.store(enable, Ordering::Release);
-            h.announce_members();
-        }
-    }
     pub(crate) fn backup_id(&self) -> Option<u64> {
         if let Some(h) = &self.host {
             let p = h.peers.lock().ok()?;
-            if !h.succession.load(Ordering::Acquire)
-                || p.len() < 2
+            if p.is_empty()
                 || !p.values().all(|(_, _, r)| r.assist)
             {
                 return None;
@@ -616,6 +584,7 @@ impl Mesh {
         let (backup, id, address, n) = {
             let m = self.state.lock().ok()?;
             let b = m.backup.clone()?;
+            if b.next==m.id && b.transfer.rules.managed!=m.managed {return None;}
             (
                 b.clone(),
                 m.id,
@@ -623,7 +592,7 @@ impl Mesh {
                 m.nodes.len(),
             )
         };
-        if n < 2 {
+        if n == 0 || (n == 1 && id != backup.next) {
             return None;
         }
         let _ = events.send(OnlineEvent::Notice(
@@ -676,7 +645,7 @@ impl Mesh {
 }
 
 #[test]
-fn automatic_peer_selection_caps_rtt_and_prefers_a_faster_host() {
+fn automatic_peer_selection_caps_rtt_for_live_sharing() {
     assert!(!within_budget(None));
     assert!(!within_budget(Some(0)));
     assert!(within_budget(Some(150)));

@@ -417,6 +417,7 @@ mod tests {
     use super::*;
     fn sample() -> RoomListing {
         RoomListing {
+            managed:false,
             title: "مرسم".into(),
             address: format!("iroh-0-{}", iroh::SecretKey::from_bytes(&[6; 32]).public()),
             mode: crate::collab::OnlineMode::Drawing,
