@@ -1,4 +1,4 @@
-# Stick 6.2.0
+# Stick 6.2.1
 
 **Stick من صنع هادي** · **Created by Hady** · [ابلكاش انميشن على يوتيوب](https://www.youtube.com/@%D8%A7%D8%A8%D9%84%D9%83%D8%A7%D8%B4-%D8%A7%D9%86%D9%85%D9%8A%D8%B4%D9%86)
 
@@ -6,32 +6,28 @@
 
 ### إيه الجديد؟
 
-- اختار «تحديث البرنامج» من الرئيسية. حدّثوا أجهزة الغرفة مع بعض عشان تستخدموا كل أدوات الإدارة.
-- افتح أيقونة الصورة أو اضغط Ctrl+Shift+R. ضيف لحد ١٦ صورة. اسحب الصورة لنقلها والفراغ لتحريك اللوحة. العجلة للزوم ومع Ctrl لتغيير حجم صورة واحدة.
-- اضغط على صورة لاختيار لون. جرّب «تثبيت» عشان الترتيب يفضل زي ما هو، واضغط مرتين في الفراغ لعرض الكل. الصور بتفضل على جهازك بس طول الجلسة.
-- المضيف يقدر يختار «تفويض الاستلام» لعضو موثوق من الأعضاء. بعدها الأدمن يضغط «استلام إدارة الروم» والمضيف السابق يرجع عضو عادي. ممكن كمان توقف الشات لعضو وتفتحه تاني.
-- مشاركة بيانات الغرفة تلقائية على الإنترنت لحد بنج ١٥٠ مللي ثانية. اختار «توفير البيانات» قبل الدخول لو عايز الاتصال بالمضيف بس.
+- اختار «تحديث البرنامج» من الرئيسية. حدّثوا الأجهزة في الغرفة عشان كل واحد يشوف تغييرات الأعضاء فورًا.
+- لو صورة أو فريم فيديو ظاهر في المشروع مش مقروء، التصدير هيقول لك رقم الفريم ويحافظ على الملف القديم. رجّع الملف لمكانه أو اخفي الطبقة لو مش محتاجها.
 
 ### المشاكل اللي اتصلحت
 
-- توليد الحركة بقى على دفعات. تقدر تلغيه من النافذة أو بزر Esc قبل اكتماله، وبعد التوليد تقدر ترجع الفريمات كلها مرة واحدة بـ Ctrl+Z.
-- عالجنا عطل تحرير المعاينة عند إغلاق لوحة المراجع أو مسار الحركة وعند إنشاء الفريمات.
-- سحب حواف النوافذ بقى معزول عن الرسم. نقل نافذة التحديث بيستفيد من تنسيق السطور المحفوظ.
-- المايك بيقلل الدوشة المنخفضة والضوضاء بين الجمل تلقائيًا. تقدر تقارن من «أجهزة الصوت».
+- عالجنا سبب محتمل لقفل البرنامج لما يكون فيه خطوط حبر شفافة كتير ظاهرة في نفس الفريم.
+- ثبّتنا عرض الصور المصغّرة أثناء التنقّل بين الفريمات، وقلّلنا تكرار محاولة فتح الملفات التالفة.
+- علامات التايم لاين بتتحرك مع مقطع الصورة أو الفيديو. لو النقل هيكتب فوق علامة تانية، المقطع بيفضل في مكانه.
+- نقل فريم لمكان بعيد بيسيب الفراغ فاضي. وقفل الطبقة بيحمي المقاطع من التعديل والحذف.
+- قلّلنا استهلاك الذاكرة عند تصدير صور مكبّرة، وعالجنا بقاء صلاحيات عضو بعد خروجه من الغرفة.
 
 ## English (US)
 
 ### What's new
 
-- Choose Check for updates on the home screen. Update all room members for the new controls.
-- Click the picture icon or press Ctrl+Shift+R. Add up to 16 images. Drag a picture to move it, or empty space to pan. Scroll to zoom the board. Ctrl+scroll resizes one image.
-- Click to sample colors, lock the arrangement, or double-click empty space to fit all images. References stay private on this device for the session.
-- The host can delegate hosting to a trusted member under People. That member can take over immediately. The former host rejoins as a regular member. Moderators can disable and restore chat per member.
-- Internet rooms share data automatically on links up to 150 ms. Select Host only before joining to save data.
+- Choose Check for updates on the home screen. Update everyone in a room to receive membership changes promptly.
+- When visible media cannot be read, export reports the frame and preserves the previous file. Restore the source or hide the layer if it is optional.
 
 ### Bugs fixed
 
-- Motion generation runs in batches. Press Esc to cancel before completion or Ctrl+Z to undo the entire result.
-- Fixed a preview lifetime issue when closing the reference board or motion editor and generating frames.
-- Window resize handles no longer start brush strokes. The update window reuses wrapped text when moved.
-- Mic input now reduces low rumble and background noise between phrases. Compare with the filter off under Audio devices.
+- Fixed premature release of ink and marker textures in frames with many visible strokes.
+- Kept thumbnail textures alive during scrubbing and reduced repeated reads of broken media.
+- Timeline marks travel with image and video clips. A conflicting mark blocks the move to prevent data loss.
+- Distant frame drops preserve empty gaps. Media controls respect layer locks and room ownership.
+- Limited memory used by oversized media during export and cleared stale permissions when a member disconnects.

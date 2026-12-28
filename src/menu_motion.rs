@@ -58,12 +58,25 @@ pub fn window_bounds(ctx: &Context) -> Vec<egui::Rect> {
     })
 }
 
+// Scrubbing, changing documents or drawing more ink than a cache can
+// hold may evict a texture after painting its mesh in this pass.
+type Painted = HashMap<egui::TextureId, egui::TextureHandle>;
+
+pub fn pin(ctx: &Context, texture: &egui::TextureHandle) {
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<Painted>(egui::Id::new("stick-painted"))
+            .entry(texture.id())
+            .or_insert_with(|| texture.clone());
+    });
+}
+
 pub fn install(ctx: &Context) {
     ctx.on_begin_pass(
         "Stick texture retirement",
         Arc::new(|ctx| {
             let now = ctx.cumulative_pass_nr();
             let pending = ctx.data_mut(|d| {
+                d.get_temp_mut_or_default::<Painted>(egui::Id::new("stick-painted")).clear();
                 let q = &mut d
                     .get_temp_mut_or_default::<Retired>(egui::Id::new("stick-retired"))
                     .0;

@@ -296,6 +296,29 @@ fn explicit_offline_with_an_active_backup_closes_the_room_for_everyone() -> Resu
 }
 
 #[test]
+fn leaving_member_releases_the_seat_and_clears_policy_for_everyone() -> Result<(), String> {
+    use control::Action;
+    let _lock = TRANSPORT.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = Reset;
+    let (host, target, doc) = room()?;
+    let a = join(&target, "A2", &doc)?;
+    let b = join(&target, "B", &doc)?;
+    let id = a.member_id();
+    host.moderate(id, Action::Delegate(true))?;
+    host.moderate(id, Action::Mute(true))?;
+    host.moderate(id, Action::Chat(false))?;
+    for s in [&host, &b] {
+        wait(s, |e| matches!(e,OnlineEvent::Rules(r) if r.delegate==Some(id) && r.muted.contains(&id) && r.read_only_chat.contains(&id)))?;
+    }
+    a.close();
+    for s in [&host, &b] {
+        wait(s, |e| matches!(e,OnlineEvent::Rules(r) if r.delegate.is_none() && !r.moderators.contains(&id) && !r.muted.contains(&id) && !r.read_only_chat.contains(&id)))?;
+    }
+    until(|| host.host.as_ref().unwrap().member_count() == 2);
+    Ok(())
+}
+
+#[test]
 fn delegated_takeover_returns_host_as_guest_and_keeps_chat_policy() -> Result<(), String> {
     use control::Action;
     let _lock = TRANSPORT.lock().unwrap_or_else(|e| e.into_inner());

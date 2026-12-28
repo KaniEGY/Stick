@@ -266,7 +266,9 @@ fn paint_marker_safe_raster(
     cache.entries.push(MarkerRasterCacheEntry{key,texture,size});
     if cache.entries.len()>16 {
         let remove=cache.entries.len()-16;
-        cache.entries.drain(0..remove);
+        for old in cache.entries.drain(0..remove) {
+            crate::menu_motion::pin(painter.ctx(), &old.texture);
+        }
     }
     painter.ctx().data_mut(|d|d.insert_temp(cache_id,cache));
     true

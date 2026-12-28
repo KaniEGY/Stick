@@ -227,6 +227,15 @@ fn render_abortable(project:&AniProject,frame_idx:usize,transparent_bg:bool,bg_r
 }
 
 // Shared layer rasterization for export and the editor's group-opacity preview.
+// Zoom and rotation belong in the transform. Never allocate a bitmap
+// the size of an unbounded off-screen object just to draw its visible crop.
+fn media_raster_size(width:f32,height:f32)->(u32,u32) {
+    let (w,h)=(width.max(1.) as u32,height.max(1.) as u32);
+    let scale=(f64::from(crate::canvas_sizes::MAX_DIMENSION) / f64::from(w.max(h))).min(1.)
+        .min((crate::canvas_sizes::MAX_PIXELS as f64 / (f64::from(w)*f64::from(h))).sqrt());
+    (((f64::from(w)*scale) as u32).max(1), ((f64::from(h)*scale) as u32).max(1))
+}
+
 fn render_layer_contents(
     project: &AniProject,
     layer: &crate::project::Layer,
@@ -245,14 +254,10 @@ fn render_layer_contents(
     }
     for m in &fd.media_items {
         if progress.is_some_and(ExportProgress::cancelled){return;}
-        if let Ok(img) = image::open(&m.path) {
-            let mut resized = img
-                .resize_exact(
-                    m.width.max(1.0) as u32,
-                    m.height.max(1.0) as u32,
-                    image::imageops::FilterType::Triangle,
-                )
-                .to_rgba8();
+        if let Some(img) = crate::media_preview::read_media(Path::new(&m.path)) {
+            let (rw,rh)=media_raster_size(m.width,m.height);
+            let mut resized = if (rw,rh)==(img.width(),img.height()) {img.into_rgba8()}
+                else {img.resize_exact(rw,rh,image::imageops::FilterType::Triangle).into_rgba8()};
             if layer.effect != crate::project::LayerEffectPreset::None {
                 for pixel in resized.pixels_mut() {
                     pixel.0=layer.effect.apply_rgba(pixel.0);
@@ -265,18 +270,25 @@ fn render_layer_contents(
                 let x_scale = if m.flip_h { -1.0 } else { 1.0 };
                 let y_scale = if m.flip_v { -1.0 } else { 1.0 };
                 let transform = Transform::from_translate(-w * 0.5, -h * 0.5)
-                    .post_scale(x_scale, y_scale)
+                    .post_scale(x_scale * m.width.max(1.) / w, y_scale * m.height.max(1.) / h)
                     .post_rotate(m.rotation_deg)
                     .post_translate(m.x + m.width * 0.5, m.y + m.height * 0.5);
                 layer_pixmap.draw_pixmap(
                     0,
                     0,
                     sub_pix.as_ref(),
-                    &tiny_skia::PixmapPaint::default(),
+                    &tiny_skia::PixmapPaint {
+                        quality:tiny_skia::FilterQuality::Bilinear, ..Default::default()
+                    },
                     transform,
                     None,
                 );
             }
+        } else if let Some(job)=progress {
+            let name=Path::new(&m.path).file_name().and_then(|s|s.to_str()).unwrap_or("—");
+            let _=job.media_error.set(format!(
+                "Cannot read media at frame {frame_idx} ({name}). Original file unchanged.\nتعذر فتح صورة أو فريم فيديو عند الفريم {frame_idx}. الملف السابق محفوظ."));
+            return;
         }
     }
 
@@ -879,15 +891,18 @@ use crate::timeline_render::runs as export_frame_runs;
 // Keep parallel rendering bounded by memory rather than retaining an entire
 // animation in RAM. Budget includes the frame plus temporary compositing space.
 fn export_batch_size(project: &AniProject) -> usize {
+    // Media decoding can dominate a small canvas, especially with 4K video.
+    let media=project.layers.iter().any(|l|l.visible && l.keyframes.values().any(|f|!f.media_items.is_empty()));
     let bytes = u64::from(project.width.max(1)) * u64::from(project.height.max(1)) * 8;
     let budget = 64 * 1024 * 1024u64;
     ((budget / bytes.max(1)).max(1) as usize)
         .min(rayon::current_num_threads().max(1))
-        .min(8)
+        .min(if media {2} else {8})
 }
 
 #[derive(Default)]
 pub struct ExportProgress {
+    media_error: std::sync::OnceLock<String>,
     pub frames: std::sync::atomic::AtomicUsize,
     pub cancel: std::sync::atomic::AtomicBool,
 }
@@ -904,6 +919,8 @@ impl ExportProgress {
     fn ensure_active(&self) -> Result<(), String> {
         if self.cancelled() {
             Err("Export cancelled. Original file unchanged.\nتم إلغاء التصدير. الملف القديم زي ما هو.".into())
+        } else if let Some(message)=self.media_error.get() {
+            Err(message.clone())
         } else {
             Ok(())
         }
@@ -1240,6 +1257,40 @@ mod layer_opacity_tests {
         assert_eq!(progress.frames.load(std::sync::atomic::Ordering::Relaxed),24);
         fs::remove_file(file).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn oversized_media_is_bounded_without_distorting_the_crop() {
+        assert_eq!(media_raster_size(1920.,1080.),(1920,1080));
+        assert_eq!(media_raster_size(100000.,100000.),(4096,4096));
+        assert_eq!(media_raster_size(65536.,512.),(8192,64));
+    }
+
+    #[test]
+    fn broken_visible_media_never_replaces_the_previous_export() {
+        let mut p=project_with_solid_dab(1.);
+        let dir=std::env::temp_dir().join(format!("stick-missing-media-{}",std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let bad=dir.join("bad.png");
+        let target=dir.join("out.png");
+        fs::write(&target,b"previous").unwrap();
+        p.layers[0].keyframes.get_mut(&1).unwrap().media_items.push(
+            serde_json::from_value(serde_json::json!({"path":bad})).unwrap());
+        let job=Job::Image(ImageExportFormat::PngTransparent,1);
+        for corrupt in [false,true] {
+            if corrupt {fs::write(&bad,b"not a png").unwrap();}
+            let err=job.run(&p,&target,&ExportProgress::default()).unwrap_err();
+            assert!(err.contains("bad.png"),"{err}");
+            assert_eq!(fs::read(&target).unwrap(),b"previous");
+        }
+        let gif=dir.join("out.gif");
+        fs::write(&gif,b"previous").unwrap();
+        assert!(Job::Video(VideoExportFormat::GifInstant).run(&p,&gif,&ExportProgress::default()).is_err());
+        assert_eq!(fs::read(&gif).unwrap(),b"previous");
+        p.layers[0].visible=false;
+        job.run(&p,&target,&ExportProgress::default()).unwrap();
+        assert!(image::open(&target).is_ok());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

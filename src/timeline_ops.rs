@@ -222,6 +222,7 @@ pub fn apply_frame_edit(
             // A hold is time, not a cloned FrameData. The preceding authored key
             // remains the only source for all newly exposed cells.
             if end >= MAX_TIMELINE_FRAMES
+                || layer.annotations.range(MAX_TIMELINE_FRAMES..).next().is_some()
                 || frame >= MAX_TIMELINE_FRAMES
                 || layer.keyframes.keys().any(|&key| key >= MAX_TIMELINE_FRAMES)
             {
@@ -240,6 +241,7 @@ pub fn apply_frame_edit(
         }
         FrameAction::Duplicate | FrameAction::InsertEmpty => {
             if end >= MAX_TIMELINE_FRAMES
+                || layer.annotations.range(MAX_TIMELINE_FRAMES..).next().is_some()
                 || (action==FrameAction::Duplicate && frame>=MAX_TIMELINE_FRAMES)
                 || layer
                     .keyframes
@@ -283,6 +285,17 @@ pub fn apply_frame_edit(
 mod tests {
     use super::*;
     use crate::project::{KritaBrushPreset, Stroke, StrokePoint};
+
+    #[test]
+    fn last_mark_cannot_be_shifted_out_of_the_project() {
+        let mut p = AniProject::default();
+        p.total_frames = MAX_TIMELINE_FRAMES;
+        p.layers[0].annotations.insert(MAX_TIMELINE_FRAMES, crate::frame_tags::Palette::default().motion_mark(true));
+        for action in [FrameAction::ExtendHold, FrameAction::Duplicate, FrameAction::InsertEmpty] {
+            assert!(apply_frame_edit(&mut p, 0, 1, action).is_err());
+            assert!(p.layers[0].annotations.contains_key(&MAX_TIMELINE_FRAMES));
+        }
+    }
 
     #[test]
     fn timeline_insertions_round_trip_through_editor_history() {

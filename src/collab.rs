@@ -549,6 +549,24 @@ fn accept_guest(host:Arc<HostShared>,stream:TcpStream,remote:Option<String>){
     });
 }
 
+// Every admitted connection owns its seat through snapshot delivery and
+// socket setup. Early I/O errors must release it just like a normal goodbye.
+struct PeerSeat<'a>(&'a HostShared, u64);
+impl Drop for PeerSeat<'_> {
+    fn drop(&mut self) {
+        let Self(host,id)=*self;
+        let Ok(_gate)=host.edit_order.lock() else {return};
+        {
+            let Ok(mut peers)=host.peers.lock() else {return};
+            if peers.remove(&id).is_none() {return;} // already kicked
+            if let Ok(mut rules)=host.rules.lock(){rules.forget(id);}
+        }
+        if !host.running.load(Ordering::Acquire) || host.transferring.load(Ordering::Acquire) {return;}
+        host.publish_rules();
+        host.announce_members();
+    }
+}
+
 fn host_peer(mut stream: TcpStream, host: Arc<HostShared>, remote:Option<String>) -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_millis(300)))?;
@@ -633,13 +651,11 @@ fn host_peer(mut stream: TcpStream, host: Arc<HostShared>, remote:Option<String>
         let member=previous.unwrap_or(Participant{id,name,level:level.min(1000),color,can_draw,can_reorder:true,avatar:String::new()});
         peers.insert(id,(out_tx,member,Route{assist,target,visitor,alias,probe:quality.then(quality::Probe::default)}));
     }
+    let _seat=PeerSeat(&host,id);
     host.announce_members();
     if assist {
         let hello=out_rx.recv().map_err(|_|io::Error::other("No initial snapshot"))?;
-        if let Err(e)=mesh::send_welcome(&host,&mut stream,&hello){
-            if let Ok(mut peers)=host.peers.lock(){peers.remove(&id);}
-            host.announce_members();return Err(e);
-        }
+        mesh::send_welcome(&host,&mut stream,&hello)?;
     }
     // Start measuring after snapshot delivery so payload time cannot
     // make a good peer look slow during the first backup election.
@@ -799,9 +815,6 @@ fn host_peer(mut stream: TcpStream, host: Arc<HostShared>, remote:Option<String>
             _ => {}
         }
     }
-    if let Ok(mut peers) = host.peers.lock() { peers.remove(&id); }
-    if let Ok(mut rules)=host.rules.lock(){rules.forget(id);}
-    host.announce_members();
     Ok(())
 }
 
@@ -1429,7 +1442,8 @@ impl OnlineSession {
             transfer.seats.insert(return_token.clone(),former);
         }
         for (&id,(_,member,route)) in peers.iter(){
-            if route.visitor || id==successor_id {continue;}
+            if route.visitor {transfer.rules.forget(id);continue;}
+            if id==successor_id {continue;}
             let mut bytes=[0u8;16];
             getrandom::getrandom(&mut bytes).map_err(|_|"Cannot issue reconnect seat")?;
             transfer.seats.insert(format!("{:032x}",u128::from_le_bytes(bytes)),member.clone());

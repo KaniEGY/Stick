@@ -448,7 +448,17 @@ pub fn preview(
     entries.push_front(entry);
     let mut sum = entries.iter().map(|e| e.coat.tiles.len()).sum::<usize>();
     while entries.len() > 160 || sum > CACHE_TILES {
-        sum -= entries.pop_back().unwrap().coat.tiles.len();
+        let old = entries.pop_back().unwrap();
+        sum -= old.coat.tiles.len();
+        // The cache may fill up within one pass. The renderer still needs
+        // evicted tiles that already contributed a mesh to this frame.
+        if old.painted == frame {
+            for tile in old.coat.tiles.values() {
+                if let Some(texture) = &tile.texture {
+                    crate::menu_motion::pin(p.ctx(), texture);
+                }
+            }
+        }
     }
     true
 }
@@ -503,6 +513,27 @@ mod tests {
         s.brush_preset = Brush::GPenInk;
         s
     }
+    #[test]
+    fn dense_ink_keeps_every_drawn_tile_alive_until_submission() {
+        let ctx = egui::Context::default();
+        crate::menu_motion::install(&ctx);
+        let out = ctx.run(Default::default(), |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            for i in 0..180 {
+                let mut s = pen();
+                s.points[0].x += i as f32 * 0.125;
+                assert!(preview(&p, &s, 1., &|at| at, [20, 30, 50, 88], false));
+            }
+        });
+        assert!(out.shapes.len() >= 180);
+        let drawn: std::collections::HashSet<_> = out.shapes.iter()
+            .map(|item| item.shape.texture_id()).collect();
+        assert!(drawn.len() >= 180);
+        assert!(out.textures_delta.free.iter().all(|id| !drawn.contains(id)));
+        let after = ctx.run(Default::default(), |_| {});
+        assert!(after.textures_delta.free.iter().any(|id| drawn.contains(id)));
+    }
+
     #[test]
     fn only_a_new_stroke_darkens_a_crossing() {
         for brush in [

@@ -2191,6 +2191,7 @@ struct StickApp {
     pen_input: pen_input::Input,
     stylus_tracker: TouchPressureTracker,
     texture_cache: HashMap<String, egui::TextureHandle>,
+    media_retry: HashMap<String, std::time::Instant>,
     thumbnails: media_preview::Cache,
     layer_preview_cache: HashMap<usize, LayerPreviewCacheEntry>,
     status_message: String,
@@ -2451,6 +2452,7 @@ impl StickApp {
             pen_input: Default::default(),
             stylus_tracker: TouchPressureTracker::default(),
             texture_cache: HashMap::new(),
+            media_retry: HashMap::new(),
             thumbnails: Default::default(),
             layer_preview_cache: HashMap::new(),
             status_message: "Stick Studio Ready".to_string(),
@@ -4815,14 +4817,19 @@ impl StickApp {
     fn set_image_layer_end(layer: &mut Layer, end: usize, timeline_length: usize) -> bool {
         const END_MARKER:&str="__stick_image_end__";
         let Some((start,current_end))=Self::image_layer_range(layer,timeline_length) else{return false};
+        if layer.locked || layer.is_guide || !Self::media_layer_is_import_only(layer)
+            || end > timeline_ops::MAX_TIMELINE_FRAMES {return false;}
         let end=end.max(start);
         let marker_frame=end.saturating_add(1);
         let already_explicit=layer.keyframes.get(&marker_frame)
             .is_some_and(|data|data.label==END_MARKER);
         if end==current_end && already_explicit {return false;}
+        if layer.keyframes.iter().any(|(&i,f)| {
+            if f.label==END_MARKER { !f.media_items.is_empty() }
+            else { i>=marker_frame }
+        }) {return false;}
         layer.keyframes.retain(|_,data|data.label!=END_MARKER);
-        let mut blank=FrameData::default();
-        blank.label=END_MARKER.to_string();
+        let blank=FrameData{label:END_MARKER.to_string(),..Default::default()};
         layer.exposure_end=end;
         if marker_frame<=timeline_ops::MAX_TIMELINE_FRAMES {layer.keyframes.insert(marker_frame,blank);}
         true
@@ -4831,7 +4838,8 @@ impl StickApp {
     fn set_image_layer_start(layer:&mut Layer,new_start:usize,timeline_length:usize)->bool {
         let Some((start,end))=Self::image_layer_range(layer,timeline_length) else{return false};
         let next=new_start.clamp(1,end.max(1));
-        if next==start{return false;}
+        if next==start || layer.locked || layer.is_guide || !Self::media_layer_is_import_only(layer)
+            || layer.keyframes.contains_key(&next) {return false;}
         let Some(source_key)=layer.keyframes.iter()
             .filter(|(_,data)|data.media_items.iter().any(|m|m.media_type==MediaType::Image))
             .map(|(&frame,_)|frame).min() else{return false};
@@ -4844,32 +4852,44 @@ impl StickApp {
         layer:&mut Layer,requested_start:usize,timeline_length:usize,max_frames:usize,
     )->Option<usize> {
         let (start,end)=Self::image_layer_range(layer,timeline_length)?;
-        let duration=end.saturating_sub(start);
-        if duration>=max_frames||max_frames==0{return None;}
-        let next_start=requested_start.clamp(1,max_frames-duration);
-        if next_start==start{return Some(end);}
-        let delta=next_start as i64-start as i64;
-        let moved:std::collections::BTreeMap<usize,FrameData>=std::mem::take(&mut layer.keyframes)
-            .into_iter()
-            .map(|(frame,data)|(((frame as i64)+delta).max(1) as usize,data))
-            .collect();
-        layer.keyframes=moved;
-        layer.exposure_end=next_start+duration;
-        Some(next_start+duration)
+        Self::shift_clip(layer,start,end,requested_start,max_frames)
     }
 
     fn move_video_layer(layer: &mut Layer, requested_start: usize, max_frames: usize) -> bool {
         let Some((start,end))=Self::video_layer_range(layer) else{return false};
-        let duration=end.saturating_sub(start);
-        if duration>=max_frames || max_frames==0{return false;}
-        let next_start=requested_start.clamp(1,max_frames-duration);
-        if next_start==start{return false;}
-        let delta=next_start as i64-start as i64;
-        let moved:std::collections::BTreeMap<usize,FrameData>=std::mem::take(&mut layer.keyframes).into_iter()
-            .map(|(frame,data)|(((frame as i64)+delta).max(1) as usize,data)).collect();
-        layer.keyframes=moved;
-        layer.exposure_end=next_start+duration;
-        true
+        Self::shift_clip(layer,start,end,requested_start,max_frames).is_some()
+    }
+
+    // Validate both maps before moving anything. Keys outside the clip stay put,
+    // including an empty prefix inserted when opening an older project.
+    fn shift_clip(layer:&mut Layer,start:usize,end:usize,requested:usize,limit:usize)->Option<usize> {
+        let duration=end.checked_sub(start)?;
+        if start==0 || duration>=limit || layer.locked || layer.is_guide || layer.is_pose_rig
+            || !Self::media_layer_is_import_only(layer) {return None;}
+        let next=requested.clamp(1,limit-duration);
+        if next==start {return None;}
+        let last=next+duration;
+        let source=start..=end;
+        let marker=end.checked_add(1).filter(|id|layer.keyframes.get(id)
+            .is_some_and(|f|f.label=="__stick_image_end__" && f.media_items.is_empty()));
+        let dest=next..=last+usize::from(marker.is_some() && last<limit);
+        if layer.keyframes.iter().any(|(&i,f)|!source.contains(&i) && Some(i)!=marker
+            && (!f.media_items.is_empty() || (dest.contains(&i) && *f!=FrameData::default())))
+            || layer.annotations.range(next..=last).any(|(&i,_)|!source.contains(&i)) {
+            return None;
+        }
+        let sentinel=marker.and_then(|i|layer.keyframes.remove(&i));
+        layer.keyframes=std::mem::take(&mut layer.keyframes).into_iter().filter_map(|(i,f)| {
+            if source.contains(&i) {Some((next+(i-start),f))}
+            else if dest.contains(&i) {None}
+            else {Some((i,f))}
+        }).collect();
+        if let Some(blank)=sentinel.filter(|_|last<limit) {layer.keyframes.insert(last+1,blank);}
+        layer.annotations=std::mem::take(&mut layer.annotations).into_iter().map(|(i,m)| {
+            (if source.contains(&i) {next+(i-start)} else {i},m)
+        }).collect();
+        layer.exposure_end=last;
+        Some(last)
     }
 
     fn delete_audio_track(&mut self, index: usize) -> bool {
@@ -4904,7 +4924,8 @@ impl StickApp {
     }
 
     fn delete_media_item_or_layer(&mut self, layer_index: usize, media_index: usize) -> bool {
-        if layer_index>=self.project.layers.len(){return false;}
+        if !self.owns(layer_index) || self.project.layers.get(layer_index)
+            .is_none_or(|l|l.locked || l.is_guide || l.is_pose_rig) {return false;}
         self.save_undo_state();
         if Self::media_layer_is_import_only(&self.project.layers[layer_index])
             && self.project.layers.len()>1 {
@@ -4928,17 +4949,23 @@ impl StickApp {
     }
 
     fn duplicate_media_item_or_layer(&mut self, layer_index: usize, media_index: usize) -> bool {
-        if layer_index>=self.project.layers.len(){return false;}
+        if !self.owns(layer_index) || self.project.layers.get(layer_index)
+            .is_none_or(|l|l.locked || l.is_guide || l.is_pose_rig) {return false;}
+        let separate=Self::media_layer_is_import_only(&self.project.layers[layer_index]);
+        if separate && !self.allow_new_layer() {return false;}
         self.save_undo_state();
-        if Self::media_layer_is_import_only(&self.project.layers[layer_index]) {
+        if separate {
             let mut copy=self.project.layers[layer_index].clone();
             copy.room_key=0;
             copy.name=format!("{} Copy",copy.name);
             copy.locked=false;
             copy.xp_first_paint_rewarded=false;
             self.advanced_selected_cels.clear();
-            self.project.layers.insert(layer_index,copy);
-            self.active_layer_idx=layer_index;
+            let index=if self.online_session.as_ref().is_some_and(|s|!s.can_reorder()) {
+                self.project.layers.len()
+            } else {layer_index};
+            self.project.layers.insert(index,copy);
+            self.active_layer_idx=index;
             self.selected_media_idx=Some(media_index);
         } else {
             self.ensure_editable_keyframe();
@@ -5159,6 +5186,7 @@ impl StickApp {
         self.layer_settings_window = None;
         self.layer_effect_window = None;
         self.texture_cache.clear();
+        self.media_retry.clear();
         self.thumbnails=Default::default();
         self.layer_preview_cache.clear();
         self.current_project_path = None;
@@ -5227,13 +5255,19 @@ impl StickApp {
             }
     }
 
-    fn import_image_dialog(&mut self) {
+    fn import_image_dialog(&mut self,ctx:&egui::Context) {
         if let Some(path) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"]).pick_file() {
             if !self.allow_new_layer(){return;}
             let img_name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
             let mut kf = std::collections::BTreeMap::new();
             let mut fd = FrameData::default();
-            let (ow, oh) = image::image_dimensions(&path).unwrap_or((400,300));
+            let Some(img)=media_preview::read_media(&path) else {
+                self.project_notice_title=tr(self.config.lang,"Image import failed","تعذر استيراد الصورة");
+                self.project_notice_body=tr(self.config.lang,"Cannot decode this image. Check the file or try a smaller copy.","الصورة مش مقروءة. راجع الملف أو جرّب نسخة أصغر.");
+                self.show_project_notice=true;
+                return;
+            };
+            let (ow,oh)=(img.width(),img.height());
             let ratio = (self.project.width as f32 * 0.8 / ow.max(1) as f32)
                 .min(self.project.height as f32 * 0.8 / oh.max(1) as f32).min(1.0);
             let (width,height) = (ow as f32 * ratio, oh as f32 * ratio);
@@ -5244,6 +5278,7 @@ impl StickApp {
                 width, height, rotation_deg: 0.0, flip_h: false, flip_v: false });
             kf.insert(self.current_frame, fd);
             self.insert_media_track(format!("Img_{}",img_name),kf);
+            self.cache_media(ctx,path.to_string_lossy().into_owned(),img,false);
         }
     }
 
@@ -5526,6 +5561,29 @@ impl StickApp {
 
     }
 
+    fn cache_media(&mut self,ctx:&egui::Context,key:String,img:image::DynamicImage,monochrome:bool) {
+        self.media_retry.remove(&key);
+        let reduced=if img.width()>2048||img.height()>2048 {
+            img.thumbnail(2048,2048)
+        } else {img};
+        let mut rgba=reduced.into_rgba8();
+        if monochrome {
+            for pixel in rgba.pixels_mut() {
+                let gray=(pixel.0[0] as f32*0.2126
+                    +pixel.0[1] as f32*0.7152
+                    +pixel.0[2] as f32*0.0722)
+                    .round().clamp(0.0,255.0) as u8;
+                pixel.0[0]=gray;
+                pixel.0[1]=gray;
+                pixel.0[2]=gray;
+            }
+        }
+        let ci=egui::ColorImage::from_rgba_unmultiplied(
+            [rgba.width() as usize,rgba.height() as usize],rgba.as_raw());
+        self.texture_cache.insert(key.clone(),
+            ctx.load_texture(&key,ci,egui::TextureOptions::LINEAR));
+    }
+
     fn preload_frame_textures(&mut self, ctx: &egui::Context) {
         // Retain only textures needed on the current frame. Monochrome media
         // gets a separate cached grayscale texture so the live canvas matches
@@ -5535,6 +5593,7 @@ impl StickApp {
             if !layer.visible {continue;}
             let Some(fd)=Self::get_effective_frame_data(layer,self.current_frame) else {continue};
             for media in &fd.media_items {
+                if media.path.is_empty() {continue;}
                 if layer.effect==LayerEffectPreset::Monochrome {
                     let key=format!("{}#stick_monochrome",media.path);
                     wanted.insert(key,(media.path.clone(),true));
@@ -5544,28 +5603,16 @@ impl StickApp {
             }
         }
         self.texture_cache.retain(|key,_|wanted.contains_key(key));
+        self.media_retry.retain(|key,_|wanted.contains_key(key));
         for (key,(path,monochrome)) in wanted {
-            if self.texture_cache.contains_key(&key) {continue;}
-            if let Ok(img)=image::open(&path) {
-                let reduced=if img.width()>2048||img.height()>2048 {
-                    img.thumbnail(2048,2048)
-                } else {img};
-                let mut rgba=reduced.to_rgba8();
-                if monochrome {
-                    for pixel in rgba.pixels_mut() {
-                        let gray=(pixel.0[0] as f32*0.2126
-                            +pixel.0[1] as f32*0.7152
-                            +pixel.0[2] as f32*0.0722)
-                            .round().clamp(0.0,255.0) as u8;
-                        pixel.0[0]=gray;
-                        pixel.0[1]=gray;
-                        pixel.0[2]=gray;
-                    }
-                }
-                let ci=egui::ColorImage::from_rgba_unmultiplied(
-                    [rgba.width() as usize,rgba.height() as usize],rgba.as_raw());
-                self.texture_cache.insert(key.clone(),
-                    ctx.load_texture(&key,ci,egui::TextureOptions::LINEAR));
+            if self.texture_cache.contains_key(&key)
+                || self.media_retry.get(&key).is_some_and(|at|*at>std::time::Instant::now()) {continue;}
+            if let Some(img)=media_preview::read_media(std::path::Path::new(&path)) {
+                self.cache_media(ctx,key,img,monochrome);
+            } else {
+                let delay=std::time::Duration::from_secs(3);
+                self.media_retry.insert(key,std::time::Instant::now()+delay);
+                ctx.request_repaint_after(delay);
             }
         }
     }
@@ -6047,14 +6094,13 @@ impl StickApp {
                             if ui.add(egui::DragValue::new(&mut next_end)
                                 .range(start..=timeline_ops::MAX_TIMELINE_FRAMES)
                                 .prefix(format!("{}: ",tr(lang,"Visible through frame","تظهر لحد فريم"))))
-                                .changed() {
+                                .changed() && !self.is_active_layer_locked() {
                                 self.save_undo_state();
-                                self.timeline_length=self.timeline_length.max(next_end);
-                                self.project.total_frames=self.timeline_length;
-                                if let Some(layer)=self.project.layers.get_mut(self.active_layer_idx) {
-                                    let _=Self::set_image_layer_end(layer,next_end,self.timeline_length);
-                                }
-                                self.has_unsaved_changes=true;
+                                if Self::set_image_layer_end(&mut self.project.layers[self.active_layer_idx],next_end,self.timeline_length) {
+                                    self.timeline_length=self.timeline_length.max(next_end);
+                                    self.project.total_frames=self.timeline_length;
+                                    self.has_unsaved_changes=true;
+                                } else {self.undo_stack.pop();}
                             }
                         }
                     } else if let Some((start,end))=self.project.layers.get(self.active_layer_idx)
@@ -6064,15 +6110,15 @@ impl StickApp {
                         ui.label(format!("{}: {} → {}",tr(lang,"Video range","مدة الفيديو"),start,end));
                         if ui.add(egui::DragValue::new(&mut next_start)
                             .range(1..=timeline_ops::MAX_TIMELINE_FRAMES)
-                            .prefix(format!("{}: ",tr(lang,"Start frame","بداية الفيديو")))).changed() {
+                            .prefix(format!("{}: ",tr(lang,"Start frame","بداية الفيديو")))).changed() && !self.is_active_layer_locked() {
                             self.save_undo_state();
                             if let Some(layer)=self.project.layers.get_mut(self.active_layer_idx) {
                                 if Self::move_video_layer(layer,next_start,timeline_ops::MAX_TIMELINE_FRAMES) {
-                                    if let Some((_,new_end))=Self::video_layer_range(layer) {
+                                    if let Some((actual,new_end))=Self::video_layer_range(layer) {
+                                        self.current_frame=actual;
                                         self.timeline_length=self.timeline_length.max(new_end);
                                         self.project.total_frames=self.timeline_length;
                                     }
-                                    self.current_frame=next_start;
                                     self.has_unsaved_changes=true;
                                 } else {self.undo_stack.pop();}
                             }
@@ -8218,7 +8264,7 @@ impl eframe::App for StickApp {
                             self.paint.show_reference=true;ui.close_menu();
                         }
                         ui.menu_button(tr(lang,"Import","استيراد"),|ui|{
-                            if ui.button(tr(lang,"Image...","صورة...")).clicked(){self.import_image_dialog();ui.close_menu();}
+                            if ui.button(tr(lang,"Image...","صورة...")).clicked(){self.import_image_dialog(ctx);ui.close_menu();}
                             if ui.button("SVG...").clicked(){self.import_svg_dialog();ui.close_menu();}
                             if ui.button(tr(lang,"Adobe Animate...","Animate...")).clicked(){self.import_animate_dialog();ui.close_menu();}
                             if self.workspace_mode==WorkspaceMode::AnimationStudio {
@@ -9834,6 +9880,7 @@ impl eframe::App for StickApp {
                     let bands=timeline_view::media(&self.project.layers,self.timeline_length);
                     for (image_layer,image_start,image_end) in bands.images {
                         let layer=&self.project.layers[image_layer];
+                        let editable=self.owns(image_layer);
                         ui.horizontal(|ui| {
                             studio_ui::track_label(ui,egui::vec2(label_w,row_h),|ui| {
                                 let active=self.active_layer_idx==image_layer
@@ -9879,7 +9926,7 @@ impl eframe::App for StickApp {
                                 ui.painter().text(clip.center(),egui::Align2::CENTER_CENTER,
                                     format!("{}–{}",image_start,image_end),
                                     egui::FontId::monospace(10.0),egui::Color32::WHITE);
-                                if !layer.locked && pointer_pressed
+                                if editable && !layer.locked && pointer_pressed
                                     && ui.rect_contains_pointer(clip) {
                                     if let Some(p)=pointer_pos {
                                         let mode=if p.x<=clip.left()+12.0 {1}
@@ -9940,6 +9987,7 @@ impl eframe::App for StickApp {
                     // frames remain stored in the existing video layer for compatibility.
                     for (video_layer,video_start,video_end) in bands.videos {
                         let layer=&self.project.layers[video_layer];
+                        let editable=self.owns(video_layer);
                         ui.horizontal(|ui| {
                             studio_ui::track_label(ui,egui::vec2(label_w,row_h),|ui| {
                                 let active=self.active_layer_idx==video_layer
@@ -9986,7 +10034,7 @@ impl eframe::App for StickApp {
                                     egui::Align2::LEFT_CENTER,
                                     format!("{}–{}",video_start,video_end),
                                     egui::FontId::monospace(10.0),egui::Color32::WHITE);
-                                if !layer.locked && pointer_pressed
+                                if editable && !layer.locked && pointer_pressed
                                     && ui.rect_contains_pointer(clip) {
                                     self.video_drag_origin=Some((video_layer,video_start));
                                     self.video_drag_pointer_x=pointer_pos.map(|p|p.x);
@@ -10152,43 +10200,43 @@ impl eframe::App for StickApp {
             // The grip and the height slider both modify the same persisted value.
         }
         if image_drag_started {self.save_undo_state();}
-        if let Some((layer_index,start))=image_move_request {
+        if let Some((layer_index,start))=image_move_request.filter(|(idx,_)|self.owns(*idx)) {
             if let Some(layer)=self.project.layers.get_mut(layer_index) {
                 if let Some(new_end)=Self::move_image_layer(
                     layer,start,self.timeline_length,timeline_ops::MAX_TIMELINE_FRAMES) {
                     self.timeline_length=self.timeline_length.max(new_end);
                     self.project.total_frames=self.timeline_length;
-                    self.current_frame=start;
+                    self.current_frame=Self::image_layer_range(layer,self.timeline_length).map_or(start,|r|r.0);
                     self.has_unsaved_changes=true;
                 }
             }
         }
-        if let Some((layer_index,start,end))=image_trim_request {
-            self.timeline_length=self.timeline_length.max(end);
-            self.project.total_frames=self.timeline_length;
+        if let Some((layer_index,start,end))=image_trim_request.filter(|(idx,_,_)|self.owns(*idx)) {
             if let Some(layer)=self.project.layers.get_mut(layer_index) {
                 let changed_start=Self::set_image_layer_start(layer,start,self.timeline_length);
                 let changed_end=Self::set_image_layer_end(layer,end,self.timeline_length);
                 if changed_start||changed_end {
-                    self.current_frame=start;
+                    self.timeline_length=self.timeline_length.max(layer.end_frame());
+                    self.project.total_frames=self.timeline_length;
+                    self.current_frame=Self::image_layer_range(layer,self.timeline_length).map_or(start,|r|r.0);
                     self.has_unsaved_changes=true;
                 }
             }
         }
         if video_drag_started {self.save_undo_state();}
-        if let Some((layer_index,start))=video_move_request {
+        if let Some((layer_index,start))=video_move_request.filter(|(idx,_)|self.owns(*idx)) {
             if let Some(layer)=self.project.layers.get_mut(layer_index) {
                 if Self::move_video_layer(layer,start,timeline_ops::MAX_TIMELINE_FRAMES) {
-                    if let Some((_,end))=Self::video_layer_range(layer) {
+                    if let Some((actual,end))=Self::video_layer_range(layer) {
+                        self.current_frame=actual;
                         self.timeline_length=self.timeline_length.max(end);
                         self.project.total_frames=self.timeline_length;
                     }
-                    self.current_frame=start;
                     self.has_unsaved_changes=true;
                 }
             }
         }
-        if let Some((layer_index,duplicate))=video_clip_action {
+        if let Some((layer_index,duplicate))=video_clip_action.filter(|(idx,_)|self.owns(*idx)) {
             if duplicate {
                 let _=self.duplicate_media_item_or_layer(layer_index,0);
             } else {
@@ -11784,6 +11832,7 @@ impl eframe::App for StickApp {
                         ) {
                             used_layer_previews.push(layer_index);
                             group_preview = true;
+                            menu_motion::pin(ctx,&texture);
                             let mut mesh = egui::Mesh::with_texture(texture.id());
                             let tint = egui::Color32::from_white_alpha((l_op * 255.0).round() as u8);
                             for (x,y,u,v) in [(0.0,0.0,0.0,0.0), (stage_w,0.0,1.0,0.0),
@@ -11812,6 +11861,7 @@ impl eframe::App for StickApp {
                         } else {m.path.clone()};
                         if !group_preview {
                         if let Some(tex) = self.texture_cache.get(&texture_key) {
+                            menu_motion::pin(ctx,tex);
                             let mut mesh = egui::Mesh::with_texture(tex.id());
                             let effect_white=layer.effect.apply_rgba([255,255,255,255]);
                             let tint=egui::Color32::from_rgba_unmultiplied(
@@ -11943,6 +11993,7 @@ impl eframe::App for StickApp {
             }
 
             if let Some(tex)=self.pixel_selection_preview.as_ref() {
+                menu_motion::pin(ctx,tex);
                 let mut mesh=egui::Mesh::with_texture(tex.id());
                 for (x,y,u,v) in [(0.,0.,0.,0.),(stage_w,0.,1.,0.),
                     (stage_w,stage_h,1.,1.),(0.,stage_h,0.,1.)] {
@@ -12707,6 +12758,52 @@ mod tool_discovery_tests {
         assert_eq!(app.project,prior);
         app.undo();
         assert_eq!(app.project,old);
+    }
+
+    #[test]
+    fn media_cache_recovers_and_locked_tracks_reject_changes() {
+        let ctx=egui::Context::default();
+        let mut app=StickApp::new(&ctx);
+        app.config.sound_effects_enabled=false;
+        let path=std::env::temp_dir().join(format!("stick-retry-{}.png",std::process::id()));
+        std::fs::write(&path,b"corrupt").unwrap();
+        let fd:FrameData=serde_json::from_value(serde_json::json!({"media_items":[{"path":path}]})).unwrap();
+        app.insert_media_track("still".into(),[(1,fd)].into());
+        app.project.layers[0].locked=true;
+        let before=app.project.clone();
+        assert!(!app.duplicate_media_item_or_layer(0,0));
+        assert!(!app.delete_media_item_or_layer(0,0));
+        assert_eq!(before,app.project);
+        let key=path.to_string_lossy().into_owned();
+        app.preload_frame_textures(&ctx);
+        assert!(app.media_retry.contains_key(&key));
+        image::RgbaImage::new(10,10).save(&path).unwrap();
+        app.media_retry.insert(key.clone(),std::time::Instant::now());
+        app.preload_frame_textures(&ctx);
+        assert_eq!(app.texture_cache[&key].size(),[10,10]);
+        assert!(app.media_retry.is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn media_shift_moves_marks_and_respects_last_frame() {
+        let mut layer=AniProject::default().layers.remove(0);
+        let mut clip=FrameData::default();
+        clip.media_items.push(MediaItem{
+            path:"still.png".into(),media_type:MediaType::Image,x:0.,y:0.,
+            width:100.,height:100.,rotation_deg:0.,flip_h:false,flip_v:false});
+        layer.keyframes=[(3,clip)].into();
+        layer.annotations.insert(4,crate::frame_tags::Palette::default().motion_mark(true));
+        assert!(StickApp::set_image_layer_end(&mut layer,6,10));
+        assert_eq!(StickApp::move_image_layer(&mut layer,10,10,10),Some(10));
+        assert_eq!(layer.annotations.keys().copied().collect::<Vec<_>>(),vec![8]);
+        assert_eq!(layer.keyframes.keys().copied().collect::<Vec<_>>(),vec![7]);
+        layer.annotations.insert(2,crate::frame_tags::Palette::default().motion_mark(false));
+        assert_eq!(StickApp::move_image_layer(&mut layer,1,10,10),None);
+        layer.locked=true;
+        assert_eq!(StickApp::move_image_layer(&mut layer,3,10,10),None);
+        assert!(!StickApp::set_image_layer_end(&mut layer,8,10));
+        assert!(layer.keyframes.contains_key(&7));
     }
 
     #[test]

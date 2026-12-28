@@ -87,8 +87,10 @@ pub(crate) fn insert(
     // Move labels with poses, including labels on held exposures.
     for (idx, slots) in reserved {
         let l = &mut draft.layers[idx];
-        l.exposure_end = l.end_frame().max(*slots.last().unwrap());
         let first = *slots.first().unwrap();
+        // A distant drop must not re-expose the last drawing across the gap.
+        l.start_cell(first);
+        l.exposure_end = l.end_frame().max(*slots.last().unwrap());
         let occupied = l
             .keyframes
             .range(first..)
@@ -140,6 +142,17 @@ mod tests {
     use crate::advanced_timeline::materialize_selected_exposures;
     fn c(frame: usize) -> Cell {
         Cell { layer: 0, frame }
+    }
+    #[test]
+    fn distant_copy_leaves_the_previous_exposure_alone() {
+        let mut p = AniProject::default();
+        let layer = &mut p.layers[0];
+        layer.exposure_end = 1;
+        layer.keyframes.entry(1).or_default().media_items.push(serde_json::from_str("{}").unwrap());
+        insert(&mut p, &[c(1)], 9, 0, RelocateMode::Copy).unwrap();
+        let layer = &p.layers[0];
+        assert!(layer.exposure_at(8).unwrap().1.media_items.is_empty());
+        assert_eq!(layer.keyframes[&9].media_items.len(), 1);
     }
     #[test]
     fn packed_drop_pushes_existing_poses_and_preserves_marks() {

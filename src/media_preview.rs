@@ -15,6 +15,30 @@ pub(crate) struct Cache {
     tick: u64,
 }
 
+// Canvas and export use the same decoder and limits. Inspect the dimensions
+// before allocating pixels, even when a file is replaced after import.
+pub(crate) fn read_media(path: &std::path::Path) -> Option<image::DynamicImage> {
+    use image::ImageDecoder;
+    std::panic::catch_unwind(|| {
+        if path.as_os_str().is_empty() || !path.is_file() {
+            return None;
+        }
+        let mut reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(32768);
+        limits.max_image_height = Some(32768);
+        limits.max_alloc = Some(256 * 1024 * 1024);
+        reader.limits(limits);
+        let decoder = reader.into_decoder().ok()?;
+        let (w, h) = decoder.dimensions();
+        if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 64 * 1024 * 1024
+            || decoder.total_bytes() > 256 * 1024 * 1024 {
+            return None;
+        }
+        image::DynamicImage::from_decoder(decoder).ok()
+    }).ok().flatten()
+}
+
 fn decode(path: &str) -> Option<ColorImage> {
     if path.starts_with("//") || path.starts_with(r"\\") || path.len() > 4096 {
         return None;
@@ -121,6 +145,7 @@ impl Cache {
         let tex = loaded.or_else(|| if local { self.get(p.ctx(), path) } else { None });
         let center = body.center();
         if let Some(tex) = tex {
+            crate::menu_motion::pin(p.ctx(), tex);
             let size = tex.size_vec2();
             let scale = (body.width() / size.x).min(body.height() / size.y);
             p.image(
@@ -155,6 +180,24 @@ impl Cache {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn thumbnail_survives_cache_eviction_until_paint() {
+        use super::*;
+        let ctx = Context::default();
+        crate::menu_motion::install(&ctx);
+        let mut cache = Cache::default();
+        let mut tex = Some(ctx.load_texture("clip", ColorImage::new([8, 8], Color32::RED), TextureOptions::LINEAR));
+        let id = tex.as_ref().unwrap().id();
+        let out = ctx.run(Default::default(), |ctx| {
+            cache.draw(&ctx.layer_painter(egui::LayerId::background()),
+                Rect::from_min_size(pos2(10., 10.), vec2(50., 50.)), "clip", true, tex.as_ref(), false);
+            tex.take();
+        });
+        assert!(!out.shapes.is_empty());
+        assert!(!out.textures_delta.free.contains(&id));
+        assert!((0..4).any(|_| ctx.run(Default::default(), |_| {}).textures_delta.free.contains(&id)));
+    }
+
     #[test]
     fn small_preview_preserves_aspect_and_pixels() {
         let f = std::env::temp_dir().join(format!("stick-test-thumb-{}.png", std::process::id()));

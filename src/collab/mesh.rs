@@ -513,9 +513,6 @@ impl HostShared {
     }
     pub(super) fn announce_network(&self, p: &Members) {
         let nodes = members(p);
-        if nodes.is_empty() {
-            return;
-        }
         let backup = if self.succession.load(Ordering::Acquire)
             && nodes.len() >= 2
             && nodes.len() == p.len()
