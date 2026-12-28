@@ -117,6 +117,43 @@ fn assisted_join_streams_verified_pieces_and_ink_with_voice_and_revoke() -> Resu
     assert_eq!(b.backup_id(), None);
     Ok(())
 }
+// Loopback RTT depends on CI scheduler load. Supply exact clock readings
+// when the test needs a particular peer to take over. Messages, membership
+// changes, seat redemption and document delivery still use live endpoints.
+fn set_latencies(host: &OnlineSession, readings: &[(u64, u64)]) {
+    let h = host.host.as_ref().unwrap();
+    let mut p = h.peers.lock().unwrap();
+    let now = Instant::now();
+    for &(who, ms) in readings {
+        let q = p.get_mut(&who).unwrap().2.probe.as_mut().unwrap();
+        let seq = q.begin(now - Duration::from_millis(ms));
+        q.record(seq, now);
+    }
+    h.reconsider_backup(&p);
+}
+
+#[test]
+fn backup_is_reselected_at_151_ms_and_suspended_when_all_are_slow() -> Result<(), String> {
+    let _lock = TRANSPORT.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = Reset;
+    let (host, target, doc) = room()?;
+    host.backup_enabled(true);
+    let a = join(&target, "First", &doc)?;
+    let b = join(&target, "Second", &doc)?;
+    let (first, second) = (a.member_id(), b.member_id());
+    until(|| host.ping_ms(first).is_some() && host.ping_ms(second).is_some());
+    set_latencies(&host, &[(first, 30), (second, 150)]);
+    until(|| a.backup_id() == Some(first) && b.backup_id() == Some(first));
+    set_latencies(&host, &[(first, 151), (second, 150)]);
+    until(|| a.backup_id() == Some(second) && b.backup_id() == Some(second));
+    set_latencies(&host, &[(first, 151), (second, 181)]);
+    until(|| a.backup_id().is_none() && b.backup_id().is_none());
+    set_latencies(&host, &[(first, 90), (second, 180)]);
+    until(|| a.backup_id() == Some(first) && b.backup_id() == Some(first));
+    host.end_session()?;
+    Ok(())
+}
+
 #[test]
 fn assisted_host_loss_needs_unanimous_guests_and_retains_seats() -> Result<(), String> {
     let _lock = TRANSPORT.lock().unwrap_or_else(|e| e.into_inner());
@@ -125,6 +162,7 @@ fn assisted_host_loss_needs_unanimous_guests_and_retains_seats() -> Result<(), S
     host.backup_enabled(true);
     let a = join(&target, "First", &doc)?;
     let b = join(&target, "Second", &doc)?;
+    set_latencies(&host, &[(a.member_id(), 15), (b.member_id(), 85)]);
     until(|| {
         a.backup_id() == Some(a.member_id())
             && b.backup_id() == a.backup_id()
@@ -208,6 +246,7 @@ fn graceful_handoff_reuses_peer_endpoint_and_preserves_room_mute() -> Result<(),
     let b = join(&target, "Second", &doc)?;
     let id = b.member_id();
     until(|| a.peer_ping(id).is_some() && b.peer_ping(a.member_id()).is_some());
+    set_latencies(&host, &[(a.member_id(), 150), (id, 151)]);
     host.moderate(id, control::Action::Mute(true))?;
     wait(
         &a,
@@ -254,4 +293,90 @@ fn explicit_offline_with_an_active_backup_closes_the_room_for_everyone() -> Resu
         }
     }
     Ok(())
+}
+
+#[test]
+fn delegated_takeover_returns_host_as_guest_and_keeps_chat_policy() -> Result<(), String> {
+    use control::Action;
+    let _lock = TRANSPORT.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = Reset;
+    let (host, target, doc) = room()?;
+    let mut a = join(&target, "Admin", &doc)?;
+    let b = join(&target, "B", &doc)?;
+    let id = a.member_id();
+    let other = b.member_id();
+    let h = host.host.as_ref().unwrap();
+    assert!(h.moderate(id, id, Action::TakeOver).is_err());
+    host.moderate(id, Action::Moderator(true))?;
+    assert!(h.moderate(id, id, Action::Delegate(true)).is_err());
+    assert!(h.moderate(id, id, Action::TakeOver).is_err());
+    host.moderate(id, Action::Delegate(true))?;
+    assert!(h.moderate(other, id, Action::TakeOver).is_err());
+    let OnlineEvent::Rules(r) = wait(
+        &a,
+        |e| matches!(e,OnlineEvent::Rules(r) if r.delegate==Some(id)),
+    )?
+    else {
+        unreachable!()
+    };
+    a.rules = r;
+    a.moderate(other, Action::Chat(false))?;
+    wait(
+        &host,
+        |e| matches!(e,OnlineEvent::Rules(r) if r.read_only_chat.contains(&other)),
+    )?;
+    // Simulate a client with a stale UI. The host still drops its text.
+    h.chat(other, "blocked".into());
+    h.chat(0, "sentinel".into());
+    let OnlineEvent::Chat(line) = wait(&host, |e| matches!(e, OnlineEvent::Chat(_)))? else {
+        unreachable!()
+    };
+    assert_eq!(line.text, "sentinel");
+    a.moderate(id, Action::TakeOver)?;
+    wait(
+        &host,
+        |e| matches!(e,OnlineEvent::TakeOver(who) if *who==id),
+    )?;
+    host.transfer_to_delegate(id)?;
+    let next = follow(a, true)?;
+    let mut prior = follow(host, false)?;
+    let mut second = follow(b, false)?;
+    assert_eq!(connected(&mut prior)?, doc);
+    assert_eq!(connected(&mut second)?, doc);
+    assert_eq!(prior.member_id(), id);
+    assert!(!prior.is_host && next.is_host);
+    assert!(next.rules.read_only_chat.contains(&other));
+    assert_eq!(next.rules.delegate, None);
+    assert!(!next.rules.moderators.contains(&id));
+    next.moderate(id, Action::Mute(true))?;
+    next.moderate(id, Action::Draw(false))?;
+    next.moderate(id, Action::Chat(false))?;
+    wait(
+        &prior,
+        |e| matches!(e,OnlineEvent::Rules(r) if r.muted.contains(&id) && r.read_only_chat.contains(&id)),
+    )?;
+    next.moderate(id, Action::Kick)?;
+    assert!(matches!(wait(&prior,|_|false), Err(e) if e.contains("Removed from the room")));
+    next.end_session()?;
+    Ok(())
+}
+
+#[test]
+fn swap_hosts_preserves_distinct_drawing_ownership() {
+    let mut p = AniProject::default();
+    p.layers = vec![p.layers[0].clone(); 3];
+    for (i, l) in p.layers.iter_mut().enumerate() {
+        l.room_key = ((i as u64 + 1) << 32) | 123;
+    }
+    let original = p.clone();
+    owned_layers::swap_host(&mut p, 2);
+    assert_eq!(
+        p.layers
+            .iter()
+            .map(|l| owned_layers::owner(l.room_key))
+            .collect::<Vec<_>>(),
+        [2, 1, 0]
+    );
+    owned_layers::swap_host(&mut p, 2);
+    assert_eq!(p, original);
 }

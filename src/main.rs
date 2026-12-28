@@ -101,7 +101,7 @@ mod drawing_power;
 mod drawing_assets;
 mod pose_guide;
 
-use arabic_reshaper::arabic_reshape;
+use arabic_reshaper::ArabicReshaper;
 use brushes::{draw_marker_live_preview, draw_stroke_cached, draw_stroke_pro};
 use stylus::TouchPressureTracker;
 use eframe::egui;
@@ -474,7 +474,12 @@ fn fix_ar(text: &str) -> String {
     // reorder_line intentionally leaves UAX#9 rule L4 (paired punctuation
     // mirroring) to the renderer, so apply the common mirrored pairs here.
     text.split('\n').map(|line| {
-        let reshaped = arabic_reshape(line);
+        // Parsing every shaping rule for every label dominated dragging
+        // Arabic windows. Reuse the rules; line state is local to reshape.
+        thread_local! {
+            static SHAPER: std::cell::RefCell<ArabicReshaper> = std::cell::RefCell::new(ArabicReshaper::new());
+        }
+        let reshaped = SHAPER.with(|shaper|shaper.borrow_mut().reshape(line));
         let bidi_info = BidiInfo::new(&reshaped, None);
         if let Some(para) = bidi_info.paragraphs.first() {
             let visual = bidi_info.reorder_line(para, para.range.clone()).into_owned();
@@ -488,7 +493,22 @@ fn fix_ar(text: &str) -> String {
 fn tr(lang: AppLang, en: &str, ar: &str) -> String {
     match lang {
         AppLang::English => en.to_string(),
-        AppLang::Arabic => fix_ar(ar),
+        AppLang::Arabic => {
+            // Bound both key size and entry count. Paragraph wrapping has
+            // a separate, width-sensitive cache. Chat does not pass here.
+            if ar.len()>320 {return fix_ar(ar);}
+            thread_local! {
+                static LABELS: std::cell::RefCell<std::collections::HashMap<String,String>> = Default::default();
+            }
+            LABELS.with(|labels|{
+                let mut cache=labels.borrow_mut();
+                if let Some(hit)=cache.get(ar){return hit.clone();}
+                let visual=fix_ar(ar);
+                if cache.len()>=512 {cache.clear();}
+                cache.insert(ar.to_owned(),visual.clone());
+                visual
+            })
+        },
     }
 }
 
@@ -2496,6 +2516,13 @@ impl StickApp {
                         self.room_roster(ctx,roster);
                     }
                 }
+                OnlineEvent::TakeOver(id)=>{
+                    if let Some(s)=self.online_session.as_ref().filter(|s|s.is_host) {
+                        if let Err(e)=s.sync_local_changes(&self.project).and_then(|_|s.transfer_to_delegate(id)) {
+                            self.room_tools.notice=Some(e);
+                        }
+                    }
+                }
                 OnlineEvent::ModeratorRequest(id)=>self.room_tools.request(id),
                 OnlineEvent::Decision(yes)=>self.room_tools.decision(self.config.lang,yes),
                 OnlineEvent::ControlError(e)=>self.room_tools.notice=Some(e),
@@ -2664,6 +2691,12 @@ impl StickApp {
                     self.online_room_name=title.clone();
                     self.online_code_input=room_code.clone();
                     self.room_tools=Default::default();
+                    if old.is_host && !promote {
+                        self.room_tools.notice=Some(tr(self.config.lang,
+                            "Your delegated admin has taken over. You are rejoining as a member.",
+                            "الأدمن المفوّض استلم الروم. هترجع كعضو عادي."));
+                        self.extras.chat=Default::default();
+                    }
                     let next=old.continue_room(address,project.clone(),title,room_code,limit,*transfer,name,level);
                     old.close();
                     self.online_participants.clear();
@@ -2749,7 +2782,7 @@ impl StickApp {
                 }
                 match session.handoff_before_leave() {
                     Ok(true) => self.online_message =
-                        "Room ownership offered to the earliest connected guest.".into(),
+                        "Room ownership offered to an available guest.".into(),
                     Ok(false) => {}
                     Err(err) => self.online_message = format!("Host transfer could not finish: {err}"),
                 }
@@ -6542,6 +6575,7 @@ impl eframe::App for StickApp {
             return;
         }
 
+        let window_bounds = menu_motion::window_bounds(ctx);
         self.paint.show(ctx,lang,&mut self.brush_color,&mut self.config.paint);
         static CORES:std::sync::OnceLock<usize>=std::sync::OnceLock::new();
         let cores=*CORES.get_or_init(||std::thread::available_parallelism().map_or(4,usize::from));
@@ -7059,7 +7093,7 @@ impl eframe::App for StickApp {
                             ("Actual size", "الحجم الطبيعي", "Ctrl+1"),
                             ("Save", "حفظ", "Ctrl+S"),
                             ("Save As", "حفظ باسم", "Ctrl+Shift+S"),
-                            ("Reference board", "صورة مرجعية", "Ctrl+Shift+R"),
+                            ("Reference board", "لوحة المراجع", "Ctrl+Shift+R"),
                             ("Clear selection", "إلغاء التحديد", "Ctrl+D"),
                             ("Export studio", "استوديو التصدير", "Ctrl+E"),
                             ("Hide or restore side panels", "إخفاء أو إظهار الشريطين", "Tab"),
@@ -8180,7 +8214,7 @@ impl eframe::App for StickApp {
                         if self.workspace_mode==WorkspaceMode::AnimationStudio && ui.button(tr(lang,"Motion path","مسار الحركة")).clicked(){
                             self.open_motion_path(ctx);ui.close_menu();
                         }
-                        if ui.button(tr(lang,"Reference board (Ctrl+Shift+R)","صورة مرجعية (Ctrl+Shift+R)")).clicked(){
+                        if ui.button(tr(lang,"Reference board (Ctrl+Shift+R)","لوحة المراجع (Ctrl+Shift+R)")).clicked(){
                             self.paint.show_reference=true;ui.close_menu();
                         }
                         ui.menu_button(tr(lang,"Import","استيراد"),|ui|{
@@ -8236,7 +8270,7 @@ impl eframe::App for StickApp {
                             if action(ui,Icon::Export,tr(lang,"Export · Ctrl+E","تصدير · Ctrl+E"),MINT,!self.export_running(),false).clicked(){self.show_export_studio=true;}
                             if action(ui,Icon::Save,tr(lang,"Save · Ctrl+S","حفظ · Ctrl+S"),SKY,true,self.has_unsaved_changes).clicked(){self.trigger_save();}
                             if action(ui,Icon::Fit,tr(lang,"Fit canvas","عرض الكانفا كاملة"),LILAC,true,false).clicked(){self.reset_view();}
-                            if action(ui,Icon::Palette,tr(lang,"Reference · Ctrl+Shift+R","صورة مرجعية · Ctrl+Shift+R"),SKY,true,self.paint.show_reference).clicked(){self.paint.show_reference = !self.paint.show_reference;}
+                            if action(ui,Icon::Reference,tr(lang,"References · Ctrl+Shift+R","لوحة المراجع · Ctrl+Shift+R"),SKY,true,self.paint.show_reference).clicked(){self.paint.show_reference = !self.paint.show_reference;}
                         });
                     }
                 });
@@ -10410,9 +10444,11 @@ impl eframe::App for StickApp {
             // topmost layer under the pointer. Popup menus and floating windows
             // often overlap the canvas rectangle; checking the rectangle alone
             // made the cursor disappear behind settings/feedback/menu windows.
-            let pointer_on_canvas_layer = pointer_pos.is_some_and(|p|
-                canvas_rect.contains(p)
-                    && ctx.layer_id_at(p).is_some_and(|layer|layer==ui.layer_id()));
+            let canvas_layer = ui.layer_id();
+            let on_canvas = |pos| canvas_rect.contains(pos)
+                && !window_bounds.iter().any(|r| r.contains(pos))
+                && ctx.layer_id_at(pos) == Some(canvas_layer);
+            let pointer_on_canvas_layer = pointer_pos.is_some_and(on_canvas);
             let is_inside_workspace = pointer_on_canvas_layer;
             let custom_brush_cursor = matches!(self.active_tool_ui,
                 ActiveToolUI::Brush | ActiveToolUI::VectorPen | ActiveToolUI::Sculpt
@@ -10446,7 +10482,7 @@ impl eframe::App for StickApp {
                     _ => egui::CursorIcon::Default,
                 }
             };
-            ctx.set_cursor_icon(tool_cursor);
+            if is_inside_workspace { ctx.set_cursor_icon(tool_cursor); }
 
             let is_over_canvas = pointer_on_canvas_layer;
 
@@ -10456,8 +10492,6 @@ impl eframe::App for StickApp {
             // this origin gate Brush/Eraser/Sculpt used to start on the canvas
             // halfway through a gesture that actually began on the timeline.
             let press_origin = primary_press_pos.or(pointer_pos.filter(|_| pointer_pressed));
-            let canvas_layer = ui.layer_id();
-            let on_canvas = |pos| canvas_rect.contains(pos) && ctx.layer_id_at(pos) == Some(canvas_layer);
             let press_started_on_canvas = !any_modal_open && press_origin.is_some_and(on_canvas);
             let continued_contact = self.canvas_primary_capture && self.last_pointer_pos.is_some();
             self.canvas_primary_capture = update_canvas_primary_capture(

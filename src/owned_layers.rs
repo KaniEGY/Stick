@@ -46,6 +46,20 @@ pub fn start(p: &mut AniProject) {
     }
     assign(p, 0);
 }
+// Swapping the two owner prefixes is bijective, including when both
+// artists happened to generate the same low 32 bits.
+pub fn swap_host(p: &mut AniProject, successor: u64) {
+    if !protected(p) { return; }
+    for layer in &mut p.layers {
+        let new_owner = match owner(layer.room_key) {
+            0 => successor,
+            n if n == successor => 0,
+            _ => continue,
+        };
+        layer.room_key = ((new_owner + 1) << 32) | (layer.room_key & u32::MAX as u64);
+    }
+}
+
 pub fn promote(p: &mut AniProject, successor: u64) {
     if !protected(p) {
         return;

@@ -69,6 +69,8 @@ pub(crate) struct Editor {
     start: usize,
     size: Vec2,
     source: FrameData,
+    source_bytes: usize,
+    pending: Vec<(usize, FrameData)>,
     preview: egui::TextureHandle,
     path: Path,
     frames: usize,
@@ -150,8 +152,12 @@ fn too_large(lang: AppLang) -> String {
 impl Editor {
     fn new(app: &StickApp, ctx: &egui::Context) -> Result<Self, String> {
         let (layer, fd) = target(app)?;
-        serde_json::to_writer(Budget(8 * 1024 * 1024), fd)
-            .map_err(|_| too_large(app.config.lang))?;
+        let mut budget = Budget(8 * 1024 * 1024);
+        serde_json::to_writer(&mut budget, fd).map_err(|_| too_large(app.config.lang))?;
+        if crate::canvas_sizes::validate_canvas_size(app.project.width, app.project.height).is_err()
+        {
+            return Err(too_large(app.config.lang));
+        }
         let img = crate::exporter::render_filtered_frame(
             &app.project,
             app.current_frame,
@@ -168,6 +174,8 @@ impl Editor {
             start: app.current_frame,
             size,
             source: fd.clone(),
+            source_bytes: 8 * 1024 * 1024 - budget.0,
+            pending: Vec::new(),
             preview: ctx.load_texture("Motion path", view, egui::TextureOptions::LINEAR),
             path: Path::default(),
             frames: (app.project.fps as usize)
@@ -185,7 +193,10 @@ impl Editor {
             .offset(self.curve.apply(index as f32 / (self.frames - 1) as f32))
     }
 
-    fn apply(&self, app: &mut StickApp) -> Result<(), String> {
+    // Stage frames privately in bounded slices. Closing the window just
+    // drops the staging buffer. Recheck permissions and source on every
+    // slice because the network worker can change them between passes.
+    fn apply(&mut self, app: &mut StickApp) -> Result<bool, String> {
         let lang = app.config.lang;
         let (layer, fd) = target(app)?;
         if app.active_layer_idx != self.layer
@@ -232,19 +243,29 @@ impl Editor {
         } else {
             24 * 1024 * 1024
         };
-        serde_json::to_writer(Budget(cap / (self.frames - 1)), fd).map_err(|_| too_large(lang))?;
-        if online {
-            serde_json::to_writer(Budget(60 * 1024 * 1024), &app.project)
-                .map_err(|_| too_large(lang))?;
+        if self.source_bytes > cap / (self.frames - 1) {
+            return Err(too_large(lang));
         }
-        let mut generated = Vec::with_capacity(self.frames - 1);
-        for i in 1..self.frames {
+        let before = std::time::Instant::now();
+        let mut count = 0;
+        while self.pending.len() < self.frames - 1 {
+            let i = self.pending.len() + 1;
             let mut next = self.source.clone();
             next.timeline_marker = FrameMarkerKind::CopiedPose;
             next.label.clear();
             let delta = self.step(i);
             translate_frame(&mut next, delta.x, delta.y);
-            generated.push((self.start + i, next));
+            self.pending.push((self.start + i, next));
+            count += 1;
+            if self.pending.len() < self.frames - 1
+                && (count >= 16 || before.elapsed() >= std::time::Duration::from_millis(3))
+            {
+                return Ok(false);
+            }
+        }
+        if online {
+            serde_json::to_writer(Budget(60 * 1024 * 1024), &app.project)
+                .map_err(|_| too_large(lang))?;
         }
         if app.is_playing {
             app.stop_playback();
@@ -252,7 +273,7 @@ impl Editor {
         app.save_undo_state();
         let layer = &mut app.project.layers[self.layer];
         layer.exposure_end = layer.end_frame().max(end);
-        layer.keyframes.extend(generated);
+        layer.keyframes.extend(self.pending.drain(..));
         if self.marks {
             for i in self.start..=end {
                 layer.annotations.entry(i).or_insert_with(|| {
@@ -272,7 +293,7 @@ impl Editor {
             self.start,
             end
         );
-        Ok(())
+        Ok(true)
     }
 
     fn pad(&mut self, ui: &mut egui::Ui, fps: u32) {
@@ -438,19 +459,41 @@ impl StickApp {
             .collapsible(true)
             .vscroll(true)
             .show(ctx, |ui| {
-                apply = edit.ui(ui, lang, self.project.fps);
+                if edit.pending.is_empty() {
+                    apply = edit.ui(ui, lang, self.project.fps);
+                } else {
+                    ui.add(
+                        egui::ProgressBar::new(
+                            edit.pending.len() as f32 / (edit.frames - 1) as f32,
+                        )
+                        .show_percentage(),
+                    );
+                    if ui
+                        .button(tr(lang, "Cancel generation", "إلغاء التوليد"))
+                        .clicked()
+                    {
+                        edit.pending.clear();
+                    }
+                }
             });
-        if open && apply {
+        if open && (apply || !edit.pending.is_empty()) {
             match edit.apply(self) {
-                Ok(()) => {
+                Ok(false) => ctx.request_repaint(),
+                Ok(true) => {
+                    crate::menu_motion::retire(ctx, edit.preview);
                     self.paint.feedback(ctx, &self.status_message, false);
                     return;
                 }
-                Err(e) => edit.error = Some(e),
+                Err(e) => {
+                    edit.pending.clear();
+                    edit.error = Some(e);
+                }
             }
         }
         if open {
             self.path_editor = Some(edit);
+        } else {
+            crate::menu_motion::retire(ctx, edit.preview);
         }
     }
 }
@@ -510,9 +553,9 @@ mod tests {
     #[test]
     fn editable_keys_export_sync_and_undo_as_a_single_action() {
         let ctx = egui::Context::default();
-        let (mut app, ed) = example(&ctx);
+        let (mut app, mut ed) = example(&ctx);
         let before = app.project.clone();
-        ed.apply(&mut app).unwrap();
+        while !ed.apply(&mut app).unwrap() {}
         let layer = &app.project.layers[0];
         assert_eq!(app.project.layers[1], before.layers[1]);
         assert_eq!(layer.keyframes.len(), 5);
@@ -535,6 +578,46 @@ mod tests {
         app.redo();
         assert_eq!(remote, app.project);
     }
+    #[test]
+    fn long_generation_is_incremental_and_cancellation_leaves_no_partial_keys() {
+        let ctx = egui::Context::default();
+        let (mut app, mut edit) = example(&ctx);
+        let before = app.project.clone();
+        edit.frames = 120;
+        assert!(!edit.apply(&mut app).unwrap());
+        assert!(edit.pending.len() <= 16 && !edit.pending.is_empty());
+        assert_eq!(app.project, before);
+        app.path_editor = Some(edit);
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }],
+                ..Default::default()
+            },
+            |ctx| app.show_motion_path(ctx, AppLang::Arabic),
+        );
+        assert!(app.path_editor.is_none());
+        assert_eq!(before, app.project);
+        assert!(app.undo_stack.is_empty());
+        let (_, mut edit) = example(&ctx);
+        edit.frames = 120;
+        assert!(!edit.apply(&mut app).unwrap());
+        app.project.layers[0].locked = true;
+        assert!(edit.apply(&mut app).is_err());
+        app.project.layers[0].locked = false;
+        assert_eq!(app.project, before);
+        while !edit.apply(&mut app).unwrap() {}
+        assert_eq!(app.project.layers[0].end_frame(), 120);
+        assert_eq!(app.undo_stack.len(), 1);
+        app.undo();
+        assert_eq!(app.project, before);
+    }
+
     #[test]
     fn permission_changes_later_keys_marks_and_overflow_are_atomic() {
         let ctx = egui::Context::default();
@@ -608,7 +691,6 @@ mod tests {
     fn closing_and_applying_never_replay_a_freed_preview() {
         for apply in [true, false] {
             let ctx = egui::Context::default();
-            crate::menu_motion::install(&ctx);
             let (mut app, ed) = example(&ctx);
             let tex = ed.preview.id();
             app.path_editor = Some(ed);
@@ -623,7 +705,8 @@ mod tests {
                     |ctx| app.show_motion_path(ctx, AppLang::English),
                 );
                 assert!(
-                    !freed || !out.shapes.iter().any(|s| s.shape.texture_id() == tex),
+                    !(freed || out.textures_delta.free.contains(&tex))
+                        || !out.shapes.iter().any(|s| s.shape.texture_id() == tex),
                     "stale motion preview"
                 );
                 freed |= out.textures_delta.free.contains(&tex);

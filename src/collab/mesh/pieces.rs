@@ -90,7 +90,18 @@ pub(in crate::collab) fn send_welcome(
         if !peers.contains_key(id) {
             return Err(io::Error::other("Left room"));
         }
-        let nodes = members(&peers);
+        // A slow uplink must not seed a new guest. Without a host probe
+        // yet, fetch still requires a fresh direct ping before any payload.
+        let mut nodes = members(&peers);
+        nodes.retain(|n| {
+            n.id == *id
+                || peers[&n.id]
+                    .2
+                    .probe
+                    .as_ref()
+                    .and_then(|q| q.value(Instant::now()))
+                    .is_none_or(|ms| ms <= MAX_RTT)
+        });
         for n in &nodes {
             if n.id != *id {
                 let _ = peers[&n.id]
@@ -210,12 +221,9 @@ impl Mesh {
         while running.load(Ordering::Relaxed) && begin.elapsed() < Duration::from_millis(1700) {
             let ready = {
                 let m = self.state.lock().unwrap();
-                channels = m
-                    .links
-                    .values()
-                    .filter(|l| l.viable(240))
-                    .map(|l| l.conn.clone())
-                    .collect();
+                let mut routes: Vec<_> = m.links.values().filter(|l| l.viable(MAX_RTT)).collect();
+                routes.sort_by_key(|l| l.ping);
+                channels = routes.into_iter().map(|l| l.conn.clone()).collect();
                 !channels.is_empty()
                     && (channels.len() + 1 >= m.nodes.len()
                         || begin.elapsed() > Duration::from_millis(1100))

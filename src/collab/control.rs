@@ -7,10 +7,53 @@ use std::collections::HashSet;
 pub(crate) struct Rules {
     pub moderators: HashSet<u64>,
     pub muted: HashSet<u64>,
+    #[serde(default)]
+    pub read_only_chat: HashSet<u64>,
+    // A host can explicitly entrust ONE connected member with full
+    // succession. This is separate from ordinary moderation, VIP and RTT.
+    #[serde(default)]
+    pub delegate: Option<u64>,
+    #[serde(default)]
+    pub enhanced: bool,
+}
+
+impl Rules {
+    pub(super) fn valid(&self) -> bool {
+        self.muted.len() <= MAX_MEMBERS + 1
+            && self.moderators.len() <= MAX_MEMBERS
+            && self.read_only_chat.len() <= MAX_MEMBERS + 1
+            && self
+                .delegate
+                .is_none_or(|id| id != 0 && self.moderators.contains(&id))
+    }
+    pub(super) fn forget(&mut self, id: u64) {
+        self.muted.remove(&id);
+        self.read_only_chat.remove(&id);
+        self.moderators.remove(&id);
+        if self.delegate == Some(id) {
+            self.delegate = None;
+        }
+    }
+    pub(super) fn succession(&mut self, next: u64, returning: bool) {
+        self.delegate = None;
+        self.moderators.remove(&next);
+        for group in [&mut self.muted, &mut self.read_only_chat] {
+            let prior = group.remove(&0);
+            if group.remove(&next) && !returning {
+                group.insert(0);
+            }
+            if returning && prior {
+                group.insert(next);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum Action {
+    Delegate(bool),
+    TakeOver,
+    Chat(bool),
     Moderator(bool),
     Mute(bool),
     Draw(bool),
@@ -96,13 +139,47 @@ impl HostShared {
         if id != 0 && !peers.contains_key(&id) {
             return Err("Member left".into());
         }
+        if self.transferring.load(Ordering::Acquire) {
+            return Err("Room is moving".into());
+        }
         match action {
+            Action::Delegate(on) if actor == 0 && id != 0 && !peers[&id].2.visitor => {
+                if on {
+                    rules.moderators.insert(id);
+                    rules.delegate = Some(id);
+                } else if rules.delegate == Some(id) {
+                    rules.delegate = None;
+                }
+            }
+            Action::TakeOver
+                if actor == id && rules.delegate == Some(actor) && !peers[&actor].2.visitor =>
+            {
+                self.events
+                    .send(OnlineEvent::TakeOver(actor))
+                    .map_err(|_| "Host unavailable")?;
+                if let Some(wake) = self.cursor_wake.get() {
+                    wake();
+                }
+                return Ok(());
+            }
+            Action::Chat(allow)
+                if actor != id && (actor == 0 || (id != 0 && !rules.moderators.contains(&id))) =>
+            {
+                if allow {
+                    rules.read_only_chat.remove(&id);
+                } else {
+                    rules.read_only_chat.insert(id);
+                }
+            }
             Action::Moderator(enabled) if actor == 0 && id != 0 => {
                 let _ = peers[&id].0.send(Packet::Decision(enabled));
                 if enabled {
                     rules.moderators.insert(id);
                 } else {
                     rules.moderators.remove(&id);
+                    if rules.delegate == Some(id) {
+                        rules.delegate = None;
+                    }
                 }
             }
             Action::Mute(mute) => {
@@ -159,8 +236,7 @@ impl HostShared {
                 if let Some((tx, _, _)) = peers.remove(&id) {
                     let _ = tx.send(Packet::Kicked { reason });
                 }
-                rules.muted.remove(&id);
-                rules.moderators.remove(&id);
+                rules.forget(id);
             }
             _ => return Err("Not authorized for this member".into()),
         }
@@ -171,8 +247,10 @@ impl HostShared {
         Ok(())
     }
 
-    pub(super) fn voice(&self, id: u64, body: String) {self.relay_voice(id,body,&[]);}
-    pub(super) fn relay_voice(&self,id:u64,body:String,skip:&[u64]){
+    pub(super) fn voice(&self, id: u64, body: String) {
+        self.relay_voice(id, body, &[]);
+    }
+    pub(super) fn relay_voice(&self, id: u64, body: String, skip: &[u64]) {
         if !super::voice::valid(&body) {
             return;
         }
@@ -181,7 +259,7 @@ impl HostShared {
             return;
         }
         for (other, (tx, _, route)) in peers.iter() {
-            if id != *other && (!route.assist||!skip.contains(other)) {
+            if id != *other && (!route.assist || !skip.contains(other)) {
                 let _ = tx.send(Packet::Voice {
                     id,
                     body: body.clone(),
@@ -196,6 +274,7 @@ impl HostShared {
 }
 
 impl OnlineSession {
+    #[cfg(test)]
     pub(crate) fn request_moderator(&self) -> Result<(), String> {
         if self.is_host || self.member_id() == u64::MAX {
             return Err("Join a room first".into());

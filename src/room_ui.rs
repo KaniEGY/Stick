@@ -6,8 +6,7 @@ use egui::{self,vec2,Color32 as C,RichText,Ui};
 #[derive(Default)]
 pub struct RoomView {
     tab:u8,
-    sharing:bool,
-    cap:u32,
+    host_only:bool,
     backup:bool,
     pub avatars:std::collections::HashMap<u64,egui::TextureHandle>,
     hide_avatar:bool,
@@ -44,12 +43,25 @@ pub fn paragraph(ui:&mut Ui,lang:AppLang,en:&str,ar:&str,color:C){
     let width=ui.available_width().max(80.);
     let rtl=lang==AppLang::Arabic;
     let font=egui::FontId::proportional(15.0);
-    let lines=wrap(if rtl{ar}else{en},width,|s|ui.painter().layout_no_wrap(fix_ar(s),font.clone(),color).size().x);
+    // Position-independent cache: moving a window does not change line
+    // breaks. Keep one size per widget, including across live resizing.
+    type Wrapped = (egui::Id, std::sync::Arc<Vec<String>>);
+    let slot=ui.next_auto_id().with("stick-paragraph");
+    let body=if rtl {ar} else {en};
+    let key=egui::Id::new((body,rtl,width.to_bits(),ui.ctx().pixels_per_point().to_bits()));
+    let lines=ui.data(|d|d.get_temp::<Wrapped>(slot)).filter(|(k,_)|*k==key)
+        .map(|(_,v)|v).unwrap_or_else(||{
+            let logical=wrap(body,width,|s|ui.painter().layout_no_wrap(fix_ar(s),font.clone(),color).size().x);
+            let v=std::sync::Arc::new(logical.iter().map(|s|fix_ar(s)).collect::<Vec<_>>());
+            ui.data_mut(|d|d.insert_temp(slot,(key,v.clone())));
+            v
+        });
     let (r,_)=ui.allocate_exact_size(vec2(width,lines.len() as f32*23.),egui::Sense::hover());
+    if !ui.is_rect_visible(r){return;}
     let painter=ui.painter().with_clip_rect(ui.clip_rect().intersect(r));
     for (i,line) in lines.iter().enumerate(){
         let (anchor,align)=if rtl{(r.right_top(),egui::Align2::RIGHT_TOP)}else{(r.left_top(),egui::Align2::LEFT_TOP)};
-        painter.text(anchor+vec2(0.,i as f32*23.),align,fix_ar(line),font.clone(),color);
+        painter.text(anchor+vec2(0.,i as f32*23.),align,line,font.clone(),color);
     }
 }
 
@@ -313,13 +325,11 @@ impl StickApp {
             }
             self.online_session=Some(if visit{
                 OnlineSession::request_visit(address,name,level,self.online_mode)?
-            }else if address.starts_with("iroh-")&&self.room_view.sharing{
-                OnlineSession::join_assisted(address,pass,name,level,self.online_mode,self.room_view.cap)?
+            }else if address.starts_with("iroh-")&&!self.room_view.host_only{
+                OnlineSession::join_assisted(address,pass,name,level,self.online_mode,collab::mesh::AUTO_CAP)?
             }else{OnlineSession::join_room(address,pass,name,level,self.online_mode)?});
             self.extras.chat.requesting=visit;
         }
-        // Consent applies to this room only, including a host handoff.
-        self.room_view.sharing=false;
         self.room_view.backup=false;
         self.online_password.clear();
         self.online_message.clear();
@@ -378,8 +388,8 @@ impl StickApp {
         let mut route_changed=false;
         if creating {
             heading(ui,lang,Icon::Online,"Your computer is the room server","جهازك هو سيرفر الغرفة",MINT);
-            paragraph(ui,lang,"Stick has no dedicated room server. You share the current project. When you leave normally, the earliest connected guest takes over.",
-                "مفيش سيرفر غرف خاص بالبرنامج. هتشارك المشروع الحالي. لو خرجت بشكل عادي، أول ضيف لسه متصل هيستلم الاستضافة.",muted);
+            paragraph(ui,lang,"You host the project. When you leave, Stick looks for a suitable guest to take over.",
+                "جهازك بيشارك المشروع الحالي. لما تخرج، البرنامج بيدوّر على عضو اتصاله مناسب يستلم الاستضافة.",muted);
             ui.horizontal_wrapped(|ui|{
                 route_changed|=ui.selectable_value(&mut self.online_internet,true,label("Internet","إنترنت")).changed();
                 route_changed|=ui.selectable_value(&mut self.online_internet,false,"LAN / Tailscale").changed();
@@ -457,12 +467,9 @@ impl StickApp {
                 ui.checkbox(&mut self.room_view.backup,label("Elect a backup host on disconnect","مضيف بديل عند الانقطاع"))
                     .on_hover_text(label("Requires at least two guests and all guests sharing. Last synced copy only.","لازم ضيفين على الأقل وكل الضيوف مشاركين. بيكمّل من آخر نسخة وصلت للبديل."));
             }else{
-                ui.checkbox(&mut self.room_view.sharing,label("Share room data · P2P","مشاركة بيانات الغرفة • P2P"));
-                if self.room_view.sharing{
-                    if self.room_view.cap==0{self.room_view.cap=256;}
-                    ui.add(egui::Slider::new(&mut self.room_view.cap,64..=2048).logarithmic(true).suffix(" KiB/s").text(label("Upload","حد الرفع")));
-                    ui.small(label("Room only · may take over if host drops","للغرفة بس • ممكن تستلم الاستضافة عند الانقطاع"));
-                }
+                paragraph(ui,lang,"Auto P2P · this room only · up to 150 ms and 256 KiB/s. You can become backup host.","مشاركة تلقائية للغرفة بس • لحد ١٥٠ مللي ثانية و٢٥٦ كيلوبايت/ث. ممكن تستلم الاستضافة لو المضيف فصل.",muted);
+                ui.checkbox(&mut self.room_view.host_only,label("Host only · save data","توفير البيانات • المضيف بس"))
+                    .on_hover_text(label("Skip peer traffic and backup hosting on this device.","يوقف المشاركة المباشرة والاستضافة البديلة على جهازك."));
             }
         }else{
             paragraph(ui,lang,"Direct TCP is unencrypted. Use a trusted network.","الاتصال المباشر غير مشفّر. استخدم شبكة موثوقة.",muted);
@@ -560,10 +567,10 @@ const ROOM_STEPS:[Step;7]=[
     "انسخ الدعوة من فوق اللوحة وابعت كلمة السر لوحدها لناس بتثق فيهم. ملفات الميديا والفرش الخارجية مش بتتنقل. الحد للرسالة بعد الضغط ٨ ميبيبايت."),
     (Icon::Arrow,"03   Join","٣   دخول الغرفة","Save your work. Choose Join room, paste the entire link and enter a password if required. Internet connections use Iroh and n0 relays. Peers may see your IP.",
     "احفظ شغلك. اختار انضمام لغرفة والصق الرابط كامل واكتب كلمة السر لو الغرفة مقفولة. اتصال الإنترنت بيستخدم خوادم ربط خارجية، والمشاركين ممكن يشوفوا عنوان جهازك."),
-    (Icon::Settings,"04   Permissions","٤   صلاحيات الأعضاء","In Host controls change room names, switch guests to view only, change colors or remove a guest. Photos are small profile thumbnails.",
-    "افتح إدارة الغرفة لتغيير اسم العضو في الجلسة أو منعه من الرسم. كليك يمين لتغيير اللون أو الطرد. تقدر تخفي صورة الفنان قبل الدخول."),
-    (Icon::Loop,"05   Leave","٥   نقل الاستضافة","Your device hosts the project. Use Leave room to pass hosting to the earliest remaining guest. Copy a new invite after a transfer. Sudden power or network loss can interrupt the room.",
-    "جهازك بيستضيف المشروع. استخدم مغادرة الغرفة عشان أول ضيف متصل يستلم الاستضافة. انسخ دعوة جديدة بعد النقل. انقطاع الكهرباء أو الشبكة فجأة ممكن يوقف الغرفة."),
+    (Icon::Settings,"04   Permissions","٤   صلاحيات الأعضاء","Open People to mute, disable chat, restrict drawing or remove members. Delegate hosting lets one trusted member take over and return you to a regular seat.",
+    "افتح الأعضاء للكتم أو منع الشات والرسم أو الطرد. «تفويض الاستلام» يسمح لعضو موثوق يستلم الروم وترجع عضو عادي."),
+    (Icon::Loop,"05   Leave","٥   نقل الاستضافة","Your device hosts the project. Leave room looks for a suitable successor. Copy a new invite after a transfer. Sudden power or network loss can interrupt the room.",
+    "جهازك بيستضيف المشروع. عند المغادرة البرنامج بيدوّر على عضو اتصاله مناسب يستلم الاستضافة. انسخ دعوة جديدة بعد النقل. انقطاع الكهرباء أو الشبكة فجأة ممكن يوقف الغرفة."),
     (Icon::Help,"Local network","الشبكة المحلية","Use room search, the 8-digit code or a direct address on a trusted network. LAN uses TCP 47554 and UDP 47553. Keep the firewall enabled. Tailscale is optional.",
     "ابحث عن الغرفة على شبكة موثوقة أو استخدم عنوان الجهاز. كود الـ٨ أرقام للغرف المكتشفة بس. الاتصال المحلي غير مشفّر. سيب جدار الحماية شغّال."),
 ];

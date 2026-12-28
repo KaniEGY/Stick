@@ -62,9 +62,14 @@ pub fn render_whats_new_modal(
 ) {
     if !*show_modal { return; }
 
-    let (features, bugfixes) = notes_for_language(NOTES, lang);
+    type Notes = (Vec<String>, Vec<String>);
+    static AR: std::sync::OnceLock<Notes> = std::sync::OnceLock::new();
+    static EN: std::sync::OnceLock<Notes> = std::sync::OnceLock::new();
+    let notes = if lang == AppLang::Arabic { &AR } else { &EN };
+    let (features, bugfixes) = notes.get_or_init(|| notes_for_language(NOTES, lang));
     let title = tr(lang, "What's New in Stick", "إيه الجديد في Stick");
     egui::Window::new(format!("{} v{}", title, installed_version))
+        .id(egui::Id::new("stick-changelog"))
         .collapsible(false)
         .resizable(true)
         .default_width(490.0)
@@ -103,7 +108,7 @@ pub fn render_whats_new_modal(
                 if features.is_empty() {
                     ui.label(tr(lang, "No feature notes were provided.", "مفيش تفاصيل إضافية للمميزات في الإصدار ده."));
                 }
-                for item in &features {
+                for item in features {
                     egui::Frame::none().inner_margin(7.).rounding(6.)
                         .fill(egui::Color32::from_rgb(34, 197, 94).gamma_multiply(0.08))
                         .show(ui,|ui|{let ink=ui.visuals().text_color();crate::room_ui::paragraph(ui,lang,item,item,ink);});
@@ -120,7 +125,7 @@ pub fn render_whats_new_modal(
                 if bugfixes.is_empty() {
                     ui.label(tr(lang, "No additional bug fixes were listed.", "مفيش إصلاحات إضافية متسجلة للإصدار ده."));
                 }
-                for item in &bugfixes {
+                for item in bugfixes {
                     egui::Frame::none().inner_margin(7.).rounding(6.)
                         .fill(egui::Color32::from_rgb(249, 115, 22).gamma_multiply(0.08))
                         .show(ui,|ui|{let ink=ui.visuals().text_color();crate::room_ui::paragraph(ui,lang,item,item,ink);});

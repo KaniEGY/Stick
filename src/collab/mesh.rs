@@ -8,6 +8,26 @@ use std::collections::HashSet;
 use tokio::time::{sleep, timeout};
 mod pieces;
 pub(super) use pieces::{send_welcome, Bundle};
+pub(crate) const AUTO_CAP: u32 = 256;
+pub(crate) const MAX_RTT: u16 = 150;
+fn within_budget(ms: Option<u16>) -> bool {
+    matches!(ms, Some(1..=MAX_RTT))
+}
+
+// A direct measurement is required, even during the initial snapshot when
+// host telemetry hasn't arrived yet. Prefer the host when that path is faster.
+fn live_limit(here: Option<u16>, there: Option<u16>) -> u16 {
+    if [here, there]
+        .into_iter()
+        .flatten()
+        .any(|n| !within_budget(Some(n)))
+    {
+        return 0;
+    }
+    here.zip(there)
+        .map_or(MAX_RTT, |(a, b)| a.saturating_add(b).clamp(12, MAX_RTT))
+}
+
 pub(crate) const PEER: &[u8] = b"stick/peer/1";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -46,9 +66,12 @@ struct Link {
 }
 impl Link {
     fn viable(&self, limit: u16) -> bool {
-        self.ping.is_some_and(|r| r <= limit)
+        within_budget(self.ping) && self.ping.is_some_and(|r| r <= limit) && self.recent()
+    }
+    fn recent(&self) -> bool {
+        self.ping.is_some()
             && self.seen.elapsed() < Duration::from_secs(5)
-            && self.missed < 2
+            && self.missed == 0
             && self.conn.close_reason().is_none()
     }
 }
@@ -60,6 +83,7 @@ struct Map {
     dialing: HashSet<u64>,
     muted: HashSet<u64>,
     latency: HashMap<u64, u16>,
+    updated: Option<Instant>,
     backup: Option<Backup>,
 }
 struct Rate {
@@ -163,7 +187,9 @@ impl Mesh {
     }
     pub(super) fn latency(&self, values: &[(u64, u16)]) {
         if self.cap != 0 && values.len() <= MAX_MEMBERS {
-            self.state.lock().unwrap().latency = values.iter().copied().collect();
+            let mut m = self.state.lock().unwrap();
+            m.latency = values.iter().copied().collect();
+            m.updated = Some(Instant::now());
         }
     }
     pub(super) fn send(&self, data: &Live) -> Vec<u64> {
@@ -186,11 +212,14 @@ impl Mesh {
         links.sort_by_key(|(_, l)| l.ping);
         let mut delivered = vec![];
         for (&id, l) in links {
-            let limit = m
-                .latency
-                .get(&id)
-                .zip(m.latency.get(&m.id))
-                .map_or(180, |(a, b)| a.saturating_add(*b).clamp(12, 250));
+            let limit = if m
+                .updated
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(12))
+            {
+                live_limit(m.latency.get(&m.id).copied(), m.latency.get(&id).copied())
+            } else {
+                MAX_RTT
+            };
             if !l.viable(limit)
                 || l.conn.max_datagram_size().unwrap_or(0) < buf.len()
                 || l.conn.datagram_send_buffer_space() < buf.len()
@@ -223,7 +252,7 @@ impl Mesh {
             .unwrap()
             .links
             .get(&id)
-            .is_some_and(|l| l.conn.stable_id() == c.stable_id())
+            .is_some_and(|l| l.conn.stable_id() == c.stable_id() && l.viable(MAX_RTT))
     }
     fn heartbeat(&self) {
         let mut m = self.state.lock().unwrap();
@@ -388,7 +417,7 @@ impl OnlineSession {
                 .unwrap()
                 .links
                 .values()
-                .filter(|l| l.viable(250))
+                .filter(|l| l.viable(MAX_RTT))
                 .count(),
             m.sent.load(Ordering::Relaxed),
             m.received.load(Ordering::Relaxed),
@@ -397,7 +426,7 @@ impl OnlineSession {
     pub(crate) fn peer_ping(&self, id: u64) -> Option<u16> {
         let m = self.mesh.state.lock().ok()?;
         let l = m.links.get(&id)?;
-        l.viable(65535).then_some(l.ping?)
+        l.recent().then_some(l.ping?)
     }
 }
 
@@ -426,13 +455,62 @@ fn rank(id: u64, r: &Route) -> (bool, u16, u64) {
         id,
     )
 }
+fn measured(p: &Members, id: u64) -> Option<u16> {
+    p.get(&id)?
+        .2
+        .probe
+        .as_ref()?
+        .value(Instant::now())
+        .filter(|v| within_budget(Some(*v)))
+}
+
+fn backup_candidate(p: &Members) -> Option<u64> {
+    p.iter()
+        .filter(|(_, (_, _, r))| r.assist && !r.visitor)
+        .filter_map(|(&id, _)| Some((measured(p, id)?, id)))
+        .min()
+        .map(|v| v.1)
+}
+
 pub(super) fn successor(p: &Members) -> Option<u64> {
     p.iter()
-        .filter(|(_, (_, _, r))| !r.visitor)
+        .filter(|(_, (_, _, r))| {
+            !r.visitor
+                && r.probe
+                    .as_ref()
+                    .and_then(|q| q.value(Instant::now()))
+                    .is_none_or(|ms| ms <= MAX_RTT)
+        })
         .min_by_key(|(id, (_, _, r))| rank(**id, r))
         .map(|(&id, _)| id)
 }
 impl HostShared {
+    pub(super) fn reconsider_backup(&self, p: &Members) {
+        if !self.succession.load(Ordering::Acquire)
+            || p.len() < 2
+            || !p.values().all(|(_, _, r)| r.assist)
+            || self.transferring.load(Ordering::Acquire)
+            || !self.running.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let old = self.designated.lock().ok().and_then(|v| *v);
+        let best = backup_candidate(p);
+        if old == best {
+            return;
+        }
+        // No hysteresis at the hard ceiling. Inside it, avoid reshuffling
+        // the backup on minor variations in the round-trip time.
+        if let (Some(a), Some(b)) = (
+            old.and_then(|v| measured(p, v)),
+            best.and_then(|v| measured(p, v)),
+        ) {
+            if b.saturating_add(30) >= a {
+                return;
+            }
+        }
+        self.announce_network(p);
+    }
     pub(super) fn announce_network(&self, p: &Members) {
         let nodes = members(p);
         if nodes.is_empty() {
@@ -475,7 +553,7 @@ impl HostShared {
         }
     }
     fn make_plan(&self, p: &Members) -> Option<Backup> {
-        let next = successor(p)?;
+        let next = backup_candidate(p)?;
         let mut transfer = Transfer {
             alias: p[&next].1.name.clone(),
             blocked: self.blocked.lock().ok()?.clone(),
@@ -483,11 +561,7 @@ impl HostShared {
             rules: self.rules.lock().ok()?.clone(),
             ..Default::default()
         };
-        transfer.rules.moderators.remove(&next);
-        transfer.rules.muted.remove(&0);
-        if transfer.rules.muted.remove(&next) {
-            transfer.rules.muted.insert(0);
-        }
+        transfer.rules.succession(next, false);
         for (&id, (_, user, _)) in p {
             if id == next {
                 continue;
@@ -602,4 +676,16 @@ impl Mesh {
         }
         None
     }
+}
+
+#[test]
+fn automatic_peer_selection_caps_rtt_and_prefers_a_faster_host() {
+    assert!(!within_budget(None));
+    assert!(!within_budget(Some(0)));
+    assert!(within_budget(Some(150)));
+    assert!(!within_budget(Some(151)));
+    assert_eq!(live_limit(None, None), 150);
+    assert_eq!(live_limit(Some(151), Some(20)), 0);
+    assert_eq!(live_limit(Some(30), Some(35)), 65);
+    assert_eq!(live_limit(Some(130), Some(90)), 150);
 }

@@ -43,7 +43,7 @@ impl Preview {
 pub(crate) struct Choices {
     pub preview: Preview,
     pub snap_on_hold: bool,
-    pub icon_tools:bool,
+    pub icon_tools: bool,
     pub recent: Vec<Color>,
     #[serde(skip)]
     pub recent_changed: bool,
@@ -156,10 +156,10 @@ struct Reference {
 impl Reference {
     fn open(path: &std::path::Path) -> Result<Self, ()> {
         let img = crate::decode_bounded_avatar(path.to_str().ok_or(())?).ok_or(())?;
-        let small = if img.width().max(img.height()) > 2048 {
-            img.thumbnail(2048, 2048).into_rgba8()
+        let small = if img.width().max(img.height()) > 1536 {
+            img.thumbnail(1536, 1536).into_rgba8()
         } else {
-            img.to_rgba8()
+            img.into_rgba8()
         };
         let preview = egui::ColorImage::from_rgba_unmultiplied(
             [small.width() as _, small.height() as _],
@@ -167,21 +167,15 @@ impl Reference {
         );
         let colors = extract(&small);
         Ok(Self {
-            original: img.into_rgba8(),
+            original: small,
             preview,
             colors,
         })
     }
 }
-type Pick = Result<Option<Reference>, ()>;
-struct Board {
-    pixels: image::RgbaImage,
-    texture: egui::TextureHandle,
-    colors: Vec<Color>,
-    zoom: f32,
-    pan: Vec2,
-    flip: bool,
-}
+type Pick = Result<Reference, ()>;
+mod board;
+use board::Board;
 fn pixel(rect: Rect, at: Pos2, flip: bool, (w, h): (u32, u32)) -> Option<(u32, u32)> {
     if !rect.contains(at) || w == 0 || h == 0 || rect.width() <= 0. || rect.height() <= 0. {
         return None;
@@ -191,84 +185,12 @@ fn pixel(rect: Rect, at: Pos2, flip: bool, (w, h): (u32, u32)) -> Option<(u32, u
     let y = ((uv.y * h as f32) as u32).min(h - 1);
     Some((if flip { w - 1 - x } else { x }, y))
 }
-impl Board {
-    fn show(&mut self, ui: &mut Ui, lang: AppLang, color: &mut Color) -> bool {
-        let t = |en: &str, ar: &str| tr(lang, en, ar);
-        ui.horizontal_wrapped(|ui| {
-            if ui.button(t("Fit", "ملاءمة")).clicked() {
-                self.zoom = 1.;
-                self.pan = Vec2::ZERO;
-            }
-            ui.toggle_value(&mut self.flip, t("Mirror", "اعكس"));
-            ui.add(
-                egui::Slider::new(&mut self.zoom, 1.0..=8.)
-                    .suffix("×")
-                    .logarithmic(true),
-            );
-        });
-        let size = Vec2::new(
-            ui.available_width().max(145.),
-            (ui.available_height() - 100.).clamp(96., 800.),
-        );
-        let (viewport, res) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
-        let image = self.texture.size_vec2();
-        let fit = (size.x / image.x).min(size.y / image.y);
-        if res.hovered() {
-            let wheel = ui.ctx().input(|i| i.smooth_scroll_delta.y);
-            if wheel != 0. {
-                let old = self.zoom;
-                self.zoom = (old * (wheel * 0.005).exp()).clamp(1., 8.);
-                if let Some(p) = res.hover_pos() {
-                    let delta = p - viewport.center();
-                    self.pan = delta - (delta - self.pan) * (self.zoom / old);
-                }
-            }
-        }
-        if res.dragged() {
-            self.pan += res.drag_delta();
-        }
-        let draw = image * fit * self.zoom;
-        let limit = ((draw - size) * 0.5).max(Vec2::ZERO);
-        self.pan = self.pan.max(-limit).min(limit);
-        let rect = Rect::from_center_size(viewport.center() + self.pan, draw);
-        let paint = ui.painter_at(viewport);
-        paint.rect_filled(viewport, 5., Color32::from_gray(23));
-        let uv = if self.flip {
-            Rect {
-                min: Pos2::new(1., 0.),
-                max: Pos2::new(0., 1.),
-            }
-        } else {
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.))
-        };
-        paint.image(self.texture.id(), rect, uv, Color32::WHITE);
-        let mut picked = false;
-        if let Some((x, y)) = res
-            .hover_pos()
-            .and_then(|p| pixel(rect, p, self.flip, self.pixels.dimensions()))
-        {
-            let c = self.pixels.get_pixel(x, y).0;
-            if res.clicked() && c[3] > 0 {
-                *color = c;
-                picked = true;
-            }
-            res.on_hover_cursor(egui::CursorIcon::Crosshair)
-                .on_hover_text(encode(c));
-        }
-        ui.small(t(
-            "Click to sample • Drag to pan • Scroll to zoom",
-            "اضغط لاختيار لون، اسحب للتحريك، ولف العجلة للتكبير",
-        ));
-        swatches(ui, &self.colors, color) || picked
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct Studio {
     hex: String,
     hex_source: Option<Color>,
     pub show_reference: bool,
-    image: Option<Board>,
+    board: Board,
     loading: Option<mpsc::Receiver<Pick>>,
     error: bool,
     pub compact: bool,
@@ -330,14 +252,26 @@ impl Studio {
         }
         self.error = false;
         let wake = ctx.clone();
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let slots = self.board.remaining();
         let result = std::thread::Builder::new()
             .name("Stick reference".into())
             .spawn(move || {
                 let selected = rfd::FileDialog::new()
                     .add_filter("Reference", &["png", "jpg", "jpeg", "webp", "bmp", "gif"])
-                    .pick_file();
-                let _ = tx.send(selected.as_deref().map(Reference::open).transpose());
+                    .pick_files()
+                    .unwrap_or_default();
+                for (i, path) in selected.iter().enumerate() {
+                    if i >= slots {
+                        let _ = tx.send(Err(()));
+                        break;
+                    }
+                    if tx.send(Reference::open(path)).is_err() {
+                        return;
+                    }
+                    wake.request_repaint();
+                }
+                drop(tx);
                 wake.request_repaint();
             });
         match result {
@@ -346,88 +280,51 @@ impl Studio {
         }
     }
     pub fn show(&mut self, ctx: &Context, lang: AppLang, c: &mut Color, options: &mut Choices) {
+        if !self.show_reference {
+            self.loading = None;
+            return;
+        }
         if let Some(rx) = &self.loading {
             match rx.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(150));
-                }
-                result => {
-                    self.loading = None;
-                    match result {
-                        Ok(Ok(Some(pic))) => {
-                            self.image = Some(Board {
-                                pixels: pic.original,
-                                texture: ctx.load_texture(
-                                    "Reference",
-                                    pic.preview,
-                                    egui::TextureOptions::LINEAR,
-                                ),
-                                colors: pic.colors,
-                                zoom: 1.,
-                                pan: Vec2::ZERO,
-                                flip: false,
-                            });
-                        }
-                        Ok(Ok(None)) => {}
-                        _ => self.error = true,
-                    }
-                }
+                Ok(Ok(pic)) => self.board.insert(ctx, pic),
+                Ok(Err(())) => self.error = true,
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => self.loading = None,
             }
-        }
-        if !self.show_reference {
-            return;
+            if self.loading.is_some() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(40));
+            }
         }
         let t = |en: &str, ar: &str| tr(lang, en, ar);
         let mut open = true;
-        egui::Window::new(t("Reference board", "صورة مرجعية"))
+        egui::Window::new("")
             .id(egui::Id::new("local-reference"))
             .open(&mut open)
-            .default_size(Vec2::new(305., 368.))
-            .min_size(Vec2::new(170., 168.))
+            .default_size(Vec2::new(397., 380.))
+            .min_size(Vec2::new(196., 180.))
             .resizable(true)
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(
-                            self.loading.is_none(),
-                            egui::Button::new(t("Choose image", "اختار صورة")),
-                        )
-                        .clicked()
-                    {
+            .show(ctx,|ui|{
+                ui.horizontal_wrapped(|ui|{
+                    if ui.add_enabled(self.loading.is_none() && self.board.remaining()>0,
+                        egui::Button::new(t("+ Images","+ صور")))
+                        .on_hover_text(t("Add one or more local images","ضيف صورة أو أكتر من جهازك")).clicked(){
                         self.choose(ctx);
                     }
-                    if self.loading.is_some() {
-                        ui.spinner();
-                    }
-                    if self.image.is_some() && ui.button(t("Remove", "إزالة")).clicked() {
-                        self.image = None;
-                    }
+                    if self.loading.is_some(){ui.spinner();}
+                    self.board.toolbar(ui,lang);
+                    crate::studio_ui::action(ui,crate::studio_ui::Icon::Help,
+                        t("Drag a picture to move it, or empty space to pan. Wheel zooms the board, Ctrl + wheel resizes one image. Click to pick a color. Private, up to 16 images.",
+                        "اسحب صورة لنقلها أو الفراغ لتحريك اللوحة. العجلة للتكبير، ومع Ctrl لتغيير حجم صورة. اضغط لاختيار لون. لحد ١٦ صورة عندك بس."),
+                        crate::studio_ui::SKY,true,false);
                 });
-                if self.error {
-                    ui.colored_label(
-                        crate::studio_ui::ROSE,
-                        t(
-                            "Unable to open. Limit 32 MB, 16 MP.",
-                            "تعذّر الفتح. الحد ٣٢ ميجا و١٦ ميجابكسل.",
-                        ),
-                    );
-                }
-                if let Some(board) = &mut self.image {
-                    if board.show(ui, lang, c) {
-                        options.used(*c);
-                    }
-                } else {
-                    ui.label(t(
-                        "Private reference. Never exported or sent to the room.",
-                        "الصورة عندك بس، مش بتظهر في التصدير أو عند حد في الغرفة.",
-                    ));
-                    ui.allocate_space(ui.available_size().max(Vec2::splat(1.)));
-                }
+                if self.error{ui.colored_label(crate::studio_ui::ROSE,
+                    t("Some images skipped. Limits 16 images, 32 MB and 16 MP each.",
+                    "فيه صور ما اتضافتش. أقصى عدد ١٦، كل صورة لحد ٣٢ ميجا و١٦ ميجابكسل."));}
+                if self.board.show(ui,lang,c){options.used(*c);}
             });
         self.show_reference = open;
         if !open {
             self.loading = None;
-            self.image = None;
             self.error = false;
         }
     }
@@ -543,7 +440,7 @@ impl StickApp {
             });
             swatches(ui, &self.config.paint.recent, &mut self.brush_color);
         }
-        if ui.button(t("Reference board", "صورة مرجعية")).clicked() {
+        if ui.button(t("Reference board", "لوحة المراجع")).clicked() {
             self.paint.show_reference = true;
             self.extras.picker_open = false;
         }
@@ -727,19 +624,14 @@ mod tests {
             let mut app = StickApp::new(&ctx);
             let before = app.project.clone();
             let pixels = image::RgbaImage::from_pixel(10, 10, image::Rgba([100, 30, 40, 255]));
-            let texture = ctx.load_texture(
-                "ref",
-                egui::ColorImage::new([10, 10], Color32::RED),
-                egui::TextureOptions::LINEAR,
+            app.paint.board.insert(
+                &ctx,
+                Reference {
+                    original: pixels,
+                    preview: egui::ColorImage::new([10, 10], Color32::RED),
+                    colors: vec![[255, 0, 0, 255]; 10],
+                },
             );
-            app.paint.image = Some(Board {
-                pixels,
-                texture,
-                colors: vec![[255, 0, 0, 255]; 10],
-                zoom: 1.,
-                pan: Vec2::ZERO,
-                flip: false,
-            });
             app.paint.show_reference = true;
             for _ in 0..8 {
                 let _ = ctx.run(
@@ -757,6 +649,39 @@ mod tests {
                 .memory(|m| m.area_rect(egui::Id::new("local-reference")))
                 .unwrap();
             assert!(r.width() < 500. && r.height() < 600., "{r:?}");
+            let edge = r.right_center() + egui::vec2(4., 0.);
+            assert!(!r.contains(edge));
+            assert!(crate::menu_motion::window_bounds(&ctx)
+                .iter()
+                .any(|b| b.contains(edge)));
+            let pos = r.right_top() + egui::vec2(-16., 16.);
+            for pressed in [true, false] {
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000., 720.))),
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Default::default(),
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        app.paint
+                            .show(ctx, lang, &mut app.brush_color, &mut app.config.paint)
+                    },
+                );
+                assert!(!out
+                    .shapes
+                    .iter()
+                    .any(|shape| out.textures_delta.free.contains(&shape.shape.texture_id())));
+            }
+            assert!(!app.paint.show_reference);
+            assert_eq!(app.paint.board.remaining(), board::LIMIT - 1);
             assert_eq!(app.project, before);
         }
     }

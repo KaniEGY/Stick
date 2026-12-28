@@ -197,6 +197,10 @@ impl StickApp {
                             ui.separator();
                         }
                     });
+                if session.rules.read_only_chat.contains(&session.member_id()){
+                    ui.colored_label(egui::Color32::GOLD,tr(lang,"Read only · sending is disabled by a moderator","قراءة بس • المشرف وقف إرسال الرسايل"));
+                    return;
+                }
                 ui.horizontal_wrapped(|ui| {
                     for emoji in ["😀", "😂", "😍", "👍", "👏", "🔥", "🎨", "❤"] {
                         if ui.small_button(RichText::new(emoji).size(15.)).clicked()

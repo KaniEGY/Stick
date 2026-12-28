@@ -118,7 +118,7 @@ pub struct Transfer {
 impl Transfer {
     fn validate(&self)->bool{
         let mut ids=std::collections::HashSet::new();
-        self.rules.muted.len()<=MAX_MEMBERS+1 && self.rules.moderators.len()<=MAX_MEMBERS && self.blocked.valid() && (self.cover.is_empty() || avatar_bytes(&self.cover).is_some()) && self.token.len()<=64 && self.alias.chars().count()<=40 && self.seats.len()<MAX_MEMBERS &&
+        self.rules.valid() && self.blocked.valid() && (self.cover.is_empty() || avatar_bytes(&self.cover).is_some()) && self.token.len()<=64 && self.alias.chars().count()<=40 && self.seats.len()<MAX_MEMBERS &&
             self.seats.iter().all(|(k,m)|k.len()==32 && (1..1_000_000_000).contains(&m.id)
                 && ids.insert(m.id) && valid_member(m))
     }
@@ -225,6 +225,7 @@ pub enum OnlineEvent {
     Visit(crate::room_chat::Visit),
     Notice(String),
     ModeratorRequest(u64),
+    TakeOver(u64),
     Decision(bool),
     ControlError(String),
     Photo{id:u64,data:String},
@@ -392,6 +393,7 @@ impl HostShared {
     fn chat(&self,id:u64,text:String){
         if !crate::room_chat::valid(&text){return;}
         let Ok(peers)=self.peers.lock() else{return;};
+        if !self.rules.lock().is_ok_and(|r| !r.read_only_chat.contains(&id)){return;}
         let (name,color)=if id==self.local.id{
             (self.local.name.clone(),self.local_color.lock().map(|c|*c).unwrap_or(self.local.color))
         }else if let Some((_,p,_))=peers.get(&id){
@@ -639,6 +641,17 @@ fn host_peer(mut stream: TcpStream, host: Arc<HostShared>, remote:Option<String>
             host.announce_members();return Err(e);
         }
     }
+    // Start measuring after snapshot delivery so payload time cannot
+    // make a good peer look slow during the first backup election.
+    if assist {
+        if let Ok(mut peers)=host.peers.lock(){
+            if let Some((tx,_,r))=peers.get_mut(&id){
+                if let Some(p)=r.probe.as_mut(){
+                    let _=tx.send(Packet::Link{seq:p.begin(Instant::now()),values:vec![]});
+                }
+            }
+        }
+    }
     let writer = stream.try_clone()?;
     let running = host.running.clone();
     thread::spawn(move || writer_loop(writer, out_rx, running));
@@ -688,6 +701,7 @@ fn host_peer(mut stream: TcpStream, host: Arc<HostShared>, remote:Option<String>
                     if let Some(probe)=peers.get_mut(&id).and_then(|(_,_,r)|r.probe.as_mut()){
                         probe.record(seq,Instant::now());
                     }
+                    host.reconsider_backup(&peers);
                 }
             }
             Ok(Packet::Audit(stamp))=>{
@@ -786,7 +800,7 @@ fn host_peer(mut stream: TcpStream, host: Arc<HostShared>, remote:Option<String>
         }
     }
     if let Ok(mut peers) = host.peers.lock() { peers.remove(&id); }
-    if let Ok(mut rules)=host.rules.lock(){rules.moderators.remove(&id);rules.muted.remove(&id);}
+    if let Ok(mut rules)=host.rules.lock(){rules.forget(id);}
     host.announce_members();
     Ok(())
 }
@@ -864,6 +878,8 @@ impl OnlineSession {
             .unwrap_or_else(new_room_code);
         let cursor_wake = CursorWake::default();
         let devices=Arc::new(voice::Devices::default());
+        let mut transfer=transfer;
+        transfer.rules.enhanced=true;
         let initial_rules=transfer.rules.clone();
         let host = Arc::new(HostShared {
             succession:AtomicBool::new(false),epoch:AtomicU64::new(0),designated:Mutex::new(None),
@@ -1055,7 +1071,7 @@ impl OnlineSession {
                     match packet_read(&mut stream, &running_worker) {
                         Ok(Packet::Neighbors(nodes,backup))=>share.roster(self_id.load(Ordering::Acquire),nodes,backup.map(|b|*b)),
                         Ok(Packet::Permit(id,hashes))=>share.grant(id,hashes),
-                        Ok(Packet::Rules(rules)) if rules.muted.len()<=MAX_MEMBERS+1 && rules.moderators.len()<=MAX_MEMBERS=>{
+                        Ok(Packet::Rules(rules)) if rules.valid()=>{
                             share.rules(&rules);
                             let _=event_tx.send(OnlineEvent::Rules(rules));
                         }
@@ -1170,7 +1186,7 @@ impl OnlineSession {
     }
 
     pub fn send_chat(&self,text:String)->bool{
-        if !crate::room_chat::valid(&text){return false;}
+        if !crate::room_chat::valid(&text)||self.rules.read_only_chat.contains(&self.member_id()){return false;}
         if let Some(host)=&self.host{host.chat(host.local.id,text);true}
         else{self.outgoing.as_ref().is_some_and(|tx|tx.send(Packet::Chat(text)).is_ok())}
     }
@@ -1365,15 +1381,53 @@ impl OnlineSession {
     pub fn handoff_before_leave(&self) -> Result<bool, String> {
 
         let Some(host) = &self.host else { return Ok(false); };
+        Self::handoff(host,None)
+    }
+
+    // Validate again under the edit gate after the UI has flushed the host's
+    // latest edits. Never wait for an acknowledgement on the UI thread.
+    pub(crate) fn transfer_to_delegate(&self, id:u64) -> Result<(),String> {
+        let host=self.host.clone().ok_or("Host unavailable")?;
+        thread::Builder::new().name("Stick room transfer".into()).spawn(move||{
+            if let Err(msg)=Self::handoff(&host,Some(id)){
+                if let Some((tx,_,_))=host.peers.lock().unwrap().get(&id){
+                    let _=tx.send(Packet::ControlError(msg.clone()));
+                }
+                let _=host.events.send(OnlineEvent::ControlError(msg));
+            }
+        }).map_err(|e|e.to_string())?;
+        Ok(())
+    }
+
+    fn handoff(host:&HostShared, appointed:Option<u64>)->Result<bool,String>{
         let _gate = host.edit_order.lock().map_err(|_| "Room edit gate poisoned")?;
         let peers = host.peers.lock().map_err(|_| "Room participants unavailable")?;
-        let Some(successor_id)=mesh::successor(&peers)else{return Ok(false)};
+        if host.transferring.load(Ordering::Acquire) || !host.running.load(Ordering::Acquire){return Ok(false);}
+        let successor_id=if let Some(id)=appointed{
+            if !peers.get(&id).is_some_and(|(_,_,r)|!r.visitor)
+                || host.rules.lock().unwrap().delegate!=Some(id){
+                return Err("Delegation expired / انتهى التفويض".into());
+            }
+            if peers.values().any(|(_,_,r)|r.visitor){
+                return Err("Wait for the visitor to leave / استنى الضيف المؤقت يخرج".into());
+            }
+            id
+        }else if let Some(id)=mesh::successor(&peers){id}else{return Ok(false)};
         let (_,successor,route)=&peers[&successor_id];
         let address=route.target.clone();
         let mut transfer=Transfer{blocked:host.blocked.lock().unwrap().clone(),cover:host.cover.lock().unwrap().clone(),alias:successor.name.clone(),rules:host.rules.lock().unwrap().clone(),..Default::default()};
-        transfer.rules.moderators.remove(&successor_id);
-        transfer.rules.muted.remove(&0);
-        if transfer.rules.muted.remove(&successor_id){transfer.rules.muted.insert(0);}
+        transfer.rules.succession(successor_id,appointed.is_some());
+        let mut return_token=String::new();
+        if appointed.is_some(){
+            let mut former=host.local.clone();
+            former.id=successor_id;
+            former.color = *host.local_color.lock().unwrap();
+            former.avatar=host.local_avatar.lock().unwrap().clone();
+            let mut bytes=[0;16];
+            getrandom::getrandom(&mut bytes).map_err(|_|"Cannot issue return seat")?;
+            return_token=format!("{:032x}",u128::from_le_bytes(bytes));
+            transfer.seats.insert(return_token.clone(),former);
+        }
         for (&id,(_,member,route)) in peers.iter(){
             if route.visitor || id==successor_id {continue;}
             let mut bytes=[0u8;16];
@@ -1385,14 +1439,16 @@ impl OnlineSession {
         let snapshot = host.project.lock().map_err(|_| "Room project unavailable")?
             .clone();
         let mut snapshot = public_project(snapshot);
-        owned_layers::promote(&mut snapshot,successor_id);
+        if appointed.is_some() {
+            owned_layers::swap_host(&mut snapshot,successor_id);
+        }else{owned_layers::promote(&mut snapshot,successor_id);}
         let mut transfers = Vec::new();
         for (&id, (tx, _, route)) in peers.iter() {
             if route.visitor {continue;}
             let promote = id == successor_id;
             let packet = Packet::HostHandoff {
                 address: address.clone(), promote,
-                title: self.title.clone(), room_code: self.room_code.clone(),
+                title: host.title.clone(), room_code: host.room_code.clone(),
                 limit: host.limit,
                 transfer: if promote {transfer.clone()} else {
                     let token=transfer.seats.iter().find(|(_,m)|m.id==id).ok_or("Missing seat")?.0.clone();
@@ -1419,7 +1475,17 @@ impl OnlineSession {
             let Ok(id)=receipts.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {break};
             ready|=id==successor_id;
         }
-        if !ready {return Err("New host did not confirm receipt in time".into());}
+        if !ready {
+            host.transferring.store(false,Ordering::Release);
+            return Err("New host did not confirm receipt in time".into());
+        }
+        if appointed.is_some(){
+            let _=host.events.send(OnlineEvent::HostHandoff{
+                address,promote:false,title:host.title.clone(),room_code:host.room_code.clone(),
+                limit:host.limit,project:None,transfer:Box::new(Transfer{token:return_token,..Default::default()})
+            });
+            if let Some(wake)=host.cursor_wake.get(){wake();}
+        }
         Ok(true)
     }
 

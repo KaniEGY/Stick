@@ -11,7 +11,7 @@ pub(super) struct Probe {
     last: Option<(Instant, u16)>,
 }
 impl Probe {
-    fn begin(&mut self, now: Instant) -> u32 {
+    pub(super) fn begin(&mut self, now: Instant) -> u32 {
         self.seq = self.seq.wrapping_add(1);
         self.pending = Some(now);
         self.seq
@@ -88,14 +88,7 @@ impl OnlineSession {
             .iter()
             .filter_map(|(&id, (_, _, r))| Some((id, r.probe.as_ref()?.value(now)?)))
             .collect();
-        // Avoid churn when jitter swaps two otherwise similar candidates.
-        if h.succession.load(Ordering::Acquire) && values.len()==peers.len() && values.len()>=2 {
-            let current = h.designated.lock().ok().and_then(|v|*v);
-            if let (Some(old), Some(new))=(current,mesh::successor(&peers)) {
-                let latency=|id|values.iter().find(|v|v.0==id).map(|v|v.1).unwrap_or(u16::MAX);
-                if latency(new).saturating_add(30)<latency(old) {h.announce_network(&peers);}
-            }
-        }
+        h.reconsider_backup(&peers);
         for (tx, _, route) in peers.values_mut() {
             if let Some(probe) = &mut route.probe {
                 if probe

@@ -1,6 +1,7 @@
 //! Opus VoIP, mono, 20 ms. Audio is optional and never saved to a document.
 //! Only the capture worker encodes, and only the playback worker decodes.
 //! The device callbacks never wait for a network read or a codec.
+mod cleanup;
 use super::*;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -11,6 +12,7 @@ use std::sync::atomic::AtomicU8;
 /// These controls belong to this listener only. No settings or meter readings
 /// are carried in a voice packet or written into the project.
 struct Levels {
+    denoise: AtomicBool,
     volume: AtomicU8,
     peak: AtomicU8,
     individual: Mutex<HashMap<u64, (u8, bool)>>,
@@ -19,6 +21,7 @@ struct Levels {
 impl Default for Levels {
     fn default() -> Self {
         Self {
+            denoise: AtomicBool::new(true),
             volume: AtomicU8::new(85),
             peak: AtomicU8::new(0),
             talking: Default::default(),
@@ -435,13 +438,19 @@ fn record(
     if !active.load(Ordering::Acquire) || !running.load(Ordering::Acquire) {
         return Ok(());
     }
+    let mut filter = cleanup::Cleanup::default();
     stream.play().map_err(|e| e.to_string())?;
     while active.load(Ordering::Acquire) && running.load(Ordering::Acquire) {
         if err.load(Ordering::Acquire) {
             return Err("Microphone disconnected".into());
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(data) if active.load(Ordering::Acquire) && running.load(Ordering::Acquire) => {
+            Ok(mut data) if active.load(Ordering::Acquire) && running.load(Ordering::Acquire) => {
+                if levels.denoise.load(Ordering::Relaxed) {
+                    filter.process(&mut data);
+                } else {
+                    filter = cleanup::Cleanup::default();
+                }
                 levels.sample(&data);
                 let mut buf = [0; MAX_BYTES];
                 let size = enc
@@ -563,6 +572,12 @@ impl OnlineSession {
         } else {
             self.hearing() && self.devices.levels.speaking(id, Instant::now())
         }
+    }
+    pub(crate) fn denoise(&self) -> bool {
+        self.devices.levels.denoise.load(Ordering::Relaxed)
+    }
+    pub(crate) fn set_denoise(&self, enabled: bool) {
+        self.devices.levels.denoise.store(enabled, Ordering::Relaxed);
     }
     pub(crate) fn mic_level(&self) -> u8 {
         if self.mic() {

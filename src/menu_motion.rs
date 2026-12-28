@@ -20,7 +20,61 @@ fn reusable(shape: &egui::Shape) -> bool {
         _ => shape.texture_id() == egui::TextureId::default(),
     }
 }
+// egui-wgpu 0.29 destroys freed textures before submitting the render
+// commands. Keep the last handle until a later frame, including when
+// egui performs a second sizing pass in the same frame.
+#[derive(Clone, Default)]
+struct Retired(Vec<(u64, egui::TextureHandle)>);
+
+pub fn retire(ctx: &Context, preview: egui::TextureHandle) {
+    let after = ctx
+        .cumulative_pass_nr()
+        .saturating_add(ctx.options(|o| o.max_passes.get() as u64));
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<Retired>(egui::Id::new("stick-retired"))
+            .0
+            .push((after, preview));
+    });
+    ctx.request_repaint();
+}
+
+// Read the drag handles before the window moves or closes. Resize edges
+// extend *outside* area_rect and thus escape layer_id_at on their own.
+pub fn window_bounds(ctx: &Context) -> Vec<egui::Rect> {
+    let style = ctx.style();
+    let margin = style
+        .interaction
+        .resize_grab_radius_corner
+        .max(style.interaction.resize_grab_radius_side)
+        + 1.;
+    ctx.memory(|m| {
+        m.layer_ids()
+            .filter(|id| {
+                matches!(id.order, Order::Middle | Order::Foreground) && m.areas().is_visible(id)
+            })
+            .filter_map(|id| m.area_rect(id.id))
+            .map(|r| r.expand(margin))
+            .collect()
+    })
+}
+
 pub fn install(ctx: &Context) {
+    ctx.on_begin_pass(
+        "Stick texture retirement",
+        Arc::new(|ctx| {
+            let now = ctx.cumulative_pass_nr();
+            let pending = ctx.data_mut(|d| {
+                let q = &mut d
+                    .get_temp_mut_or_default::<Retired>(egui::Id::new("stick-retired"))
+                    .0;
+                q.retain(|(after, _)| now < *after);
+                !q.is_empty()
+            });
+            if pending {
+                ctx.request_repaint();
+            }
+        }),
+    );
     let memory = Mutex::new(HashMap::<LayerId, Overlay>::new());
     ctx.on_end_pass(
         "Stick menus",
@@ -41,6 +95,12 @@ pub fn install(ctx: &Context) {
             let Ok(mut overlays) = memory.lock() else {
                 return;
             };
+            // A captured pointer already schedules new paints. Do not duplicate
+            // text meshes while dragging a panel or scrubbing a slider.
+            if ctx.dragged_id().is_some() {
+                overlays.clear();
+                return;
+            }
             let mut animate = false;
             ctx.graphics_mut(|g| {
                 for id in &ids {

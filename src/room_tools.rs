@@ -65,7 +65,7 @@ pub(crate) struct Tools {
     pub offline: bool,
     picker:Picker,
     requests: std::collections::VecDeque<u64>,
-    sent: Option<std::time::Instant>,
+    delegate_confirm: Option<(u64, String)>,
     block: Option<(u64, String)>,
     reason: String,
     amount: u32,
@@ -83,7 +83,6 @@ impl Tools {
         }
     }
     pub fn decision(&mut self, lang: AppLang, yes: bool) {
-        self.sent = None;
         self.error.clear();
         self.notice = Some(if yes {
             tr(
@@ -155,7 +154,11 @@ impl Tools {
                         }
                     }
                 });
-                if self.picker.open{self.picker.view(ui,s,lang,&mut self.error);}
+                if self.picker.open{
+                    self.picker.view(ui,s,lang,&mut self.error);
+                    let mut clean=s.denoise();
+                    if ui.checkbox(&mut clean,t("Reduce mic noise","تقليل ضوضاء المايك")).changed(){s.set_denoise(clean);}
+                }
                 if s.mic() {
                     let peak = s.mic_level();
                     let color = if peak >= 97 {
@@ -190,23 +193,14 @@ impl Tools {
                         studio_ui::MINT,
                         t("Room admin • active", "أدمن الغرفة • الصلاحيات مفعّلة"),
                     );
-                } else if !s.is_host && vip {
-                    let pending = self.sent.is_some_and(|when| when.elapsed().as_secs() < 30);
-                    if pending {
-                        ui.label(t("Waiting for the host…", "مستني موافقة المضيف…"));
-                        ui.ctx()
-                            .request_repaint_after(std::time::Duration::from_secs(1));
-                    } else if ui
-                        .button(t("Request room admin access", "طلب صلاحيات الأدمن"))
-                        .clicked()
-                    {
-                        match s.request_moderator() {
-                            Ok(()) => {
-                                self.sent = Some(std::time::Instant::now());
-                                self.error.clear();
-                            }
-                            Err(e) => self.error = e,
-                        }
+                }
+                if !s.is_host && (s.rules.delegate==Some(id) || vip || admin) {
+                    let ready = s.rules.delegate==Some(id);
+                    if ui.add_enabled(ready,egui::Button::new(t("Take over room","استلام إدارة الروم")))
+                        .on_disabled_hover_text(t("The host must first designate you in People.","المضيف يفعّل تفويض الاستلام من الأعضاء مرة واحدة."))
+                        .clicked(){
+                        self.error=s.moderate(id,Action::TakeOver).err().unwrap_or_default();
+                        ui.close_menu();
                     }
                 }
                 if !self.error.is_empty() {
@@ -227,7 +221,10 @@ impl Tools {
                                     let color=if ms<100 {studio_ui::MINT} else if ms<220 {egui::Color32::from_rgb(245,186,79)} else {studio_ui::ROSE};
                                     ui.colored_label(color,format!("{ms} ms")).on_hover_text(t("Round trip to host","زمن الذهاب والرجوع للمضيف"));
                                 }
-                                if let Some(ms)=s.peer_ping(who){ui.colored_label(MINT,format!("P2P {ms} ms")).on_hover_text(t("Peer round trip","الزمن بين الجهازين"));}
+                                if let Some(ms)=s.peer_ping(who){
+                                    let slow=ms>crate::collab::mesh::MAX_RTT;
+                                    ui.colored_label(if slow{ROSE}else{MINT},format!("P2P {ms} ms")).on_hover_text(if slow{t("Direct sharing paused","المشاركة المباشرة متوقفة")}else{t("Peer round trip","الزمن بين الجهازين")});
+                                }
                                 if s.backup_id()==Some(who){ui.colored_label(SKY,t("Backup","بديل"));}
                                 if !silent && s.speaking(who) {
                                     ui.colored_label(studio_ui::MINT,t("Speaking","بيتكلم"));
@@ -240,6 +237,12 @@ impl Tools {
                                 }
                                 if silent {
                                     ui.colored_label(studio_ui::ROSE, t("Muted", "مكتوم"));
+                                }
+                                if s.rules.delegate==Some(who) {
+                                    ui.colored_label(SKY,t("Designated admin","أدمن مفوّض"));
+                                }
+                                if s.rules.read_only_chat.contains(&who) {
+                                    ui.small(t("Chat off","الشات مقفول"));
                                 }
                                 if !p.can_draw {
                                     ui.small(t("Viewer", "مشاهد"));
@@ -268,6 +271,16 @@ impl Tools {
                                 {
                                     action = Some((who, Action::Moderator(!moderator)));
                                 }
+                                if s.is_host && who!=0 {
+                                    if s.rules.delegate==Some(who){
+                                        if ui.small_button(t("Revoke takeover","سحب التفويض")).clicked(){
+                                            action=Some((who,Action::Delegate(false)));
+                                        }
+                                    }else if ui.small_button(t("Delegate hosting…","تفويض الاستلام…")).clicked(){
+                                        self.delegate_confirm=Some((who,p.name.clone()));
+                                        ui.close_menu();
+                                    }
+                                }
                                 if (s.is_host || admin)
                                     && (who != id || silent)
                                     && ui
@@ -281,6 +294,12 @@ impl Tools {
                                     action = Some((who, Action::Mute(!silent)));
                                 }
                                 if who != 0 && who != id && (s.is_host || (admin && !moderator)) {
+                                    if s.rules.enhanced {
+                                        let locked=s.rules.read_only_chat.contains(&who);
+                                        if ui.small_button(if locked{t("Allow chat","فتح الشات")}else{t("Stop chat","منع الشات")}).clicked(){
+                                            action=Some((who,Action::Chat(locked)));
+                                        }
+                                    }
                                     if ui
                                         .small_button(if p.can_draw {
                                             t("Stop drawing", "منع الرسم")
@@ -432,6 +451,28 @@ impl StickApp {
             return;
         };
         if s.is_host {
+            if let Some((id,name))=self.room_tools.delegate_confirm.clone(){
+                let mut close=!self.online_participants.iter().any(|p|p.id==id && p.name==name);
+                if !close {
+                    egui::Window::new(t("Delegate hosting","تفويض استلام الروم")).id("stick-delegate-host".into())
+                        .collapsible(false).show(ctx,|ui|{
+                            ui.set_width(350.);
+                            ui.strong(format!("#{}  {}",id,fix_ar(&name)));
+                            crate::room_ui::paragraph(ui,lang,
+                                "This member becomes a moderator and may take over immediately. You will rejoin as a regular member. The new host can remove you or close the room.",
+                                "العضو ده هيبقى مشرف ويقدر يستلم الروم فورًا. هترجع عضو عادي وهيقدر يطردك أو يقفل الروم.",
+                                egui::Color32::GOLD);
+                            ui.horizontal(|ui|{
+                                if ui.button(t("Cancel","إلغاء")).clicked(){close=true;}
+                                if ui.button(t("Delegate","تفويض")).clicked(){
+                                    self.room_tools.notice=s.moderate(id,Action::Delegate(true)).err();
+                                    close=true;
+                                }
+                            });
+                        });
+                }
+                if close{self.room_tools.delegate_confirm=None;}
+            }
             self.room_tools.requests.retain(|&id| {
                 !s.rules.moderators.contains(&id)
                     && self.online_participants.iter().any(|p| p.id == id)

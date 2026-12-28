@@ -40,7 +40,7 @@ pub enum Icon {
     Draw, Animate, Online, Open, Update, Help, Heart, Chat, Arrow, Settings,
     First, Back, Play, Pause, Next, Last, PreviousKey, NextKey, Delete, Extend,
     Key, Blank, Loop, Undo, Redo, Erase, Nib,
-    YouTube, Instagram, ExtraFrames, Home, Mic, Speaker, Headphones, Mixer, Muted, AddLayer, Duplicate, Up, Down, Onion, Save, Export, Fit, Motion, Palette, Dropper,
+    YouTube, Instagram, ExtraFrames, Home, Mic, Speaker, Headphones, Mixer, Muted, AddLayer, Duplicate, Up, Down, Onion, Save, Export, Fit, Motion, Reference, Palette, Dropper,
 }
 
 pub fn icon(painter:&Painter,center:Pos2,size:f32,kind:Icon,ink:C) {
@@ -114,6 +114,11 @@ pub fn icon(painter:&Painter,center:Pos2,size:f32,kind:Icon,ink:C) {
             painter.circle_filled(p(-9.,10.),1.4*s,ink);
         }
         Motion=>{path(&[(-8.,6.),(-6.,0.),(-2.,-3.),(3.,0.),(8.,-6.)]);for (x,y) in [(-8.,6.),(8.,-6.)]{painter.circle_filled(p(x,y),3.*s,ink);}}
+        Reference=>{
+            painter.rect_stroke(Rect::from_min_max(p(-10.,-8.),p(10.,8.)),2.4*s,line);
+            painter.circle_filled(p(4.5,-3.3),1.95*s,ink);
+            path(&[(-9.5,4.5),(-3.,-2.5),(2.,3.),(5.,0.),(9.5,5.)]);
+        }
         Palette=>{for (x,y) in [(-5.,-5.),(5.,-5.),(5.,5.),(-5.,5.)]{painter.circle_stroke(p(x,y),3.5*s,line);}}
         Draw=>{
             path(&[(-8.,3.),(4.,-9.),(6.,-9.),(9.,-6.),(9.,-4.),(-3.,8.),(-10.,10.),(-8.,3.),(-3.,8.)]);
