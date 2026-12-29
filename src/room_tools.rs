@@ -69,6 +69,7 @@ pub(crate) struct Tools {
     give_confirm: Option<(u64, String)>,
     pub(crate) announced: Option<u64>,
     pub(crate) giving: bool,
+    pub(crate) takeover_since: Option<std::time::Instant>,
     block: Option<(u64, String)>,
     reason: String,
     amount: u32,
@@ -107,6 +108,7 @@ impl Tools {
         lang: AppLang,
         s: &OnlineSession,
         people: &[Participant],
+        staff: Option<&crate::collab::Staff>,
     ) {
         let t = |en: &str, ar: &str| tr(lang, en, ar);
         let id = s.member_id();
@@ -197,12 +199,33 @@ impl Tools {
                         else {t("Moderator • active", "صلاحيات الإشراف مفعّلة")},
                     );
                 }
-                if !s.is_host && admin && s.rules.delegate==Some(id) {
-                    let caption=if s.rules.active_admin==Some(id){t("Admin • Take control","أدمن • استلام الروم")}
-                        else{t("Accept hosting","استلام الاستضافة")};
-                    if ui.button(egui::RichText::new(caption).strong().color(egui::Color32::GOLD)).clicked() {
-                        self.error=s.moderate(id,Action::TakeOver).err().unwrap_or_default();
-                        ui.close_menu();
+                // Keep handback reachable on small screens and in long rosters.
+                if s.is_host {
+                    if let Some(previous)=people.iter().find(|p| p.id!=0 &&
+                        Some(p.id)==s.rules.former_host && Some(p.id)!=s.rules.visitor) {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button(egui::RichText::new(t("Return hosting","رجّع الاستضافة"))
+                                .strong().color(egui::Color32::GOLD)).clicked() {
+                                self.give_confirm=Some((previous.id,previous.name.clone()));
+                                ui.close_menu();
+                            }
+                            ui.label(fix_ar(&previous.name));
+                        });
+                    }
+                }
+                let activate=staff.is_some() && s.can_activate_here();
+                if !s.is_host && ((admin && s.rules.delegate==Some(id)) || activate) {
+                    let caption=if s.rules.active_admin==Some(id) || activate {
+                        t("Admin • Take control","أدمن • استلام الروم")
+                    } else {t("Accept hosting","استلام الاستضافة")};
+                    let pending=self.takeover_since.is_some_and(|at|at.elapsed()<std::time::Duration::from_secs(10));
+                    let title=if pending {t("Transferring…","جاري الاستلام…")}else{caption};
+                    if ui.add_enabled(!pending,egui::Button::new(egui::RichText::new(title).strong().color(egui::Color32::GOLD)))
+                        .on_hover_text(t("Take over and notify everyone. No approval needed.","هتستلم الروم فورًا ويظهر تنبيه للكل من غير طلب موافقة.")).clicked() {
+                        match s.take_control(staff) {
+                            Ok(())=>{self.error.clear();self.takeover_since=Some(std::time::Instant::now());ui.close_menu();}
+                            Err(e)=>self.error=e,
+                        }
                     }
                 }
                 if !self.error.is_empty() {
@@ -245,6 +268,9 @@ impl Tools {
                                 } else if s.rules.delegate==Some(who) {
                                     ui.colored_label(SKY,t("Hosting delegate","مفوّض بالاستضافة"));
                                 }
+                                if s.rules.visitor==Some(who) {
+                                    ui.small(t("Temporary visitor","ضيف مؤقت"));
+                                }
                                 if s.rules.read_only_chat.contains(&who) {
                                     ui.small(t("Chat off","الشات مقفول"));
                                 }
@@ -275,11 +301,9 @@ impl Tools {
                                 {
                                     action = Some((who, Action::Moderator(!moderator)));
                                 }
-                                if s.is_host && who!=0 {
-                                    let label=if s.rules.former_host==Some(who) {
-                                        t("Return hosting","رجّع الاستضافة")
-                                    } else {t("Make host","تعيين مضيف")};
-                                    if ui.small_button(label).clicked(){
+                                if s.is_host && who!=0 && s.rules.visitor!=Some(who) {
+                                    if s.rules.former_host!=Some(who)
+                                        && ui.small_button(t("Make host","تعيين مضيف")).clicked(){
                                         self.give_confirm=Some((who,p.name.clone()));
                                         ui.close_menu();
                                     }
@@ -292,7 +316,7 @@ impl Tools {
                                         ui.close_menu();
                                     }
                                 }
-                                if (s.is_host || admin)
+                                if (s.is_host || (admin && (s.rules.active_admin!=Some(who) || who==id)))
                                     && (who != id || silent)
                                     && ui
                                         .small_button(if silent {
@@ -469,7 +493,11 @@ impl StickApp {
                         .collapsible(false).show(ctx,|ui|{
                             ui.set_width(325.);
                             ui.strong(format!("#{}  {}",id,fix_ar(&name)));
-                            ui.label(t("This member will control the room. You will rejoin as a member.","العضو ده هيستلم إدارة الغرفة وهترجع عضو عادي."));
+                            ui.label(if s.rules.active_admin==Some(0) {
+                                t("This member will host. You will keep admin access.","العضو ده هيستلم الاستضافة وهتفضل معاك صلاحيات الأدمن.")
+                            }else{
+                                t("This member will control the room. You will rejoin as a member.","العضو ده هيستلم إدارة الغرفة وهترجع عضو عادي.")
+                            });
                             ui.horizontal(|ui|{
                                 if ui.button(t("Cancel","إلغاء")).clicked(){close=true;}
                                 if ui.button(t("Transfer","نقل الاستضافة")).clicked(){

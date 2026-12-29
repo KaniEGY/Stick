@@ -2519,13 +2519,22 @@ impl StickApp {
                 OnlineEvent::TakeOver(id)=>{
                     if let Some(s)=self.online_session.as_ref().filter(|s|s.is_host) {
                         if let Err(e)=s.sync_local_changes(&self.project).and_then(|_|s.transfer_to_delegate(id)) {
+                            s.report_transfer_error(id,&e);
                             self.room_tools.notice=Some(e);
                         }
                     }
                 }
                 OnlineEvent::ModeratorRequest(id)=>self.room_tools.request(id),
                 OnlineEvent::Decision(yes)=>self.room_tools.decision(self.config.lang,yes),
-                OnlineEvent::ControlError(e)=>{self.room_tools.giving=false;self.room_tools.notice=Some(e);},
+                OnlineEvent::ControlError(e)=>{
+                    self.room_tools.giving=false;
+                    self.room_tools.takeover_since=None;
+                    self.room_tools.notice=Some(match e.as_str() {
+                        "No authorized admin seat"=>tr_notice(self.config.lang,"Admin access is unavailable or already in use.","صلاحيات الأدمن غير متاحة أو مع أدمن تاني."),
+                        "Room is moving"=>tr_notice(self.config.lang,"The room is changing hosts.","جاري نقل استضافة الروم."),
+                        _=>e,
+                    });
+                },
                 OnlineEvent::Rules(rules)=>{
                     if let Some(s)=&mut self.online_session{
                         s.rules=rules;
@@ -2693,7 +2702,9 @@ impl StickApp {
                     let voluntary=self.room_tools.giving;
                     self.room_tools=Default::default();
                     if old.is_host && !promote {
-                        self.room_tools.notice=Some(if voluntary {
+                        self.room_tools.notice=Some(if voluntary && old.rules.active_admin==Some(0) {
+                            tr_notice(self.config.lang,"Hosting transferred. You still have admin access.","نقلت الاستضافة وصلاحيات الأدمن لسه معاك.")
+                        } else if voluntary {
                             tr_notice(self.config.lang,"Hosting transferred. You are now a member.","تم نقل الاستضافة. رجعت عضو عادي.")
                         } else if old.rules.active_admin.is_some() {
                             tr_notice(self.config.lang,"The admin took over the room. You are now a member.","الأدمن استلم منك الروم. رجعت عضو عادي.")
@@ -7964,7 +7975,7 @@ impl eframe::App for StickApp {
                     ui.colored_label(egui::Color32::from_rgb(60, 210, 160), tr(lang, "ONLINE", "أونلاين"));
                     ui.label(format!("{}  •  {}", fix_ar(&title), self.online_members));
                     self.extras.chat.button(ui,lang);
-                    self.room_tools.button(ui,lang,session,&self.online_participants);
+                    self.room_tools.button(ui,lang,session,&self.online_participants,self.extras.staff.as_ref());
                     if session.rules.managed {
                         ui.colored_label(egui::Color32::GOLD,tr(lang,"Managed","بإدارة Stick"));
                     }

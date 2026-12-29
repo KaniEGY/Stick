@@ -172,7 +172,7 @@ impl StickApp {
     }
     pub fn vip_star(&mut self, ui: &mut egui::Ui, lang: AppLang) {
         let (r, hit) = ui.allocate_exact_size(vec2(32., 29.), egui::Sense::click());
-        let active = self.config.vip() || hit.hovered();
+        let active = self.extras.staff.is_some() || hit.hovered();
         let p = ui.painter();
         p.rect_filled(r, 7., if active { DIM } else { C::from_rgb(53, 43, 31) });
         let at = |i: usize| {
@@ -190,7 +190,11 @@ impl StickApp {
             ));
         }
         if hit
-            .on_hover_text(tr(lang, "Admin code", "كود الأدمن"))
+            .on_hover_text(if self.extras.staff.is_some(){
+                tr(lang,"Admin mode active","وضع الأدمن مفعّل")
+            }else{
+                tr(lang,"Activate admin code","تفعيل كود الأدمن")
+            })
             .clicked()
         {
             self.extras.vip_open = true;
@@ -250,7 +254,7 @@ impl StickApp {
                     ui.separator();
                     if self.extras.staff.is_some() {
                         ui.label(tr(lang, "Admin mode enabled", "وضع الأدمن مفعّل"));
-                        ui.label(tr(lang,"In a managed room choose Join as admin. Open People to take over.","اختار دخول كأدمن في غرفة بتسمح بإدارة Stick. من الأعضاء تقدر تستلم الروم."));
+                        ui.label(tr(lang,"In a managed room use People → Admin • Take control. No additional approval is needed.","في الروم المُدارة افتح الأعضاء واختار «أدمن • استلام الروم» من غير طلب موافقة."));
                         if ui
                             .button(tr(lang, "Deactivate admin mode", "إلغاء وضع الأدمن"))
                             .clicked()

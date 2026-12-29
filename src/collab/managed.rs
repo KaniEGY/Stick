@@ -185,6 +185,98 @@ impl OnlineSession {
     }
 }
 
+// A regular member may use the same verified role without disconnecting.
+// Keep this operation separate from the legacy moderator request. Neither
+// the member id nor the endpoint is taken from the command's payload.
+impl HostShared {
+    pub(super) fn send_control_error(&self, id: u64, reason: &str) {
+        if let Ok(peers) = self.peers.lock() {
+            if let Some((tx, _, _)) = peers.get(&id) {
+                let message = if reason.len() < 256 {
+                    reason
+                } else {
+                    "Room action failed"
+                };
+                let _ = tx.send(Packet::ControlError(message.into()));
+            }
+        }
+    }
+
+    pub(super) fn activate_staff(
+        &self,
+        id: u64,
+        challenge: &str,
+        response: &str,
+    ) -> Result<(), String> {
+        const DENIED: &str = "No authorized admin seat";
+        if response.len() > 128
+            || !self
+                .rules
+                .lock()
+                .is_ok_and(|r| r.in_room_admin && r.managed)
+        {
+            return Err(DENIED.into());
+        }
+        {
+            let _gate = self.edit_order.lock().map_err(|_| "Room unavailable")?;
+            if self.transferring.load(Ordering::Acquire) || !self.running.load(Ordering::Acquire) {
+                return Err("Room is moving".into());
+            }
+            let peers = self.peers.lock().map_err(|_| "Room unavailable")?;
+            let (_, _, route) = peers.get(&id).ok_or("Member left")?;
+            if route.visitor
+                || !verify_staff(
+                    &format!("in-room/{id}/{challenge}"),
+                    &route.target,
+                    response,
+                )
+                || !self
+                    .rules
+                    .lock()
+                    .map_err(|_| "Room unavailable")?
+                    .admit_admin(id)
+            {
+                return Err(DENIED.into());
+            }
+            drop(peers);
+            self.publish_rules();
+            self.announce_members();
+        }
+        self.moderate(id, id, control::Action::TakeOver)
+    }
+}
+
+impl OnlineSession {
+    pub(crate) fn can_activate_here(&self) -> bool {
+        self.internet
+            && !self.is_host
+            && self.rules.managed
+            && self.rules.in_room_admin
+            && self.rules.active_admin.is_none()
+            && self.rules.delegate.is_none()
+            && self.rules.visitor != Some(self.member_id())
+            && self.admission.get().is_some()
+    }
+
+    pub(crate) fn take_control(&self, staff: Option<&Staff>) -> Result<(), String> {
+        let id = self.member_id();
+        if self.rules.delegate == Some(id) && self.rules.moderators.contains(&id) {
+            return self.moderate(id, control::Action::TakeOver);
+        }
+        if !self.can_activate_here() {
+            return Err("No authorized admin seat".into());
+        }
+        let staff = staff.ok_or("Activate admin mode first")?;
+        let (nonce, route) = self.admission.get().ok_or("Offline")?;
+        let response = staff.response(&format!("in-room/{id}/{nonce}"), route);
+        self.outgoing
+            .as_ref()
+            .ok_or("Offline")?
+            .send(Packet::ActivateStaff { response })
+            .map_err(|_| "Offline".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

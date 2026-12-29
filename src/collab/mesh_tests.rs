@@ -1,5 +1,5 @@
 use super::*;
-struct Reset;
+pub(super) struct Reset;
 impl Drop for Reset {
     fn drop(&mut self) {
         crate::internet::use_loopback(false);
@@ -41,7 +41,7 @@ fn room() -> Result<(OnlineSession, String, AniProject), String> {
     };
     Ok((h, addr, doc))
 }
-fn join(target: &str, name: &str, doc: &AniProject) -> Result<OnlineSession, String> {
+pub(super) fn join(target: &str, name: &str, doc: &AniProject) -> Result<OnlineSession, String> {
     let mut s = OnlineSession::join_assisted(
         target.into(),
         "9876".into(),
@@ -413,7 +413,7 @@ fn swap_hosts_preserves_distinct_drawing_ownership() {
     owned_layers::swap_host(&mut p, 2);
     assert_eq!(p, original);
 }
-fn wait_address(host:&OnlineSession) -> String {
+pub(super) fn wait_address(host:&OnlineSession) -> String {
     until(||host.internet_invite.lock().unwrap().is_some());
     let url=host.internet_invite.lock().unwrap().clone().unwrap();
     url

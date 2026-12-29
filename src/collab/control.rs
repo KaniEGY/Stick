@@ -8,12 +8,18 @@ pub(crate) struct Rules {
     // Chosen by the room creator, never by an arriving participant.
     #[serde(default)]
     pub managed: bool,
+    // Feature negotiation for members joining with the normal password.
+    #[serde(default)]
+    pub in_room_admin: bool,
     #[serde(default)]
     pub former_host: Option<u64>,
     // Only a verified managed-room admission can set this. Zero identifies
     // the current host. Ordinary moderators and delegates are distinct.
     #[serde(default)]
     pub active_admin: Option<u64>,
+    /// A temporary visitor never inherits hosting, including on a redirect.
+    #[serde(default)]
+    pub visitor: Option<u64>,
     pub moderators: HashSet<u64>,
     pub muted: HashSet<u64>,
     #[serde(default)]
@@ -27,8 +33,18 @@ pub(crate) struct Rules {
 }
 
 impl Rules {
+    pub(super) fn admit_admin(&mut self, id:u64) -> bool {
+        if !self.managed || id==0 || self.visitor==Some(id) || self.active_admin.is_some() || self.delegate.is_some() {
+            return false;
+        }
+        self.moderators.insert(id);
+        self.delegate=Some(id);
+        self.active_admin=Some(id);
+        true
+    }
     pub(super) fn valid(&self) -> bool {
-        self.active_admin.is_none_or(|id| self.managed && (id==0 || self.delegate==Some(id)))
+        self.visitor.is_none_or(|id| id!=0 && self.delegate!=Some(id) && self.active_admin!=Some(id))
+            && self.active_admin.is_none_or(|id| self.managed && (id==0 || self.delegate==Some(id)))
             && self.muted.len() <= MAX_MEMBERS + 1
             && self.moderators.len() <= MAX_MEMBERS
             && self.read_only_chat.len() <= MAX_MEMBERS + 1
@@ -37,6 +53,7 @@ impl Rules {
                 .is_none_or(|id| id != 0 && self.moderators.contains(&id))
     }
     pub(super) fn forget(&mut self, id: u64) {
+        if self.visitor==Some(id) {self.visitor=None;}
         if self.active_admin==Some(id) {self.active_admin=None;}
         if self.former_host==Some(id) {self.former_host=None;}
         self.muted.remove(&id);
@@ -164,6 +181,9 @@ impl HostShared {
         }
         if self.transferring.load(Ordering::Acquire) {
             return Err("Room is moving".into());
+        }
+        if actor!=0 && actor!=id && rules.active_admin==Some(id) {
+            return Err("Only the admin can change their own controls".into());
         }
         match action {
             Action::Delegate(on) if actor == 0 && id != 0 && !rules.managed && !peers[&id].2.visitor => {

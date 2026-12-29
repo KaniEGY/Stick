@@ -241,7 +241,7 @@ impl StickApp {
                         }
                     }
                     let selected=self.room_view.selected==room.address;
-                    if ui.add_enabled(room.protocol==collab::PROTOCOL && (room.members<room.limit || self.config.vip()),egui::SelectableLabel::new(selected,caption)).clicked(){
+                    if ui.add_enabled(room.protocol==collab::PROTOCOL && (room.members<room.limit || self.extras.staff.is_some()),egui::SelectableLabel::new(selected,caption)).clicked(){
                         self.room_view.selected=room.address;
                         self.online_code_input=room.room_code;
                         self.online_password.clear();
@@ -507,7 +507,7 @@ impl StickApp {
             1=>selected.is_some_and(|r|r.managed),
             _=>false,
         };
-        let allow_request=!creating && !managed && self.config.vip() && match self.room_view.tab {
+        let allow_request=!creating && !managed && self.extras.staff.is_some() && match self.room_view.tab {
             0=>online_invite::parse_invite(&self.online_invite_input).is_ok(),
             1=>selected.is_some_and(|r|r.locked || r.members>=r.limit),
             _=>false,
@@ -516,7 +516,7 @@ impl StickApp {
             if let Err(e)=self.room_action(false,false,true){self.online_message=e;}
             return;
         }
-        if allow_request && ui.button(egui::RichText::new(label("Ask to visit","طلب دخول كضيف")).color(C::from_rgb(255,204,95))).clicked(){
+        if allow_request && ui.button(egui::RichText::new(label("Visit as guest • host approval","ضيف فقط • بموافقة المضيف")).color(C::from_rgb(255,204,95))).clicked(){
             if let Err(e)=self.room_action(false,true,false){self.online_message=e;}
             return;
         }
@@ -604,8 +604,8 @@ const ROOM_STEPS:[Step;8]=[
     "احفظ شغلك. اختار انضمام لغرفة والصق الرابط كامل واكتب كلمة السر لو الغرفة مقفولة. اتصال الإنترنت بيستخدم خوادم ربط خارجية، والمشاركين ممكن يشوفوا عنوان جهازك."),
     (Icon::Settings,"04   Permissions","٤   صلاحيات الأعضاء","Open People to mute, disable chat, restrict drawing or remove members. Delegate hosting lets one trusted member take over and return you to a regular seat.",
     "افتح الأعضاء للكتم أو منع الشات والرسم أو الطرد. «تفويض الاستلام» يسمح لعضو موثوق يستلم الروم وترجع عضو عادي."),
-    (Icon::RoomJoin,"Managed rooms","الغرف المُدارة","Only enable Stick admin access for supervised rooms. Anyone with the shared code can enter without a password. Use the star, Join as admin and People → Admin • Take control. Everyone sees a notice.",
-    "فعّل إدارة Stick للغرف المخصّصة للإشراف بس. أي حد معاه الكود يقدر يدخل من غير باسورد. فعّل الكود من النجمة، اختار دخول كأدمن، ومن الأعضاء استلم الروم. الكل هيشوف تنبيه."),
+    (Icon::RoomJoin,"Managed rooms","الغرف المُدارة","Only enable Stick admin access for supervised rooms. Anyone with the shared code can enter without a password. Activate from the star. Choose People → Admin • Take control even after a regular password join. Everyone is notified. No host approval is required.",
+    "فعّل إدارة Stick للغرف المخصّصة للإشراف بس. أي حد معاه الكود يقدر يدخل من غير باسورد. فعّل الكود من النجمة، ومن الأعضاء استلم الروم من غير طلب موافقة حتى لو دخلت بالباسورد. الكل هيشوف تنبيه."),
     (Icon::Loop,"05   Leave","٥   نقل الاستضافة","The first eligible member takes over. Automatic recovery after a sudden loss needs all peers connected and sharing, and a backup at 150 ms or less. Copy a new invite after a transfer.",
     "أول عضو مؤهّل بيستلم الاستضافة. لو المضيف فصل فجأة، لازم كل الأجهزة تكون مشاركة ومتصلة ببعض وبنج البديل ١٥٠ مللي ثانية أو أقل. انسخ دعوة جديدة بعد النقل."),
     (Icon::Help,"Local network","الشبكة المحلية","Use room search, the 8-digit code or a direct address on a trusted network. LAN uses TCP 47554 and UDP 47553. Keep the firewall enabled. Tailscale is optional.",

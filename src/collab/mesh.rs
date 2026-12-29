@@ -433,7 +433,7 @@ impl OnlineSession {
     }
 }
 
-type Members = HashMap<u64, (mpsc::Sender<Packet>, Participant, Route)>;
+
 fn members(p: &Members) -> Vec<Node> {
     p.iter()
         .filter(|(_, (_, _, r))| r.assist)
@@ -538,6 +538,7 @@ impl HostShared {
             rules: self.rules.lock().ok()?.clone(),
             ..Default::default()
         };
+        self.drop_missing_roles(&mut transfer.rules);
         transfer.rules.succession(next, false);
         for (&id, (_, user, _)) in p {
             if id == next {
