@@ -357,6 +357,8 @@ impl StickApp {
             if studio_ui::control(ui,Icon::Help,&label("Room guide","دليل الغرف"),LILAC,true,false).clicked(){
                 self.show_online_guide=true;
             }
+            self.vip_star(ui,lang);
+            if self.extras.staff.is_some() {ui.colored_label(C::GOLD,label("Admin enabled","الأدمن مفعّل"));}
         });
         if matches!(self.online_page,ChooseMode) {
             self.online_page=CreateRoom;
@@ -488,6 +490,10 @@ impl StickApp {
                         "أي حد معاه كود الأدمن المشترك يقدر يدخل من غير باسورد الغرفة ويستلم إدارتها بالكامل. فعّلها بس للغرف المخصّصة للإشراف.",ROSE);
                 }
             }else{
+                if self.extras.staff.is_some() && self.room_view.tab==1 && selected.is_some_and(|r|!r.managed) {
+                    paragraph(ui,lang,"Private room. Admin entry is disabled. For supervised rooms the creator must enable Allow Stick admin access when creating the room.",
+                        "الروم دي من غير إدارة Stick. الدخول العادي بشروطها. للروم المُدارة، المضيف يفعّل «السماح بإدارة Stick» وقت الإنشاء.",C::GOLD);
+                }
                 if self.room_view.tab==1 && selected.is_some_and(|r|r.managed) {
                     paragraph(ui,lang,"Managed room · a code holder can join and take over, even if locked.",
                         "غرفة مُدارة • حامل كود الأدمن يقدر يدخل ويستلمها حتى لو مقفولة.",SKY);
@@ -512,6 +518,10 @@ impl StickApp {
             1=>selected.is_some_and(|r|r.locked || r.members>=r.limit),
             _=>false,
         };
+        if managed && self.room_view.tab==0 {
+            paragraph(ui,lang,"Admin entry requires a managed room. The invite alone cannot tell you the room policy.",
+                "دخول الأدمن متاح في الروم المُدارة بس. رابط الدعوة لوحده ما بيحددش نوع الروم.",C::GOLD);
+        }
         if managed && ui.add_sized([ui.available_width(),35.],egui::Button::new(RichText::new(label("Join as admin","دخول كأدمن")).color(C::GOLD))).clicked() {
             if let Err(e)=self.room_action(false,false,true){self.online_message=e;}
             return;
@@ -530,7 +540,7 @@ impl StickApp {
         }
         if !self.online_message.is_empty(){
             let msg=match self.online_message.as_str() {
-                "No authorized admin seat"=>label("Private room or admin seat taken","غرفة خاصة أو مقعد الأدمن مشغول"),
+                "No authorized admin seat"=>label("Stick management is off or another admin is active.","إدارة Stick مقفولة أو في أدمن تاني جوه الروم."),
                 "Incorrect room password"=>label("Incorrect room password","كلمة السر مش صحيحة"),
                 "Internet relay unavailable. Try LAN."|"No supported relay available"=>label("Cannot reach the relay. Retry or choose LAN.","خادم الربط مش متاح. جرّب تاني أو اختار الشبكة المحلية."),
                 "Internet room unreachable. Ask for a fresh invitation or try LAN."=>label("Ask for a fresh invitation or try LAN.","اطلب دعوة جديدة من المضيف أو جرّب الشبكة المحلية."),
@@ -604,8 +614,8 @@ const ROOM_STEPS:[Step;8]=[
     "احفظ شغلك. اختار انضمام لغرفة والصق الرابط كامل واكتب كلمة السر لو الغرفة مقفولة. اتصال الإنترنت بيستخدم خوادم ربط خارجية، والمشاركين ممكن يشوفوا عنوان جهازك."),
     (Icon::Settings,"04   Permissions","٤   صلاحيات الأعضاء","Open People to mute, disable chat, restrict drawing or remove members. Delegate hosting lets one trusted member take over and return you to a regular seat.",
     "افتح الأعضاء للكتم أو منع الشات والرسم أو الطرد. «تفويض الاستلام» يسمح لعضو موثوق يستلم الروم وترجع عضو عادي."),
-    (Icon::RoomJoin,"Managed rooms","الغرف المُدارة","Only enable Stick admin access for supervised rooms. Anyone with the shared code can enter without a password. Activate from the star. Choose People → Admin • Take control even after a regular password join. Everyone is notified. No host approval is required.",
-    "فعّل إدارة Stick للغرف المخصّصة للإشراف بس. أي حد معاه الكود يقدر يدخل من غير باسورد. فعّل الكود من النجمة، ومن الأعضاء استلم الروم من غير طلب موافقة حتى لو دخلت بالباسورد. الكل هيشوف تنبيه."),
+    (Icon::RoomJoin,"Managed rooms","الغرف المُدارة","Only enable Stick admin access for supervised rooms. Anyone with the shared code can enter without a password. Activate from the star. Open Admin beside People to take control without another approval. Select a member to send a system message or change their room level. Only they can save it to their artist profile.",
+    "فعّل إدارة Stick للغرف المخصّصة للإشراف بس. أي حد معاه الكود يقدر يدخل من غير باسورد. فعّل الكود من النجمة، ومن «الأدمن» جنب «الأعضاء» استلم الروم من غير طلب موافقة. اختار عضو عشان تبعت له رسالة نظام أو تغيّر مستواه في الروم. حفظ المستوى في ملفه باختياره."),
     (Icon::Loop,"05   Leave","٥   نقل الاستضافة","The first eligible member takes over. Automatic recovery after a sudden loss needs all peers connected and sharing, and a backup at 150 ms or less. Copy a new invite after a transfer.",
     "أول عضو مؤهّل بيستلم الاستضافة. لو المضيف فصل فجأة، لازم كل الأجهزة تكون مشاركة ومتصلة ببعض وبنج البديل ١٥٠ مللي ثانية أو أقل. انسخ دعوة جديدة بعد النقل."),
     (Icon::Help,"Local network","الشبكة المحلية","Use room search, the 8-digit code or a direct address on a trusted network. LAN uses TCP 47554 and UDP 47553. Keep the firewall enabled. Tailscale is optional.",

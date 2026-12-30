@@ -5,6 +5,8 @@ use crate::{
 };
 use egui::{Context, Ui};
 use studio_ui::{action,Icon,SKY,MINT,ROSE};
+#[path = "room_admin.rs"]
+mod admin;
 type DeviceNames=Result<Vec<(String,usize)>,String>;
 #[derive(Default)]
 struct Picker{
@@ -63,7 +65,10 @@ impl Picker{
 #[derive(Default)]
 pub(crate) struct Tools {
     pub offline: bool,
+    pub(crate) activate:bool,
     picker:Picker,
+    panel:admin::Panel,
+    inbox:std::collections::VecDeque<(String,crate::collab::AdminMessage)>,
     requests: std::collections::VecDeque<u64>,
     delegate_confirm: Option<(u64, String)>,
     give_confirm: Option<(u64, String)>,
@@ -102,6 +107,98 @@ impl Tools {
             )
         });
     }
+    fn member_controls(&mut self,ui:&mut Ui,lang:AppLang,s:&OnlineSession,p:&Participant)->Option<(u64,Action)> {
+        let t=|en:&str,ar:&str|tr(lang,en,ar);
+        let id=s.member_id();
+        let admin=s.rules.moderators.contains(&id);
+        let who=p.id;
+        let silent=s.rules.muted.contains(&who);
+        let moderator=s.rules.moderators.contains(&who);
+        let mut action=None;
+        ui.horizontal_wrapped(|ui| {
+            if s.is_host
+                && who != 0 && s.rules.active_admin!=Some(who)
+                && ui
+                    .small_button(if moderator {
+                        t("Revoke moderator", "سحب الإشراف")
+                    } else {
+                        t("Make moderator", "تعيين مشرف")
+                    })
+                    .clicked()
+            {
+                action = Some((who, Action::Moderator(!moderator)));
+            }
+            if s.is_host && who!=0 && s.rules.visitor!=Some(who) {
+                if s.rules.former_host!=Some(who)
+                    && ui.small_button(t("Make host","تعيين مضيف")).clicked(){
+                    self.give_confirm=Some((who,p.name.clone()));
+                    ui.close_menu();
+                }
+                if !s.rules.managed && s.rules.delegate==Some(who){
+                    if ui.small_button(t("Revoke takeover","سحب التفويض")).clicked(){
+                        action=Some((who,Action::Delegate(false)));
+                    }
+                }else if !s.rules.managed && ui.small_button(t("Delegate hosting…","تفويض الاستلام…")).clicked(){
+                    self.delegate_confirm=Some((who,p.name.clone()));
+                    ui.close_menu();
+                }
+            }
+            if (s.is_host || (admin && (s.rules.active_admin!=Some(who) || who==id)))
+                && (who != id || silent)
+                && ui
+                    .small_button(if silent {
+                        t("Unmute for room", "فك الكتم للجميع")
+                    } else {
+                        t("Mute for room", "كتم للجميع")
+                    })
+                    .clicked()
+            {
+                action = Some((who, Action::Mute(!silent)));
+            }
+            if who != 0 && who != id && (s.is_host || (admin && !moderator)) {
+                if s.rules.enhanced {
+                    let locked=s.rules.read_only_chat.contains(&who);
+                    if ui.small_button(if locked{t("Allow chat","فتح الشات")}else{t("Stop chat","منع الشات")}).clicked(){
+                        action=Some((who,Action::Chat(locked)));
+                    }
+                }
+                if ui
+                    .small_button(if p.can_draw {
+                        t("Stop drawing", "منع الرسم")
+                    } else {
+                        t("Allow drawing", "سماح بالرسم")
+                    })
+                    .clicked()
+                {
+                    action = Some((who, Action::Draw(!p.can_draw)));
+                }
+                if ui
+                    .small_button(if p.can_reorder {
+                        t("Lock layer order", "منع ترتيب الليرات")
+                    } else {
+                        t("Allow layer order", "سماح بترتيب الليرات")
+                    })
+                    .clicked()
+                {
+                    action = Some((who, Action::Reorder(!p.can_reorder)));
+                }
+                if ui.small_button(t("Kick", "طرد")).clicked() {
+                    action = Some((who, Action::Kick));
+                }
+                if ui
+                    .small_button(t("Block in room…", "حظر من الغرفة…"))
+                    .clicked()
+                {
+                    self.block = Some((who, p.name.clone()));
+                    self.reason.clear();
+                    self.amount = 10;
+                    self.unit = 1;
+                    ui.close_menu();
+                }
+            }
+        });
+        action
+    }
     pub fn button(
         &mut self,
         ui: &mut Ui,
@@ -113,6 +210,7 @@ impl Tools {
         let t = |en: &str, ar: &str| tr(lang, en, ar);
         let id = s.member_id();
         let admin = s.rules.moderators.contains(&id);
+        self.admin_button(ui,lang,s,staff);
         let muted = s.rules.muted.contains(&id);
         let label = if s.mic() {
             t("● People", "● الأعضاء")
@@ -128,6 +226,11 @@ impl Tools {
             |ui| {
                 ui.set_max_width(385.);
                 ui.set_min_width(285.);
+                if s.rules.managed && staff.is_none() && !s.active_admin()
+                    && ui.small_button(t("Activate admin code","تفعيل كود الأدمن")).clicked() {
+                    self.activate=true;
+                    ui.close_menu();
+                }
                 if !s.internet {
                     ui.colored_label(
                         studio_ui::ROSE,
@@ -154,7 +257,11 @@ impl Tools {
                     if s.internet{
                         let (cap,count,up,down)=s.sharing();
                         if cap!=0{
-                            ui.colored_label(MINT,format!("P2P · {count}")).on_hover_text(format!("{} · {cap} KiB/s   ↑ {} KiB   ↓ {} KiB",t("Peer links","روابط مباشرة"),up/1024,down/1024));
+                            if count==0 {
+                                ui.colored_label(SKY,t("Via host","عبر المضيف")).on_hover_text(t("No direct links to other guests. The host link is separate.","مفيش رابط مباشر بضيف تاني. اتصال المضيف منفصل."));
+                            }else{
+                                ui.colored_label(MINT,format!("P2P · {count}")).on_hover_text(format!("{} · {cap} KiB/s   ↑ {} KiB   ↓ {} KiB",t("Peer links","روابط مباشرة"),up/1024,down/1024));
+                            }
                         }
                     }
                 });
@@ -288,88 +395,7 @@ impl Tools {
                                     if ui.small_button("100%").on_hover_text(t("Reset","افتراضي")).clicked(){s.set_mix(who,100,false);}
                                 }));
                             }
-                            ui.horizontal_wrapped(|ui| {
-                                if s.is_host
-                                    && who != 0 && s.rules.active_admin!=Some(who)
-                                    && ui
-                                        .small_button(if moderator {
-                                            t("Revoke moderator", "سحب الإشراف")
-                                        } else {
-                                            t("Make moderator", "تعيين مشرف")
-                                        })
-                                        .clicked()
-                                {
-                                    action = Some((who, Action::Moderator(!moderator)));
-                                }
-                                if s.is_host && who!=0 && s.rules.visitor!=Some(who) {
-                                    if s.rules.former_host!=Some(who)
-                                        && ui.small_button(t("Make host","تعيين مضيف")).clicked(){
-                                        self.give_confirm=Some((who,p.name.clone()));
-                                        ui.close_menu();
-                                    }
-                                    if !s.rules.managed && s.rules.delegate==Some(who){
-                                        if ui.small_button(t("Revoke takeover","سحب التفويض")).clicked(){
-                                            action=Some((who,Action::Delegate(false)));
-                                        }
-                                    }else if !s.rules.managed && ui.small_button(t("Delegate hosting…","تفويض الاستلام…")).clicked(){
-                                        self.delegate_confirm=Some((who,p.name.clone()));
-                                        ui.close_menu();
-                                    }
-                                }
-                                if (s.is_host || (admin && (s.rules.active_admin!=Some(who) || who==id)))
-                                    && (who != id || silent)
-                                    && ui
-                                        .small_button(if silent {
-                                            t("Unmute for room", "فك الكتم للجميع")
-                                        } else {
-                                            t("Mute for room", "كتم للجميع")
-                                        })
-                                        .clicked()
-                                {
-                                    action = Some((who, Action::Mute(!silent)));
-                                }
-                                if who != 0 && who != id && (s.is_host || (admin && !moderator)) {
-                                    if s.rules.enhanced {
-                                        let locked=s.rules.read_only_chat.contains(&who);
-                                        if ui.small_button(if locked{t("Allow chat","فتح الشات")}else{t("Stop chat","منع الشات")}).clicked(){
-                                            action=Some((who,Action::Chat(locked)));
-                                        }
-                                    }
-                                    if ui
-                                        .small_button(if p.can_draw {
-                                            t("Stop drawing", "منع الرسم")
-                                        } else {
-                                            t("Allow drawing", "سماح بالرسم")
-                                        })
-                                        .clicked()
-                                    {
-                                        action = Some((who, Action::Draw(!p.can_draw)));
-                                    }
-                                    if ui
-                                        .small_button(if p.can_reorder {
-                                            t("Lock layer order", "منع ترتيب الليرات")
-                                        } else {
-                                            t("Allow layer order", "سماح بترتيب الليرات")
-                                        })
-                                        .clicked()
-                                    {
-                                        action = Some((who, Action::Reorder(!p.can_reorder)));
-                                    }
-                                    if ui.small_button(t("Kick", "طرد")).clicked() {
-                                        action = Some((who, Action::Kick));
-                                    }
-                                    if ui
-                                        .small_button(t("Block in room…", "حظر من الغرفة…"))
-                                        .clicked()
-                                    {
-                                        self.block = Some((who, p.name.clone()));
-                                        self.reason.clear();
-                                        self.amount = 10;
-                                        self.unit = 1;
-                                        ui.close_menu();
-                                    }
-                                }
-                            });
+                            if let Some(cmd)=self.member_controls(ui,lang,s,p) {action=Some(cmd);}
                         }
                     });
                 if let Some((who, what)) = action {
@@ -469,6 +495,7 @@ impl StickApp {
     }
     pub(crate) fn room_popups(&mut self, ctx: &Context, lang: AppLang) {
         let t = |en: &str, ar: &str| tr(lang, en, ar);
+        self.admin_popups(ctx,lang);
         if let Some(text) = self.room_tools.notice.clone() {
             egui::Window::new(t("Room notice", "تنبيه الغرفة"))
                 .id("room_notice".into())

@@ -19,7 +19,7 @@ fn ink(strokes: &Vec<Stroke>) -> usize {
             .sum::<usize>()
 }
 
-fn cel(f: &FrameData) -> usize {
+pub(crate) fn cel(f: &FrameData) -> usize {
     size_of::<FrameData>()
         + f.label.capacity()
         + ink(&f.strokes)

@@ -4,6 +4,8 @@ pub(crate) mod control;
 mod voice;
 mod audit;
 mod quality;
+mod admin_message;
+pub(crate) use admin_message::AdminMessage;
 mod managed;
 pub(crate) use managed::Staff;
 pub(crate) mod mesh;
@@ -105,12 +107,13 @@ pub fn avatar_bytes(data:&str)->Option<Vec<u8>>{
     (bytes.len()==AVATAR_SIZE*AVATAR_SIZE*4).then_some(bytes)
 }
 
-struct Route { compact_holds:bool, assist:bool, target:String, visitor:bool, alias:String, probe:Option<quality::Probe> }
+struct Route { admin_messages:bool, compact_holds:bool, assist:bool, target:String, visitor:bool, alias:String, probe:Option<quality::Probe> }
 #[derive(Clone,Serialize,Deserialize,Debug,Default)]
 pub struct Transfer {
     #[serde(default,skip_serializing_if="Option::is_none")] join_key:Option<managed::JoinKey>,
     #[serde(default)] rules:control::Rules,
     #[serde(default)] host_color:Option<[u8;3]>,
+    #[serde(default)] host_level:Option<u32>,
     // Each redirect carries just one single-use seat. The new host alone
     // receives the seat map. Roster packets never contain credentials.
     seats:HashMap<String,Participant>,
@@ -127,7 +130,7 @@ pub struct Transfer {
 impl Transfer {
     fn validate(&self)->bool{
         let mut ids=std::collections::HashSet::new();
-        (self.join_key.is_none() || self.rules.managed) && self.rules.valid() && self.blocked.valid() && (self.cover.is_empty() || avatar_bytes(&self.cover).is_some()) && self.token.len()<=64 && self.alias.chars().count()<=40 && self.seats.len()<MAX_MEMBERS &&
+        (self.join_key.is_none() || self.rules.managed) && self.host_level.is_none_or(|v| v<=1000) && self.rules.valid() && self.blocked.valid() && (self.cover.is_empty() || avatar_bytes(&self.cover).is_some()) && self.token.len()<=64 && self.alias.chars().count()<=40 && self.seats.len()<MAX_MEMBERS &&
             self.seats.iter().all(|(k,m)|k.len()==32 && (1..1_000_000_000).contains(&m.id)
                 && ids.insert(m.id) && valid_member(m))
             && match (&self.visitor_seat, self.rules.visitor) {
@@ -176,7 +179,8 @@ enum Packet {
     // A local queue item only. The wire format is still HostHandoff.
     #[serde(skip)]
     PreparedHandoff(u32, Vec<u8>),
-    Hello { name: String, level: u32, protocol: u16, mode: OnlineMode, #[serde(default)] quality:bool, #[serde(default)] assist:bool, #[serde(default)] compact_holds:bool },
+    Hello { name: String, level: u32, protocol: u16, mode: OnlineMode, #[serde(default)] quality:bool, #[serde(default)] assist:bool, #[serde(default)] compact_holds:bool, #[serde(default)] admin_messages:bool },
+    AdminMessage(AdminMessage),
     Neighbors(Vec<mesh::Node>,Option<Box<mesh::Backup>>),
     Permit(u64,Vec<[u8;32]>),
     Bundle(mesh::Bundle),
@@ -227,6 +231,7 @@ enum Packet {
 
 #[derive(Debug)]
 pub enum OnlineEvent {
+    AdminMessage(AdminMessage),
     Mode(OnlineMode),
     Removed(u64),
     Rules(control::Rules),
@@ -289,9 +294,17 @@ fn packet_write(stream: &mut TcpStream, msg: &Packet) -> io::Result<()> {
         return stream.write_all(bytes);
     }
     let (header,bytes)=packet_body(msg)?;
-    stream.write_all(&header.to_be_bytes())?;
-    stream.write_all(&bytes)?;
-    Ok(())
+    // Cursor, voice and control updates fit in a single short TCP write.
+    // Keep large frames separate to avoid copying the compressed snapshot.
+    if bytes.len()<=4092 {
+        let mut frame=[0u8;4096];
+        frame[..4].copy_from_slice(&header.to_be_bytes());
+        frame[4..4+bytes.len()].copy_from_slice(&bytes);
+        stream.write_all(&frame[..4+bytes.len()])
+    } else {
+        stream.write_all(&header.to_be_bytes())?;
+        stream.write_all(&bytes)
+    }
 }
 
 // Read precisely a framed message. Timeouts never discard partial headers/bodies.
@@ -389,6 +402,7 @@ struct HostShared {
     running: Arc<AtomicBool>,
     peers: Mutex<Members>,
     local: Participant,
+    local_level: std::sync::atomic::AtomicU32,
     local_color: Mutex<[u8; 3]>,
     local_avatar:Mutex<String>,
     cover:Mutex<String>,
@@ -560,6 +574,7 @@ impl HostShared {
         // agreed backup on a subset of peers, preventing unanimous recovery.
         if !self.running.load(Ordering::Acquire) || self.transferring.load(Ordering::Acquire) {return;}
         let mut local = self.local.clone();
+        local.level = self.local_level.load(Ordering::Relaxed);
         if let Ok(color) = self.local_color.lock() { local.color = *color; }
         if let Ok(avatar)=self.local_avatar.lock(){local.avatar=avatar.clone();}
         let mut roster = vec![local];
@@ -576,15 +591,45 @@ impl HostShared {
     }
 }
 
+// Sample only the latest replaceable positions in each run, before encoding.
+// A clear, permission change, reliable edit, audio packet or handoff is a barrier.
+// Never wait to build a batch. A live connection with no backlog sends at once.
+fn live_key(packet:&Packet)->Option<(u64,bool)> {
+    match packet {
+        Packet::Pointer{position:Some(_)} =>Some((0,false)),
+        Packet::ParticipantPointer{id,position:Some(_)} =>Some((*id,false)),
+        Packet::Sketch(Some(_))=>Some((0,true)),
+        Packet::ArtistSketch{id,preview:Some(_)}=>Some((*id,true)),
+        _=>None,
+    }
+}
+fn compact_live_packets(batch:&mut Vec<Packet>){
+    if batch.len()<2 {return;}
+    let mut seen=std::collections::HashSet::new();
+    batch.reverse();
+    batch.retain(|pkt| match live_key(pkt) {
+        Some(key)=>seen.insert(key),
+        None=>{seen.clear();true}
+    });
+    batch.reverse();
+}
 fn writer_loop(mut stream: TcpStream, rx: mpsc::Receiver<Packet>, running: Arc<AtomicBool>) {
-    // Drain queued handoffs and kick notices before closing guest sockets.
+    let mut batch=Vec::new();
     loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(packet) => {
-                if matches!(&packet,Packet::Voice{queued,..} if queued.elapsed()>Duration::from_millis(180)){continue;}
-                let finish = matches!(packet,
-                    Packet::Goodbye | Packet::Kicked { .. } | Packet::HostHandoff { .. } | Packet::PreparedHandoff(..));
-                if packet_write(&mut stream, &packet).is_err() || finish { break; }
+                let replaceable=live_key(&packet).is_some();
+                batch.push(packet);
+                if replaceable {
+                    batch.extend(rx.try_iter().take(63));
+                    compact_live_packets(&mut batch);
+                }
+                for packet in batch.drain(..) {
+                    if matches!(&packet,Packet::Voice{queued,..} if queued.elapsed()>Duration::from_millis(180)){continue;}
+                    let finish = matches!(packet,
+                        Packet::Goodbye | Packet::Kicked { .. } | Packet::HostHandoff { .. } | Packet::PreparedHandoff(..));
+                    if packet_write(&mut stream, &packet).is_err() || finish { return; }
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if !running.load(Ordering::Relaxed) { break; }
@@ -634,8 +679,8 @@ fn host_peer(mut stream: TcpStream, host: Arc<HostShared>, remote:Option<String>
     // Public rooms can receive incomplete joins. Only small identity and
     // authentication messages are permitted before the guest is accepted.
     let deadline=Some(Instant::now()+Duration::from_secs(15));
-    let (name, level, protocol, mode, quality, assist, compact_holds) = match read_packet(&mut stream, &host.running,4096,deadline)? {
-        Packet::Hello { name, level, protocol, mode, quality, assist, compact_holds } => (name, level, protocol, mode, quality, assist, compact_holds),
+    let (name, level, protocol, mode, quality, assist, compact_holds, admin_messages) = match read_packet(&mut stream, &host.running,4096,deadline)? {
+        Packet::Hello { name, level, protocol, mode, quality, assist, compact_holds, admin_messages } => (name, level, protocol, mode, quality, assist, compact_holds, admin_messages),
         _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Handshake required")),
     };
     if protocol != PROTOCOL || name.trim().is_empty() || name.chars().count() > 40 || !crate::room_chat::valid(&name) {
@@ -746,23 +791,25 @@ fn host_peer(mut stream: TcpStream, host: Arc<HostShared>, remote:Option<String>
             .find(|color| *color != local_color && peers.values().all(|(_, member, _)| member.color != *color))
             .unwrap_or_else(|| member_color(id));
         let member=previous.unwrap_or(Participant{id,name,level:level.min(1000),color,can_draw,can_reorder:true,avatar:String::new()});
-        peers.insert(id,(out_tx,member,Route{compact_holds,assist,target,visitor,alias,probe:quality.then(quality::Probe::default)}));
+        peers.insert(id,(out_tx,member,Route{compact_holds,admin_messages,assist,target,visitor,alias,probe:None}));
     }
     let _seat=PeerSeat(&host,id);
     host.announce_members();
     if staff || visitor {host.publish_rules();}
+    let hello=out_rx.recv().map_err(|_|io::Error::other("No initial snapshot"))?;
     if assist {
-        let hello=out_rx.recv().map_err(|_|io::Error::other("No initial snapshot"))?;
         mesh::send_welcome(&host,&mut stream,&hello)?;
+    } else {
+        packet_write(&mut stream,&hello)?;
     }
-    // Start measuring after snapshot delivery so payload time cannot
-    // make a good peer look slow during the first backup election.
-    if assist {
+    // A route is visible to the room during a slow initial download. Install the
+    // probe only once the greeting has left this socket, so periodic ticks cannot
+    // count snapshot work or queue a second probe before the first echo.
+    if quality {
         if let Ok(mut peers)=host.peers.lock(){
             if let Some((tx,_,r))=peers.get_mut(&id){
-                if let Some(p)=r.probe.as_mut(){
-                    let _=tx.send(Packet::Link{seq:p.begin(Instant::now()),values:vec![]});
-                }
+                let p=r.probe.insert(quality::Probe::default());
+                let _=tx.send(Packet::Link{seq:p.begin(Instant::now()),values:vec![]});
             }
         }
     }
@@ -1001,6 +1048,8 @@ impl OnlineSession {
         let devices=Arc::new(voice::Devices::default());
         transfer.rules.enhanced=true;
         transfer.rules.compact_holds=true;
+        transfer.rules.admin_messages=true;
+        let level=transfer.host_level.unwrap_or(level).min(1000);
         transfer.rules.in_room_admin=transfer.rules.managed && internet;
         if !internet && transfer.rules.managed {return Err("Managed rooms need an encrypted connection".into());}
         let initial_rules=transfer.rules.clone();
@@ -1013,6 +1062,7 @@ impl OnlineSession {
             reserve_until:(!transfer.seats.is_empty()).then(||Instant::now()+Duration::from_secs(60)),
             epoch:AtomicU64::new(0),designated:Mutex::new(None),
             running: running.clone(), peers: Mutex::new(HashMap::new()),
+            local_level: level.into(),
             local: Participant { id: 0, name: nickname, level, color: host_color,can_draw:true,can_reorder:true,avatar:String::new() },
             directory:Default::default(),protected:owned_layers::protected(&project),audits:Default::default(),
             cover:Mutex::new(transfer.cover),local_avatar:Mutex::new(String::new()),seats:Mutex::new(transfer.seats),
@@ -1171,7 +1221,7 @@ impl OnlineSession {
                 stream.set_nodelay(true).map_err(|e| e.to_string())?;
                 stream.set_read_timeout(Some(Duration::from_millis(300))).map_err(|e| e.to_string())?;
                 stream.set_write_timeout(Some(Duration::from_secs(3))).map_err(|e| e.to_string())?;
-                packet_write(&mut stream, &Packet::Hello { name: nickname, level: level.min(1000), protocol: PROTOCOL, mode, quality:true,assist:share.cap!=0,compact_holds:true }).map_err(|e| e.to_string())?;
+                packet_write(&mut stream, &Packet::Hello { name: nickname, level: level.min(1000), protocol: PROTOCOL, mode, quality:true,assist:share.cap!=0,compact_holds:true,admin_messages:true }).map_err(|e| e.to_string())?;
                 let (nonce,alias,code) = match read_packet(&mut stream,&running_worker,4096,Some(Instant::now()+Duration::from_secs(20))).map_err(|e| e.to_string())? {
                     Packet::Challenge { nonce,code } if code.len()==8 && code.bytes().all(|c|c.is_ascii_digit()) => (nonce,control::room_alias(&code),code),
                     Packet::Rejected { reason } => return Err(reason),
@@ -1207,6 +1257,8 @@ impl OnlineSession {
                 let writer_running = running_worker.clone();
                 thread::spawn(move || writer_loop(writer, out_rx, writer_running));
                 let mut room_policy=None;
+                let mut admin_sender=None;
+                let mut message_budget=voice::Budget::default();
                 while running_worker.load(Ordering::Relaxed) {
                     match packet_read(&mut stream, &running_worker) {
                         Ok(Packet::Neighbors(nodes,backup))=>share.roster(self_id.load(Ordering::Acquire),nodes,backup.map(|b|*b)),
@@ -1215,8 +1267,16 @@ impl OnlineSession {
                             if (!internet && rules.managed) || *room_policy.get_or_insert(rules.managed)!=rules.managed {
                                 return Err("Room access policy changed".into());
                             }
+                            admin_sender=if rules.admin_messages && rules.managed {rules.active_admin}else{None};
                             share.rules(&rules);
                             let _=event_tx.send(OnlineEvent::Rules(rules));
+                        }
+                        Ok(Packet::AdminMessage(note))=>{
+                            if admin_sender==Some(note.actor) && note.target==self_id.load(Ordering::Acquire)
+                                && note.valid() && message_budget.take(Instant::now(),4.) {
+                                let _=event_tx.send(OnlineEvent::AdminMessage(note));
+                                if let Some(wake)=worker_wake.get(){wake();}
+                            }
                         }
                         Ok(Packet::Link{seq,values})=>{
                             share.latency(&values);
@@ -1578,13 +1638,14 @@ impl OnlineSession {
         }else if let Some(id)=mesh::successor(&peers){id}else{return Ok(false)};
         let (_,successor,route)=&peers[&successor_id];
         let address=route.target.clone();
-        let mut transfer=Transfer{host_color:Some(successor.color),join_key:host.join_key.clone(),blocked:host.blocked.lock().unwrap().clone(),cover:host.cover.lock().unwrap().clone(),alias:successor.name.clone(),rules:host.rules.lock().unwrap().clone(),..Default::default()};
+        let mut transfer=Transfer{host_color:Some(successor.color),host_level:Some(successor.level),join_key:host.join_key.clone(),blocked:host.blocked.lock().unwrap().clone(),cover:host.cover.lock().unwrap().clone(),alias:successor.name.clone(),rules:host.rules.lock().unwrap().clone(),..Default::default()};
         let keep_viewer=appointed.is_some() && transfer.rules.managed;
         host.drop_missing_roles(&mut transfer.rules);
         transfer.rules.succession(successor_id,appointed.is_some());
         let mut return_token=String::new();
         if appointed.is_some(){
             let mut former=host.local.clone();
+            former.level=host.local_level.load(Ordering::Relaxed);
             former.id=successor_id;
             former.color = *host.local_color.lock().unwrap();
             former.avatar=host.local_avatar.lock().unwrap().clone();
@@ -2348,6 +2409,24 @@ mod succession {
         poll(&mut a,&mut b,|a|a.project.layers.iter().filter(|l|l.keyframes.contains_key(&9)).count()==2);
         a.undo();sync(&a)?;
         poll(&mut a,&mut b,|a|a.project.layers.iter().filter_map(|l|l.keyframes.get(&9)).map(|f|f.label.as_str()).eq(["right"]));
+        // The same timeline selection used by Ctrl+C must travel as one edit.
+        let layer=b.active_layer_idx;
+        let cel=|frame|crate::advanced_timeline::CelAddress{layer,frame};
+        b.timeline_delete_focus=true;
+        b.current_frame=9;
+        b.advanced_selected_cels=vec![cel(9),cel(1)];
+        b.copy_art(false);
+        b.seek_timeline(layer,12);
+        b.paste_art();
+        sync(&b)?;
+        poll(&mut a,&mut b,|app|app.project.layers.iter().any(|l|l.keyframes.contains_key(&12)
+            && l.keyframes.get(&13).is_some_and(|f|f.label=="right")));
+        let other=b.project.layers.iter().position(|l|owned_layers::owner(l.room_key)==0).unwrap();
+        let before=b.project.clone();
+        b.paste_frame(other,8);
+        assert_eq!(b.project,before);
+        b.undo();sync(&b)?;
+        poll(&mut a,&mut b,|app|app.timeline_length==9 && app.project.layers.iter().all(|l|l.end_frame()<=9));
         let id=b.online_session.as_ref().unwrap().member_id();
         host.allow_reorder(id,false)?;
         while b.online_session.as_ref().unwrap().can_reorder(){
@@ -2616,6 +2695,18 @@ fn compact_live_events(events:&mut Vec<OnlineEvent>){
         _=>{latest.clear();true}
     });
     events.reverse();
+}
+#[test]
+fn outbound_backlog_replaces_positions_without_crossing_a_reliable_message() {
+    let cursor=|id,x|Packet::ParticipantPointer{id,position:Some(CursorPosition{x,y:1.,frame:2})};
+    let mut packets=(0..500).map(|k|cursor(1,k as f32)).collect::<Vec<_>>();
+    packets.extend([cursor(2,5.),cursor(1,500.),Packet::ParticipantPointer{id:1,position:None},
+        cursor(1,6.),Packet::Order(vec![3]),cursor(1,7.),cursor(1,8.),Packet::Goodbye]);
+    compact_live_packets(&mut packets);
+    assert!(matches!(packets.as_slice(),[
+        Packet::ParticipantPointer{id:2,..},Packet::ParticipantPointer{id:1,position:Some(CursorPosition{x:500.,..})},
+        Packet::ParticipantPointer{position:None,..}, Packet::ParticipantPointer{position:Some(CursorPosition{x:6.,..}),..},
+        Packet::Order(_),Packet::ParticipantPointer{position:Some(CursorPosition{x:8.,..}),..},Packet::Goodbye]));
 }
 #[test]
 fn preview_backlog_respects_control_and_clear_boundaries(){

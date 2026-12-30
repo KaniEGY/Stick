@@ -48,6 +48,12 @@ pub fn xp_required_for_level(level: u32) -> u64 {
     xp.max(150)
 }
 
+/// The highest representable level is defined by the same curve as the progress bar.
+pub(crate) fn max_artist_level() -> u32 {
+    static MAX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| UserProfile { xp:u64::MAX, ..Default::default() }.get_level_progress().0)
+}
+
 pub fn rank_for_level(level: u32) -> &'static str {
     match level {
         0..=5 => "F",
@@ -273,14 +279,31 @@ impl UserProfile {
     }
 
     pub fn save(&self) {
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            for path in profile_paths() {
-                if let Some(parent) = path.parent() {
-                    if std::fs::create_dir_all(parent).is_err() { continue; }
-                }
-                if std::fs::write(path, &json).is_ok() { break; }
-            }
+        let _ = self.try_save();
+    }
+
+    pub(crate) fn try_save(&self) -> bool {
+        let Ok(json)=serde_json::to_vec_pretty(self) else {return false;};
+        for path in profile_paths() {
+            if Self::replace_profile(&path,&json).is_ok() {return true;}
+            // A stale primary file would mask a successful fallback on restart.
+            if path.exists() {return false;}
         }
+        false
+    }
+
+    fn replace_profile(path:&std::path::Path,json:&[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        if let Some(parent)=path.parent(){std::fs::create_dir_all(parent)?;}
+        let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_nanos();
+        let temp=path.with_extension(format!("{}.{}.tmp",std::process::id(),nonce));
+        let mut file=std::fs::File::create_new(&temp)?;
+        let result=file.write_all(json);
+        drop(file);
+        let result=result.and_then(|_|std::fs::rename(&temp,path));
+        if result.is_err(){let _=std::fs::remove_file(&temp);}
+        result
     }
 
     pub fn get_level_progress(&self) -> (u32, u64, u64) {
@@ -294,6 +317,15 @@ impl UserProfile {
             remaining -= required;
             level += 1;
         }
+    }
+
+    // Preview only. Saving requires an explicit choice by the local artist.
+    pub(crate) fn xp_at_level(&self, target:u32) -> Option<u64> {
+        if target>max_artist_level() {return None;}
+        let (_,within,required)=self.get_level_progress();
+        let base=(0..target).try_fold(0u64, |sum,n| sum.checked_add(xp_required_for_level(n)))?;
+        let offset=(u128::from(within)*u128::from(xp_required_for_level(target))/u128::from(required)) as u64;
+        Some(base.saturating_add(offset))
     }
 
     pub fn get_hunter_rank(&self) -> &'static str {
@@ -354,6 +386,34 @@ mod tests {
             (30,"A"), (31,"A+"), (35,"A+"), (36,"S"), (40,"S")] {
             assert_eq!(rank_for_level(level), rank, "level {level}");
         }
+    }
+
+    #[test]
+    fn profile_replacement_retains_other_artist_fields() {
+        let dir=std::env::temp_dir().join(format!("stick-level-save-{}",std::process::id()));
+        let path=dir.join("artist.json");
+        let mut p=UserProfile{username:"Artist".into(),xp:50,..Default::default()};
+        UserProfile::replace_profile(&path,&serde_json::to_vec(&p).unwrap()).unwrap();
+        p.xp=p.xp_at_level(9).unwrap();
+        UserProfile::replace_profile(&path,&serde_json::to_vec(&p).unwrap()).unwrap();
+        let saved:UserProfile=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.username,"Artist");
+        assert_eq!(saved.get_level_progress().0,9);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(),1);
+        let _=std::fs::remove_file(path);
+        let _=std::fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn level_change_keeps_progress_and_bounds_without_mutating_the_profile() {
+        let mut p=UserProfile{xp:50,..Default::default()};
+        assert_eq!(p.xp_at_level(1),Some(175));
+        assert_eq!(p.xp,50);
+        p.xp=175;
+        assert_eq!(p.xp_at_level(0),Some(50));
+        assert_eq!(p.xp_at_level(u32::MAX),None);
+        p.xp=p.xp_at_level(max_artist_level()).unwrap();
+        assert_eq!(p.get_level_progress().0,max_artist_level());
     }
 
     #[test]

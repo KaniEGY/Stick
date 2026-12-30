@@ -533,6 +533,7 @@ impl HostShared {
             join_key: self.join_key.clone(),
             alias: p[&next].1.name.clone(),
             host_color: Some(p[&next].1.color),
+            host_level: Some(p[&next].1.level),
             blocked: self.blocked.lock().ok()?.clone(),
             cover: self.cover.lock().ok()?.clone(),
             rules: self.rules.lock().ok()?.clone(),

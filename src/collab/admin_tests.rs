@@ -363,6 +363,7 @@ fn failed_promotion_does_not_disconnect_other_artists() -> Result<(), String> {
             member,
             Route {
                 compact_holds: false,
+                admin_messages: false,
                 assist: false,
                 target,
                 visitor: false,
@@ -381,5 +382,79 @@ fn failed_promotion_does_not_disconnect_other_artists() -> Result<(), String> {
         _ => false,
     })?;
     host.end_session()?;
+    Ok(())
+}
+
+#[test]
+fn system_notes_reach_only_the_target_and_only_admin_can_change_room_level() -> Result<(),String> {
+    let _lock = TRANSPORT.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = Reset;
+    crate::internet::use_loopback(true);
+    let mut doc=AniProject::default();
+    owned_layers::start(&mut doc);
+    let mut host=OnlineSession::host_managed("Studio".into(),"9876".into(),5,OnlineMode::Drawing,doc.clone(),"Original".into(),2)?;
+    let target=wait_address(&host);
+    let artist=join(&target,"Artist",&doc)?;
+    let observer=join(&target,"Observer",&doc)?;
+    let person=artist.member_id();
+    let admin=ready_admin(&host,&doc)?;
+    let id=admin.member_id();
+    // Inspect the actual toolbar in both languages, even with a narrow window.
+    let ctx=egui::Context::default();
+    let mut tools=crate::room_tools::Tools::default();
+    for lang in [crate::AppLang::English,crate::AppLang::Arabic] {
+        for (room,role,expected) in [(&artist,None,false),(&admin,None,true),(&host,None,false),
+            (&artist,Some(managed::test_role()),true)] {
+            let out=ctx.run(egui::RawInput{
+                screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(365.,420.))),
+                ..Default::default()
+            },|ctx|{egui::TopBottomPanel::top("room-toolbar").show(ctx,|ui|{
+                ui.horizontal_wrapped(|ui|tools.button(ui,lang,room,&[],role.as_ref()));
+            });});
+            let caption=crate::tr(lang,"Admin","الأدمن");
+            assert_eq!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.job.text==caption)),expected);
+        }
+    }
+    let cmd=|levels|Action::Message{text:"شغلك اتطور!".into(),levels};
+    let h=host.host.as_ref().unwrap();
+    host.moderate(observer.member_id(),Action::Moderator(true))?;
+    assert!(h.moderate(0,person,cmd(Some((1,9)))).is_err());
+    assert!(h.moderate(observer.member_id(),person,cmd(Some((1,20)))).is_err());
+    assert!(h.moderate(person,person,cmd(Some((1,10)))).is_err());
+    assert!(h.moderate(id,person,cmd(Some((1,u32::MAX)))).is_err());
+    assert!(h.moderate(id,person,Action::Message{text:"\n".into(),levels:None}).is_err());
+    assert!(h.moderate(id,person,Action::Message{text:"x".repeat(401),levels:None}).is_err());
+    assert!(h.moderate(id,person,cmd(Some((5,6)))).is_err());
+    h.peers.lock().unwrap().get_mut(&person).unwrap().2.admin_messages=false;
+    assert!(h.moderate(id,person,cmd(Some((1,4)))).is_err());
+    h.peers.lock().unwrap().get_mut(&person).unwrap().2.admin_messages=true;
+    admin.moderate(person,cmd(Some((1,6))))?;
+    let seen=wait(&artist,|e|matches!(e,OnlineEvent::AdminMessage(_)))?;
+    assert!(matches!(seen, OnlineEvent::AdminMessage(note) if note.actor==id && note.target==person && note.text=="شغلك اتطور!" && note.levels==Some((1,6))));
+    wait(&observer,|e|match e{
+        OnlineEvent::AdminMessage(_)|OnlineEvent::Chat(_)=>panic!("Private text leaked"),
+        OnlineEvent::Roster(p)=>p.iter().any(|m|m.id==person && m.level==6),
+        _=>false
+    })?;
+    admin.moderate(person,cmd(None))?;
+    wait(&artist,|e|matches!(e,OnlineEvent::AdminMessage(n) if n.levels.is_none()))?;
+    admin.moderate(person,Action::Message{text:String::new(),levels:Some((6,0))})?;
+    wait(&observer,|e|match e{
+        OnlineEvent::AdminMessage(_)|OnlineEvent::Chat(_)=>panic!("Private text leaked"),
+        OnlineEvent::Roster(p)=>p.iter().any(|m|m.id==person && m.level==0),
+        _=>false
+    })?;
+    // The creator can be the target even before the administrative handoff.
+    admin.moderate(0,cmd(Some((2,3))))?;
+    wait(&host,|e|matches!(e,OnlineEvent::AdminMessage(n) if n.target==0 && n.levels==Some((2,3))))?;
+    assert_eq!(h.local_level.load(Ordering::Relaxed),3);
+    assert!(host.claim_host_admin(&managed::test_role()).is_err());
+    admin.close();
+    wait(&host, |e| matches!(e,OnlineEvent::Roster(p) if p.iter().all(|m|m.id!=id)))?;
+    host.claim_host_admin(&managed::test_role())?;
+    apply_next_rules(&mut host)?;
+    assert!(host.active_admin());
+    host.moderate(person,cmd(Some((0,1))))?;
+    wait(&artist,|e|matches!(e,OnlineEvent::AdminMessage(n) if n.actor==0 && n.levels==Some((0,1))))?;
     Ok(())
 }

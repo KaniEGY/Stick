@@ -18,6 +18,7 @@ pub struct Extras {
     pub fit:bool,
     pub tags: Option<frame_tags::Editor>,
     pub clip:Option<FrameData>,
+    pub clipboard_label:Option<String>,
     pub joined:bool,
     pub next_sync:Option<std::time::Instant>,
     pub straight:bool,
@@ -254,7 +255,7 @@ impl StickApp {
                     ui.separator();
                     if self.extras.staff.is_some() {
                         ui.label(tr(lang, "Admin mode enabled", "وضع الأدمن مفعّل"));
-                        ui.label(tr(lang,"In a managed room use People → Admin • Take control. No additional approval is needed.","في الروم المُدارة افتح الأعضاء واختار «أدمن • استلام الروم» من غير طلب موافقة."));
+                        ui.label(tr(lang,"Choose Join as admin in a managed room, then open Admin beside People.","في الروم المُدارة اختار «دخول كأدمن»، وبعدها افتح «الأدمن» جنب «الأعضاء»."));
                         if ui
                             .button(tr(lang, "Deactivate admin mode", "إلغاء وضع الأدمن"))
                             .clicked()
@@ -286,7 +287,7 @@ impl StickApp {
                             .clicked()
                             || (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                         {
-                            if let Some(staff)=collab::Staff::activate(&self.extras.code) {
+                            if let Some(staff)=collab::Staff::activate(self.extras.code.trim()) {
                                 self.extras.staff=Some(staff);
                                 self.config.vip_build = updater::embedded_build_version().into();
                                 self.config.save();

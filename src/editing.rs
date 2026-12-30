@@ -44,21 +44,19 @@ impl StickApp {
         let Some(l) = self.project.layers.get(idx) else {
             return;
         };
-        if self.pixel_selection.is_none()
+        if self.frames_focused() || (self.pixel_selection.is_none()
             && self.selected_stroke_indices.is_empty()
             && self.selected_text_item_index.is_none()
-            && self.selected_media_idx.is_none()
+            && self.selected_media_idx.is_none())
         {
-            if cut {
-                self.cut_frame(idx, n);
-            } else {
-                self.copy_frame(idx, n);
-            }
+            self.capture_frames(idx, n, cut, self.frames_focused());
             return;
         }
         let mut rest = self.project.evaluate_layer_at_frame(l, n);
         let mut clip = FrameData::default();
         let (w, h) = (self.project.width, self.project.height);
+        let selected=(self.selected_stroke_indices.len()>32).then(||
+            self.selected_stroke_indices.iter().copied().collect::<std::collections::HashSet<_>>());
         for (i, s) in std::mem::take(&mut rest.strokes).into_iter().enumerate() {
             if let Some(mask) = &self.pixel_selection {
                 let Some((mut selected, origin)) = raster_patch::rasterize(&s, w, h) else {
@@ -99,7 +97,7 @@ impl StickApp {
                         rest.strokes.push(part);
                     }
                 }
-            } else if self.selected_stroke_indices.contains(&i) {
+            } else if selected.as_ref().map_or_else(||self.selected_stroke_indices.contains(&i),|set|set.contains(&i)) {
                 clip.strokes.push(s);
             } else {
                 rest.strokes.push(s);
@@ -120,6 +118,7 @@ impl StickApp {
         if clip.strokes.is_empty() && clip.text_items.is_empty() && clip.media_items.is_empty() {
             return;
         }
+        self.extras.clipboard_label=Some("Stick · selection".into());
         self.extras.clip = Some(clip);
         if cut {
             self.save_undo_state();
@@ -133,6 +132,41 @@ impl StickApp {
         } else {
             tr(self.config.lang, "Selection copied", "تم نسخ التحديد")
         };
+    }
+    fn has_objects(&self) -> bool {
+        !self.selected_stroke_indices.is_empty() || self.selected_text_item_index.is_some()
+            || self.selected_media_idx.is_some()
+    }
+
+    pub(super) fn duplicate_art(&mut self) {
+        if self.is_active_layer_locked() || self.frames_focused() || self.drawing_layer_hidden()
+            || (!self.has_objects() && self.pixel_selection.is_none()) {return;}
+        let previous=self.extras.clip.take();
+        let label=self.extras.clipboard_label.take();
+        self.copy_art(false);
+        if self.extras.clip.is_some() {
+            self.paste_art();
+            self.advanced_selected_cels.clear();
+            self.active_tool_ui=crate::ActiveToolUI::FreeTransform;
+        }
+        self.extras.clip=previous;
+        self.extras.clipboard_label=label;
+    }
+
+    pub(super) fn nudge_art(&mut self,ctx:&egui::Context) {
+        if self.frames_focused() || !self.has_objects() || self.is_active_layer_locked()
+            || self.active_tool_ui!=crate::ActiveToolUI::FreeTransform || self.drawing_layer_hidden()
+            || self.pixel_selection.is_some() || self.advanced_selected_cels.len()>1 {return;}
+        let delta=ctx.input(|i|{
+            if i.modifiers.alt || i.modifiers.command || i.modifiers.ctrl {return egui::Vec2::ZERO;}
+            let axis=|a,b| (i.key_pressed(a) as i8-i.key_pressed(b) as i8) as f32;
+            egui::vec2(axis(egui::Key::ArrowRight,egui::Key::ArrowLeft),axis(egui::Key::ArrowDown,egui::Key::ArrowUp))
+                * if i.modifiers.shift {10.}else{1.}
+        });
+        if delta!=egui::Vec2::ZERO{
+            self.save_undo_state();
+            self.move_selected_items(delta);
+        }
     }
     pub fn paste_art(&mut self) {
         if self.is_active_layer_locked() {
@@ -208,6 +242,29 @@ mod tests {
         assert_eq!(app.project.layers[0].keyframes[&1].strokes.len(), 1);
         app.undo();
         assert_eq!(app.project.layers[0].keyframes[&1].strokes.len(), 2);
+    }
+    #[test]
+    fn select_duplicate_and_nudge_do_not_replace_clipboard_or_source() {
+        let ctx=egui::Context::default();
+        let mut a=editor();
+        a.append_freehand_sample(egui::pos2(20.,25.),None,1.,0.);
+        a.finish_freehand_stroke(Some(egui::pos2(90.,25.)),1.);
+        a.select_all_in_focus();
+        let first=a.project.layers[0].keyframes[&1].strokes[0].clone();
+        a.extras.clip=Some(FrameData{label:"before".into(),..Default::default()});
+        a.duplicate_art();
+        assert_eq!(a.extras.clip.as_ref().unwrap().label,"before");
+        assert_eq!(a.selected_stroke_indices,[1]);
+        for (key,modifiers) in [(egui::Key::ArrowRight,egui::Modifiers::SHIFT),(egui::Key::ArrowDown,egui::Modifiers::NONE)] {
+            let event=egui::Event::Key{key,physical_key:None,pressed:true,repeat:false,modifiers};
+            let _=ctx.run(egui::RawInput{events:vec![event],modifiers,..Default::default()},|ctx|a.nudge_art(ctx));
+        }
+        let ink=&a.project.layers[0].keyframes[&1].strokes;
+        assert_eq!(ink[0],first);
+        assert_eq!(ink[1].points[0].x,first.points[0].x+10.);
+        assert_eq!(ink[1].points[0].y,first.points[0].y+1.);
+        a.undo();a.undo();a.undo();
+        assert_eq!(a.project.layers[0].keyframes[&1].strokes,[first]);
     }
     #[test]
     fn mark_held_exposures_without_changing_another_layer() {

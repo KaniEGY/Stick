@@ -32,6 +32,8 @@ pub(crate) struct Rules {
     pub enhanced: bool,
     #[serde(default)]
     pub compact_holds: bool,
+    #[serde(default)]
+    pub admin_messages: bool,
 }
 
 impl Rules {
@@ -93,6 +95,7 @@ impl Rules {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum Action {
+    Message { text: String, levels: Option<(u32,u32)> },
     Delegate(bool),
     TakeOver,
     Chat(bool),
@@ -172,6 +175,9 @@ impl HostShared {
         let _ = self.events.send(OnlineEvent::Rules(rules));
     }
     pub(super) fn moderate(&self, actor: u64, id: u64, action: Action) -> Result<(), String> {
+        if let Action::Message {text,levels}=action {
+            return self.deliver_admin_message(actor,id,text,levels);
+        }
         let _gate = self.edit_order.lock().map_err(|_| "Room unavailable")?;
         let mut peers = self.peers.lock().unwrap();
         let mut rules = self.rules.lock().unwrap();
@@ -331,6 +337,9 @@ impl OnlineSession {
             .map_err(|_| "Offline".into())
     }
     pub(crate) fn moderate(&self, id: u64, action: Action) -> Result<(), String> {
+        if matches!(action,Action::Message{..}) && (!self.rules.admin_messages || !self.active_admin()) {
+            return Err("Admin messages unavailable".into());
+        }
         if let Some(host) = &self.host {
             return host.moderate(0, id, action);
         }

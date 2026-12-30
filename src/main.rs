@@ -48,6 +48,7 @@ mod timeline_view;
 mod timeline_styles;
 mod advanced_timeline;
 mod cel_drop;
+mod frame_clipboard;
 mod coverage;
 mod level_flash;
 mod media_preview;
@@ -1979,7 +1980,7 @@ struct StickApp {
     loop_end_frame: usize,
     undo_stack: Vec<HistorySnapshot>,
     redo_stack: Vec<HistorySnapshot>,
-    clipboard_frame: Option<FrameData>,
+    clipboard_frame: Option<frame_clipboard::Clip>,
     current_frame: usize,
     last_scrubbed_frame: usize,
     active_layer_idx: usize,
@@ -2484,12 +2485,23 @@ impl StickApp {
                         }
                     }
                 }
+                OnlineEvent::AdminMessage(note)=>{
+                    if let Some(session)=&self.online_session {
+                        if session.rules.active_admin==Some(note.actor) && session.rules.managed
+                            && session.member_id()==note.target {
+                            self.room_tools.receive_message(note,&self.online_participants);
+                        }
+                    }
+                }
                 OnlineEvent::ModeratorRequest(id)=>self.room_tools.request(id),
                 OnlineEvent::Decision(yes)=>self.room_tools.decision(self.config.lang,yes),
                 OnlineEvent::ControlError(e)=>{
                     self.room_tools.giving=false;
                     self.room_tools.takeover_since=None;
                     self.room_tools.notice=Some(match e.as_str() {
+                        "Member needs update"=>tr_notice(self.config.lang,"Ask the member to update Stick first.","العضو محتاج يحدّث Stick الأول."),
+                        "Level changed"=>tr_notice(self.config.lang,"The level changed. Reopen the member and try again.","المستوى اتغيّر. اختار العضو من جديد."),
+                        "Member left"=>tr_notice(self.config.lang,"This member left the room.","العضو خرج من الروم."),
                         "No authorized admin seat"=>tr_notice(self.config.lang,"Admin access is unavailable or already in use.","صلاحيات الأدمن غير متاحة أو مع أدمن تاني."),
                         "Room is moving"=>tr_notice(self.config.lang,"The room is changing hosts.","جاري نقل استضافة الروم."),
                         _=>e,
@@ -4647,49 +4659,6 @@ impl StickApp {
         )
     }
 
-    fn copy_frame(&mut self, layer_idx: usize, frame_idx: usize) {
-        if !(1..=self.project.total_frames).contains(&frame_idx) { return; }
-        if let Some(layer) = self.project.layers.get(layer_idx) {
-            self.extras.clip=None;
-            self.clipboard_frame = Some(self.project.evaluate_layer_at_frame(layer, frame_idx));
-            self.play_sfx(SfxType::UiClick);
-        }
-    }
-
-    fn cut_frame(&mut self, layer_idx:usize, frame_idx:usize)->bool {
-        if self.view_only(){return false;}
-        if !(1..=self.project.total_frames).contains(&frame_idx)
-            || !self.owns(layer_idx)
-            || !self.project.layers.get(layer_idx).is_some_and(|layer|!layer.locked && !layer.is_perspective_guide() && frame_idx<=layer.end_frame()) {
-            return false;
-        }
-        let Some(layer)=self.project.layers.get(layer_idx) else{return false};
-        self.extras.clip=None;
-        self.clipboard_frame=Some(self.project.evaluate_layer_at_frame(layer,frame_idx));
-        self.edit_timeline_frame(layer_idx,frame_idx,timeline_ops::FrameAction::BlankKeyframe)
-    }
-
-    fn paste_frame(&mut self, layer_idx: usize, frame_idx: usize) {
-        if !self.owns(layer_idx){return;}
-        if !(1..=timeline_ops::MAX_TIMELINE_FRAMES).contains(&frame_idx)
-            || !self.project.layers.get(layer_idx).is_some_and(|layer| !layer.locked && !layer.is_perspective_guide())
-        {
-            return;
-        }
-        if let Some(mut clip) = self.clipboard_frame.clone() {
-            clip.timeline_marker = FrameMarkerKind::CopiedPose;
-            self.save_undo_state();
-            self.commit_timeline_duration(frame_idx);
-            self.project.layers[layer_idx].start_cell(frame_idx);
-            self.project.layers[layer_idx].keyframes.insert(frame_idx, clip);
-            self.active_layer_idx = layer_idx;
-            self.current_frame = frame_idx;
-            self.clear_cel_selection();
-            self.has_unsaved_changes = true;
-            self.play_sfx(SfxType::NewFrame);
-        }
-    }
-
     fn edit_timeline_frame(&mut self, layer: usize, frame: usize, action: timeline_ops::FrameAction) -> bool {
         if !self.owns(layer){return false;}
         if action==timeline_ops::FrameAction::DeleteFrame && self.online_session.is_some(){return false;}
@@ -6622,11 +6591,14 @@ impl eframe::App for StickApp {
 
         if self.workspace_mode == WorkspaceMode::OnlineLobby {
             self.render_online_lobby(ctx);
+            self.vip_dialog(ctx,lang);
             self.render_guides(ctx,lang);
             self.project_notice(ctx);
             return;
         }
 
+        if std::mem::take(&mut self.room_tools.activate) {self.extras.vip_open=true;}
+        if self.extras.vip_open {self.vip_dialog(ctx,lang);}
         let window_bounds = menu_motion::window_bounds(ctx);
         self.paint.show(ctx,lang,&mut self.brush_color,&mut self.config.paint);
         static CORES:std::sync::OnceLock<usize>=std::sync::OnceLock::new();
@@ -6825,7 +6797,7 @@ impl eframe::App for StickApp {
             || self.show_feedback_dialog || self.show_quick_custom_color
             || self.show_assets_library
             || transient_system_overlay;
-        if any_modal_open || self.room_tools.offline || self.pending_delete_layer.is_some() { typing_in_textbox = true; }
+        if any_modal_open || self.extras.vip_open || self.room_tools.offline || self.pending_delete_layer.is_some() { typing_in_textbox = true; }
 
         if pointer_pressed {self.timeline_delete_focus=false;}
         let old_selected_tool = self.active_tool_ui;
@@ -6856,7 +6828,12 @@ impl eframe::App for StickApp {
             if ctx.input_mut(|i|i.consume_key(egui::Modifiers::CTRL,egui::Key::Num1)){
                 self.zoom_level=1.;self.pan_offset=egui::Vec2::ZERO;self.extras.fit=false;
             }
-            if ctx.input_mut(|i|i.consume_key(egui::Modifiers::CTRL,egui::Key::D)){
+            if ctx.input_mut(|i|i.consume_key(egui::Modifiers::CTRL,egui::Key::A)){
+                self.select_all_in_focus();
+            }
+            if ctx.input_mut(|i|i.consume_key(egui::Modifiers::CTRL|egui::Modifiers::SHIFT,egui::Key::D)){
+                if self.frames_focused(){self.duplicate_frames();}else{self.duplicate_art();}
+            } else if ctx.input_mut(|i|i.consume_key(egui::Modifiers::CTRL,egui::Key::D)){
                 self.clear_cel_selection();
                 self.advanced_selected_cels.clear();
             }
@@ -6871,6 +6848,7 @@ impl eframe::App for StickApp {
             let cut=ctx.input(|i|(i.modifiers.ctrl && i.key_pressed(egui::Key::X)) || i.events.iter().any(|e|matches!(e,egui::Event::Cut)));
             if ctrl_c || cut { self.copy_art(cut); }
             if ctrl_v { self.paste_art(); }
+            if !pointer_down && !sc_prev && !sc_next && !self.is_playing { self.nudge_art(ctx); }
             if zoom_in_nav { self.zoom_level = (self.zoom_level * 1.045).clamp(0.1, 6.0); ctx.request_repaint(); }
             if zoom_out_nav { self.zoom_level = (self.zoom_level / 1.045).clamp(0.1, 6.0); ctx.request_repaint(); }
             if pan_right_nav { self.pan_offset.x += 18.0; ctx.request_repaint(); }
@@ -7146,6 +7124,10 @@ impl eframe::App for StickApp {
                             ("Save", "حفظ", "Ctrl+S"),
                             ("Save As", "حفظ باسم", "Ctrl+Shift+S"),
                             ("Reference board", "لوحة المراجع", "Ctrl+Shift+R"),
+                            ("All layer frames or all strokes", "كل فريمات اللير أو كل الخطوط", "Ctrl+A"),
+                            ("Copy / cut / paste selection", "نسخ / قص / لصق التحديد", "Ctrl+C / X / V"),
+                            ("Duplicate selected frames or art", "تكرار الفريمات أو الرسم المحدد", "Ctrl+Shift+D"),
+                            ("Nudge selection by 1 or 10 px", "تحريك التحديد ١ أو ١٠ بكسل", "Arrows / Shift + Arrows"),
                             ("Clear selection", "إلغاء التحديد", "Ctrl+D"),
                             ("Export studio", "استوديو التصدير", "Ctrl+E"),
                             ("Hide or restore side panels", "إخفاء أو إظهار الشريطين", "Tab"),
@@ -9776,7 +9758,16 @@ impl eframe::App for StickApp {
                                     }
                                 }
                                 let is_locked = layer.locked || self.online_session.as_ref().is_some_and(|s|!s.can_draw() || s.member_id()!=owned_layers::owner(layer.room_key));
-                                if !is_b && !layer.is_perspective_guide() {
+                                if is_b && !layer.is_guide && self.clipboard_frame.is_some() {
+                                    cresp.context_menu(|ui| {
+                                        let count=self.clipboard_frame.as_ref().map_or(0,|clip|clip.len());
+                                        if ui.add_enabled(!is_locked,egui::Button::new(format!("{} ({count})   Ctrl+V",
+                                            tr(lang,"Paste here","لصق هنا")))).clicked(){
+                                            frame_menu_action=Some((l_idx,f,timeline_ops::FrameAction::Paste));
+                                            ui.close_menu();
+                                        }
+                                    });
+                                } else if !is_b && !layer.is_perspective_guide() {
                                      cresp.context_menu(|ui| {
                                         // The timeline cell may be only a few pixels wide.
                                         // Give the popup its own width instead of inheriting that cell.
@@ -9797,18 +9788,20 @@ impl eframe::App for StickApp {
                                              edit_marks = true;
                                              ui.close_menu();
                                          }
-                                         ui.small(tr(lang, "Clipboard", "نسخ ولصق"));
-                                        if ui.button(tr(lang, "Copy frame", "نسخ الفريم")).clicked() {
+                                        let count=if selected_key { self.advanced_selected_cels.len() } else { 1 };
+                                        let copies=self.clipboard_frame.as_ref().map_or(0,|clip|clip.len());
+                                        ui.small(tr(lang, "Clipboard", "نسخ ولصق"));
+                                        if ui.button(format!("{} ({count})   Ctrl+C",tr(lang, "Copy frames", "نسخ الفريمات"))).clicked() {
                                             frame_menu_action = Some((l_idx, f, timeline_ops::FrameAction::Copy));
                                             ui.close_menu();
                                         }
                                         if ui.add_enabled(!is_locked && !outside, egui::Button::new(
-                                            tr(lang, "Cut frame", "قص الفريم"))).clicked() {
+                                            format!("{} ({count})   Ctrl+X",tr(lang, "Cut frames", "قص الفريمات")))).clicked() {
                                             frame_menu_action = Some((l_idx, f, timeline_ops::FrameAction::Cut));
                                             ui.close_menu();
                                         }
                                         if ui.add_enabled(!is_locked && self.clipboard_frame.is_some(),
-                                            egui::Button::new(tr(lang, "Paste into frame", "لصق في الفريم"))).clicked() {
+                                            egui::Button::new(format!("{} ({copies})   Ctrl+V",tr(lang, "Paste here", "لصق هنا")))).clicked() {
                                             frame_menu_action = Some((l_idx, f, timeline_ops::FrameAction::Paste));
                                             ui.close_menu();
                                         }
@@ -10467,6 +10460,9 @@ impl eframe::App for StickApp {
             }
         }
 
+        // egui-winit suppresses Ctrl+V if the system clipboard has no text.
+        // Only a short label leaves Stick. Actual artwork stays in this editor.
+        if let Some(label)=self.extras.clipboard_label.take() { ctx.copy_text(label); }
         if edit_marks {
             self.open_mark_editor();
         }
@@ -11436,11 +11432,12 @@ impl eframe::App for StickApp {
                         ActiveToolUI::SelectNormal | ActiveToolUI::FreeTransform if self.advanced_selected_cels.len()>1 => {
                             if pointer_pressed {
                                 if self.advanced_selected_cels.iter().all(|c|
-                                    self.project.layers.get(c.layer).is_some_and(|l| !l.locked)
+                                    self.owns(c.layer) && self.project.layers.get(c.layer).is_some_and(|l| !l.locked)
                                         && (1..=self.project.total_frames).contains(&c.frame)) {
                                     self.save_undo_state();
                                 }
-                            } else if pointer_down && delta.length_sq()>0.0 {
+                            } else if pointer_down && delta.length_sq()>0.0
+                                && self.advanced_selected_cels.iter().all(|c| self.owns(c.layer)) {
                                 match advanced_timeline::translate_selected_artwork(
                                     &mut self.project, &self.advanced_selected_cels, delta.x, delta.y) {
                                     Ok(()) => self.has_unsaved_changes=true,
@@ -12878,7 +12875,7 @@ mod tool_discovery_tests {
             brush_texture_id:None,tip_shape:BrushTipShape::Round,
         });
         assert!(app.cut_frame(0,1));
-        assert_eq!(app.clipboard_frame.as_ref().unwrap().strokes.len(),1);
+        assert_eq!(app.clipboard_frame.as_ref().unwrap().first_pose().strokes.len(),1);
         assert!(app.project.layers[0].keyframes[&1].strokes.is_empty());
         assert_eq!(app.project.layers[0].keyframes[&1].timeline_marker,FrameMarkerKind::Blank);
         assert!(app.has_unsaved_changes);

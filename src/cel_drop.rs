@@ -83,6 +83,24 @@ pub(crate) fn insert(
         }
         reserved.entry(dst.layer).or_default().insert(dst.frame);
     }
+    reserve(draft,reserved)?;
+    for ((src, dst), (fd, note)) in moves.iter().zip(payload) {
+        let l = &mut draft.layers[dst.layer];
+        l.keyframes.insert(dst.frame, fd);
+        if let Some(mark) = note {
+            l.annotations.insert(dst.frame, mark);
+        }
+        if mode == RelocateMode::Move {
+            draft.layers[src.layer].keyframes.entry(1).or_default();
+        }
+    }
+    Ok(moves.into_iter().map(|(_, dst)| dst).collect())
+}
+
+pub(super) type Slots = std::collections::BTreeMap<usize, std::collections::BTreeSet<usize>>;
+
+// The caller owns an unpublished draft and has checked the target layers.
+pub(super) fn reserve(draft: &mut AniProject, reserved: Slots) -> Result<(), &'static str> {
     // Slide displaced poses into the next free slots, in their original order.
     // Move labels with poses, including labels on held exposures.
     for (idx, slots) in reserved {
@@ -112,28 +130,23 @@ pub(crate) fn insert(
             }
             next += 1;
         }
-        for (old, new) in shifts.into_iter().rev() {
-            if let Some(fd) = l.keyframes.remove(&old) {
-                l.keyframes.insert(new, fd);
+        if let Some(&(_, last)) = shifts.last() {
+            // Reuse copy-on-write drawings instead of cloning every displaced stroke.
+            let mut remaining = shifts.iter().peekable();
+            l.keyframes.reindex(|key| {
+                while remaining.peek().is_some_and(|s| s.0 < key) { remaining.next(); }
+                Some(remaining.peek().filter(|s| s.0 == key).map_or(key, |s| s.1))
+            });
+            for (old, new) in shifts.into_iter().rev() {
+                if let Some(mark) = l.annotations.remove(&old) {
+                    l.annotations.insert(new, mark);
+                }
             }
-            if let Some(mark) = l.annotations.remove(&old) {
-                l.annotations.insert(new, mark);
-            }
-            l.exposure_end = l.exposure_end.max(new);
+            l.exposure_end = l.exposure_end.max(last);
         }
         draft.total_frames = draft.total_frames.max(l.exposure_end);
     }
-    for ((src, dst), (fd, note)) in moves.iter().zip(payload) {
-        let l = &mut draft.layers[dst.layer];
-        l.keyframes.insert(dst.frame, fd);
-        if let Some(mark) = note {
-            l.annotations.insert(dst.frame, mark);
-        }
-        if mode == RelocateMode::Move {
-            draft.layers[src.layer].keyframes.entry(1).or_default();
-        }
-    }
-    Ok(moves.into_iter().map(|(_, dst)| dst).collect())
+    Ok(())
 }
 
 #[cfg(test)]

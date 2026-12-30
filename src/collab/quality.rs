@@ -80,10 +80,10 @@ impl OnlineSession {
         {
             return;
         }
-        self.last_ping = Some(now);
         let Ok(mut peers) = h.peers.try_lock() else {
             return;
         };
+        self.last_ping = Some(now);
         let values: Vec<_> = peers
             .iter()
             .filter_map(|(&id, (_, _, r))| Some((id, r.probe.as_ref()?.value(now)?)))
@@ -91,8 +91,10 @@ impl OnlineSession {
         h.reconsider_backup(&peers);
         for (tx, _, route) in peers.values_mut() {
             if let Some(probe) = &mut route.probe {
-                if probe
-                    .pending
+                // A new connection already got a post-welcome probe. A second
+                // one inside the receiver's throttle window would never be echoed.
+                if probe.last.is_some_and(|(at,_)| now.saturating_duration_since(at)<Duration::from_millis(500))
+                    || probe.pending
                     .is_some_and(|at| now.saturating_duration_since(at) < STALE)
                 {
                     continue;
@@ -133,14 +135,15 @@ mod tests {
             level: 1,
             protocol: 12,
             mode: OnlineMode::Drawing,
-            quality: true, assist:false, compact_holds:true,
+            quality: true, assist:false, compact_holds:true, admin_messages:true,
         };
         let mut json = serde_json::to_value(hello).unwrap();
         json["Hello"].as_object_mut().unwrap().remove("quality");
+        json["Hello"].as_object_mut().unwrap().remove("admin_messages");
         json["Hello"].as_object_mut().unwrap().remove("compact_holds");
         assert!(matches!(
             serde_json::from_value::<Packet>(json),
-            Ok(Packet::Hello { quality: false, compact_holds: false, .. })
+            Ok(Packet::Hello { quality: false, compact_holds: false, admin_messages: false, .. })
         ));
     }
 }
