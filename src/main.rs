@@ -53,6 +53,8 @@ mod level_flash;
 mod media_preview;
 mod profile;
 mod artist_card;
+mod history;
+mod keyframes;
 mod project;
 mod room_ui;
 mod room_pins;
@@ -1847,6 +1849,7 @@ fn draw_stick_timeline_cell(painter: &egui::Painter, rect: egui::Rect, is_keyfra
 }
 
 struct HistorySnapshot {
+    retained_bytes: usize,
     // Replays share immutable history. Online edits use copy-on-write, and
     // ordinary undo still moves an unshared project without another clone.
     project: Arc<AniProject>,
@@ -1915,51 +1918,8 @@ fn build_geometric_stroke(kind: GeometricShapeKind, p0: egui::Pos2, p1: egui::Po
     }
 }
 
-// Only translucent layers need offscreen group compositing in the editor.
-struct LayerPreviewCacheEntry {
-    size: [u32; 2],
-    effect: LayerEffectPreset,
-    background: Option<[u8; 4]>,
-    data: FrameData,
-    symbol_strokes: Vec<Option<Vec<Stroke>>>,
-    texture: egui::TextureHandle,
-}
-
-fn composited_layer_preview(
-    cache: &mut HashMap<usize, LayerPreviewCacheEntry>,
-    project: &AniProject,
-    layer: &Layer,
-    layer_index: usize,
-    frame_index: usize,
-    data: &FrameData,
-    ctx: &egui::Context,
-) -> Option<egui::TextureHandle> {
-    let size = [project.width.max(1), project.height.max(1)];
-    if let Some(entry) = cache.get(&layer_index) {
-        let symbols_match = entry.symbol_strokes.len() == data.symbol_instances.len()
-            && entry.symbol_strokes.iter().zip(&data.symbol_instances).all(|(cached, instance)| {
-                cached.as_deref() == project.library_symbols.get(&instance.symbol_name)
-                    .map(|symbol| project.evaluate_symbol_strokes(symbol, frame_index))
-            });
-        if entry.size == size && entry.effect == layer.effect && entry.background == layer.background && &entry.data == data && symbols_match {
-            return Some(entry.texture.clone());
-        }
-    }
-    let rgba = exporter::render_layer_rgba(project, layer, data, frame_index)?;
-    let texture = ctx.load_texture(
-        format!("stick_composited_layer_{layer_index}"),
-        egui::ColorImage::from_rgba_unmultiplied([size[0] as usize, size[1] as usize], rgba.as_raw()),
-        egui::TextureOptions::LINEAR,
-    );
-    let symbol_strokes = data.symbol_instances.iter().map(|instance| {
-        project.library_symbols.get(&instance.symbol_name)
-            .map(|symbol| project.evaluate_symbol_strokes(symbol, frame_index).to_vec())
-    }).collect();
-    cache.insert(layer_index, LayerPreviewCacheEntry {
-        size, effect: layer.effect, background: layer.background, data: data.clone(), symbol_strokes, texture: texture.clone()
-    });
-    Some(texture)
-}
+mod layer_preview;
+use layer_preview::{composited_layer_preview, LayerPreviewCacheEntry};
 
 struct StickApp {
     workspace_mode: WorkspaceMode,
@@ -2914,6 +2874,11 @@ impl StickApp {
         self.brush_opacity=1.;
     }
 
+    fn drawing_layer_hidden(&self) -> bool {
+        self.editing_symbol_name.is_none() && self.project.layers.get(self.active_layer_idx)
+            .is_some_and(|layer| !layer.visible)
+    }
+
     fn is_active_layer_locked(&self) -> bool {
         if !self.owns(self.active_layer_idx) { return true; }
         self.project.layers.get(self.active_layer_idx).map(|l| l.locked || l.is_pose_rig || l.is_perspective_guide()).unwrap_or(false)
@@ -3092,10 +3057,12 @@ impl StickApp {
 
     fn record_frame_drawn_activity(&mut self, now_time: f64) {
         let mut award = 0u64;
+        let mut changed = false;
         // Count a unique frame only once within the same project, even if
         // artists redraw it many times. Persist the marker in the project.
         if !self.project.xp_credited_frames.contains(&self.current_frame) {
             self.project.xp_credited_frames.push(self.current_frame);
+            changed = true;
             self.user_profile.total_frames_drawn += 1;
             if self.user_profile.total_frames_drawn.is_multiple_of(20) { award += 50; }
             self.has_unsaved_changes = true;
@@ -3105,11 +3072,13 @@ impl StickApp {
         if let Some(layer) = self.project.layers.get_mut(self.active_layer_idx) {
             if !layer.xp_first_paint_rewarded {
                 layer.xp_first_paint_rewarded = true;
+                changed = true;
                 self.user_profile.total_painted_layers += 1;
                 if self.user_profile.total_painted_layers.is_multiple_of(5) { award += 20; }
                 self.has_unsaved_changes = true;
             }
         }
+        if !changed {return;}
         if award > 0 { self.grant_xp(award, now_time); }
         else { self.user_profile.save(); }
         self.profile_sync_pending = true;
@@ -3117,6 +3086,7 @@ impl StickApp {
 
     fn take_snapshot(&self) -> HistorySnapshot {
         HistorySnapshot {
+            retained_bytes: 0,
             project: Arc::new(self.project.clone()),
             timeline_length: self.timeline_length,
             current_frame: self.current_frame,
@@ -3323,8 +3293,7 @@ impl StickApp {
     }
 
     fn push_undo_snapshot(&mut self, snapshot: HistorySnapshot) {
-        if self.undo_stack.len() >= 100 { self.undo_stack.remove(0); }
-        self.undo_stack.push(snapshot);
+        history::push(&mut self.undo_stack, snapshot);
         self.redo_stack.clear();
     }
 
@@ -3334,7 +3303,8 @@ impl StickApp {
             self.undo_stack.pop();
         }
         if let Some(prev) = self.undo_stack.pop() {
-            self.redo_stack.push(self.take_snapshot());
+            let current = self.take_snapshot();
+            history::push(&mut self.redo_stack, current);
             self.restore_snapshot(prev);
             self.play_sfx(SfxType::UiClick);
             self.status_message = tr(self.config.lang, "Undo", "تراجع");
@@ -3347,7 +3317,8 @@ impl StickApp {
             self.redo_stack.pop();
         }
         if let Some(next) = self.redo_stack.pop() {
-            self.undo_stack.push(self.take_snapshot());
+            let current = self.take_snapshot();
+            history::push(&mut self.undo_stack, current);
             self.restore_snapshot(next);
             self.play_sfx(SfxType::UiClick);
             self.status_message = tr(self.config.lang, "Redo", "إعادة");
@@ -3394,7 +3365,7 @@ impl StickApp {
             self.project.layers.push(Layer { exposure_end:1, room_key:0, annotations:Default::default(),
                 name:"Perspective Guide".into(),visible:true,locked:false,is_guide:true,
                 is_pose_rig:false,is_reference:false,xp_first_paint_rewarded:false,
-                opacity:1.0,effect:LayerEffectPreset::None,keyframes,background:None,
+                opacity:1.0,effect:LayerEffectPreset::None,keyframes:keyframes.into(),background:None,
             });
             self.advanced_selected_cels.clear();
             self.has_unsaved_changes=true;
@@ -4153,7 +4124,7 @@ impl StickApp {
                     xp_first_paint_rewarded: false,
                     opacity: 1.0,
                     effect: LayerEffectPreset::None,
-                    keyframes,
+                    keyframes: keyframes.into(),
                 };
                 let insert_at = if self.project.pose_guide.in_front { 0 } else { self.project.layers.len() };
                 if insert_at <= self.active_layer_idx { self.active_layer_idx += 1; }
@@ -4371,7 +4342,7 @@ impl StickApp {
     fn commit_stroke_with_symmetry(&mut self, stroke: Stroke, now_time: f64) {
         // Recheck permissions on release. A layer can be locked remotely
         // while a pen or shape is still in flight.
-        if self.is_active_layer_locked() || stroke.points.is_empty() {return;}
+        if self.is_active_layer_locked() || self.drawing_layer_hidden() || stroke.points.is_empty() {return;}
         if let Some(ref sym_name) = self.editing_symbol_name.clone() {
             if self.pixel_selection.is_some() {
                 self.status_message=tr(self.config.lang,"Pixel selection is available on canvas layers, not symbol editing","تحديد البكسلات متاح في طبقات الكانفا، مش تحرير الرموز");
@@ -4743,7 +4714,9 @@ impl StickApp {
             self.timeline_length=self.project.total_frames;
             self.current_frame=first.min(self.timeline_length);
             self.active_layer_idx=layer;
-            if !removed.is_empty() {
+            // A local deletion can shorten the longest layer without deleting
+            // global time. Keep playback and the next undo snapshot valid.
+            {
                 let start=self.loop_start_frame;
                 let end=self.loop_end_frame;
                 self.loop_start_frame=start.saturating_sub(removed.partition_point(|&n|n<start)).clamp(1,self.timeline_length);
@@ -4912,11 +4885,11 @@ impl StickApp {
             return None;
         }
         let sentinel=marker.and_then(|i|layer.keyframes.remove(&i));
-        layer.keyframes=std::mem::take(&mut layer.keyframes).into_iter().filter_map(|(i,f)| {
-            if source.contains(&i) {Some((next+(i-start),f))}
+        layer.keyframes.reindex(|i| {
+            if source.contains(&i) {Some(next+(i-start))}
             else if dest.contains(&i) {None}
-            else {Some((i,f))}
-        }).collect();
+            else {Some(i)}
+        });
         if let Some(blank)=sentinel.filter(|_|last<limit) {layer.keyframes.insert(last+1,blank);}
         layer.annotations=std::mem::take(&mut layer.annotations).into_iter().map(|(i,m)| {
             (if source.contains(&i) {next+(i-start)} else {i},m)
@@ -5386,7 +5359,7 @@ impl StickApp {
         self.project.layers.insert(index, Layer {
             exposure_end:end,room_key:0,annotations:Default::default(),name,visible:true,locked:false,
             is_guide:false,is_pose_rig:false,background:None,is_reference:false,xp_first_paint_rewarded:false,
-            opacity:1.,effect:LayerEffectPreset::None,keyframes,
+            opacity:1.,effect:LayerEffectPreset::None,keyframes:keyframes.into(),
         });
         self.active_layer_idx=index;
         self.selected_media_idx=Some(0);
@@ -5747,7 +5720,7 @@ impl StickApp {
         self.clear_cel_selection();
         self.advanced_selected_cels.clear();
         let pos=if self.online_session.as_ref().is_some_and(|s|!s.can_reorder()){self.project.layers.len()}else{0};
-        let layer=Layer{exposure_end:1,room_key:0,annotations:Default::default(),name:format!("Layer_{}",self.project.layers.len()+1),visible:true,locked:false,is_guide:false,is_pose_rig:false,background:None,is_reference:false,xp_first_paint_rewarded:false,opacity:1.,effect:LayerEffectPreset::None,keyframes:std::collections::BTreeMap::from([(1,Default::default())])};
+        let layer=Layer{exposure_end:1,room_key:0,annotations:Default::default(),name:format!("Layer_{}",self.project.layers.len()+1),visible:true,locked:false,is_guide:false,is_pose_rig:false,background:None,is_reference:false,xp_first_paint_rewarded:false,opacity:1.,effect:LayerEffectPreset::None,keyframes:[(1,FrameData::default())].into()};
         self.project.layers.insert(pos,layer);
         self.active_layer_idx=pos;self.has_unsaved_changes=true;
     }
@@ -9343,7 +9316,7 @@ impl eframe::App for StickApp {
                     let (prev, next) = self.project.layers.get(self.active_layer_idx)
                         .filter(|l| !l.is_perspective_guide())
                         .map(|l| timeline_navigation::neighbors(
-                            &l.keyframes, self.current_frame, self.timeline_length))
+                            l.keyframes.by_number(), self.current_frame, self.timeline_length))
                         .unwrap_or_default();
                     if ui.available_rect_before_wrap().width()<254. {ui.end_row();}
                     ui.horizontal(|ui| {
@@ -10570,7 +10543,12 @@ impl eframe::App for StickApp {
             // this origin gate Brush/Eraser/Sculpt used to start on the canvas
             // halfway through a gesture that actually began on the timeline.
             let press_origin = primary_press_pos.or(pointer_pos.filter(|_| pointer_pressed));
-            let press_started_on_canvas = !any_modal_open && press_origin.is_some_and(on_canvas);
+            let press_started_on_canvas = focused && !any_modal_open && press_origin.is_some_and(on_canvas);
+            if !focused {
+                self.canvas_primary_capture = false;
+                self.shape_drag_start = None;
+                self.shape_drag_current = None;
+            }
             let continued_contact = self.canvas_primary_capture && self.last_pointer_pos.is_some();
             self.canvas_primary_capture = update_canvas_primary_capture(
                 self.canvas_primary_capture, pointer_pressed, pointer_down, press_started_on_canvas);
@@ -11062,7 +11040,13 @@ impl eframe::App for StickApp {
             }
             if !pointer_down { self.pose_drag_joint = None; }
 
-            let can_use_tool = !perspective_captured && (self.active_tool_ui == ActiveToolUI::Eyedropper || !self.is_active_layer_locked());
+            let hidden = self.drawing_layer_hidden();
+            if hidden && press_started_on_canvas && pointer_pressed && !space_down
+                && !matches!(self.active_tool_ui, ActiveToolUI::Eyedropper | ActiveToolUI::HandCanvas) {
+                self.status_message=tr(self.config.lang, "Show the layer before drawing.", "أظهر اللير الأول عشان ترسم عليه.");
+            }
+            let can_use_tool = focused && !perspective_captured && (self.active_tool_ui == ActiveToolUI::Eyedropper
+                || (!hidden && !self.is_active_layer_locked()));
 
             // Secondary-button vector editing is independent from the primary
             // drawing capture. Previously this lived inside canvas_primary_capture,
@@ -11126,7 +11110,7 @@ impl eframe::App for StickApp {
                 let mut previous = self.last_pointer_pos.map(to_stage);
                 for contact in contacts {
                     if let Some(start) = contact.press {
-                        captured = on_canvas(start) && !any_modal_open;
+                        captured = on_canvas(start) && enabled;
                         previous = None;
                         self.stabilized_cursor = None;
                     }
@@ -11152,6 +11136,10 @@ impl eframe::App for StickApp {
                         captured = false;
                     }
                 }
+                // PointerGone can precede button-up by multiple UI passes.
+                // Only a fresh press can start another contact.
+                self.canvas_primary_capture = captured && pointer_down && focused;
+                if !focused { self.finish_freehand_stroke(None, now_time); }
             }
             if !space_down && !size_gesture_down && !opacity_gesture
                 && self.canvas_quick_menu.is_none()
@@ -12854,7 +12842,7 @@ mod tool_discovery_tests {
             keyframes.insert(frame,data);
         }
         let mut layer=Layer{ exposure_end:1, room_key:0, annotations:Default::default(),name:"Video".into(),visible:true,locked:false,is_guide:false,is_pose_rig: false, background: None,is_reference:false,
-            xp_first_paint_rewarded:false,opacity:1.0,effect:LayerEffectPreset::None,keyframes};
+            xp_first_paint_rewarded:false,opacity:1.0,effect:LayerEffectPreset::None,keyframes:keyframes.into()};
         assert_eq!(StickApp::video_layer_range(&layer),Some((5,8)));
         assert!(StickApp::move_video_layer(&mut layer,20,100));
         assert_eq!(StickApp::video_layer_range(&layer),Some((20,23)));
@@ -12870,7 +12858,7 @@ mod tool_discovery_tests {
             width:100.0,height:100.0,rotation_deg:0.0,flip_h:false,flip_v:false,
         });
         let mut layer=Layer{ exposure_end:30, room_key:0, annotations:Default::default(),name:"Image".into(),visible:true,locked:false,is_guide:false,is_pose_rig: false, background: None,is_reference:false,
-            xp_first_paint_rewarded:false,opacity:1.0,effect:LayerEffectPreset::None,keyframes:std::collections::BTreeMap::from([(3,data)])};
+            xp_first_paint_rewarded:false,opacity:1.0,effect:LayerEffectPreset::None,keyframes:[(3,data)].into()};
         assert_eq!(StickApp::image_layer_range(&layer,30),Some((3,30)));
         assert!(StickApp::set_image_layer_end(&mut layer,12,30));
         assert_eq!(StickApp::image_layer_range(&layer,30),Some((3,12)));
@@ -12904,7 +12892,7 @@ mod tool_discovery_tests {
             width:100.,height:100.,rotation_deg:0.,flip_h:false,flip_v:false});
         let mut layer=Layer{ exposure_end:30, room_key:0, annotations:Default::default(),name:"Still".into(),visible:true,locked:false,is_guide:false,is_pose_rig: false, background: None,is_reference:false,
             xp_first_paint_rewarded:false,opacity:1.0,effect:LayerEffectPreset::None,
-            keyframes:std::collections::BTreeMap::from([(3,data)])};
+            keyframes:[(3,data)].into()};
         assert!(StickApp::set_image_layer_end(&mut layer,12,30));
         assert!(StickApp::set_image_layer_start(&mut layer,6,30));
         assert_eq!(StickApp::image_layer_range(&layer,30),Some((6,12)));
@@ -12922,7 +12910,7 @@ mod tool_discovery_tests {
             width:100.,height:100.,rotation_deg:0.,flip_h:false,flip_v:false});
         let mut layer=Layer{ exposure_end:30, room_key:0, annotations:Default::default(),name:"Still".into(),visible:true,locked:false,is_guide:false,is_pose_rig: false, background: None,is_reference:false,
             xp_first_paint_rewarded:false,opacity:1.0,effect:LayerEffectPreset::None,
-            keyframes:std::collections::BTreeMap::from([(3,data)])};
+            keyframes:[(3,data)].into()};
         assert!(StickApp::set_image_layer_end(&mut layer,30,30));
         assert!(layer.keyframes.get(&31).is_some_and(|f|f.media_items.is_empty()));
         assert_eq!(StickApp::image_layer_range(&layer,50),Some((3,30)));

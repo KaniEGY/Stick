@@ -38,15 +38,11 @@ fn delete_time(project: &mut AniProject, frame: usize) {
         let tags=&mut project.layers[index].annotations;
         *tags=std::mem::take(tags).into_iter().filter(|(k,_)|*k!=frame).map(|(k,v)|(if k>frame{k-1}else{k},v)).collect();
         let keys = &mut project.layers[index].keyframes;
-        *keys = std::mem::take(keys)
-            .into_iter()
-            .filter(|(key, _)| *key != frame)
-            .map(|(key, data)| (if key > frame { key - 1 } else { key }, data))
-            .collect();
+        keys.reindex(|key| (key != frame).then_some(if key > frame { key - 1 } else { key }));
         if let Some(data) = continued {
             keys.insert(frame, data);
         }
-        keys.entry(1).or_default();
+        if !keys.contains_key(&1) { keys.insert(1, FrameData::default()); }
     }
     // A one-frame sound that lies entirely in the deleted time disappears.
     project.audio_tracks.retain(|t|t.start_frame!=frame || t.end_frame!=frame);
@@ -111,17 +107,16 @@ pub fn delete_cells(project:&mut AniProject, cells:&[crate::advanced_timeline::C
         let tags=&mut project.layers[index].annotations;
         *tags=std::mem::take(tags).into_iter().filter_map(|(k,v)|shift(k).map(|n|(n,v))).collect();
         let keys=&mut project.layers[index].keyframes;
-        *keys=std::mem::take(keys).into_iter().filter_map(|(key,data)|{
-            if key>old_end && remaining==0 {return None;}
-            shift(key).map(|new_key|(new_key,data))
-        }).collect();
+        keys.reindex(|key| {
+            if key > old_end && remaining == 0 { None } else { shift(key) }
+        });
         if single {
             project.total_frames=remaining.max(1);
             project.xp_credited_frames=project.xp_credited_frames.iter()
                 .filter_map(|&f|shift(f)).collect();
             removed_time=removed;
         }
-        keys.entry(1).or_default();
+        if !keys.contains_key(&1) { keys.insert(1, FrameData::default()); }
     }
     project.total_frames=project.content_end();
     Ok(removed_time)
@@ -165,10 +160,7 @@ fn insert_cel(project: &mut AniProject, index: usize, frame: usize, action: Fram
     let tags=&mut project.layers[index].annotations;
     *tags=std::mem::take(tags).into_iter().map(|(k,v)|(if k>=at{k+1}else{k},v)).collect();
     let keys = &mut project.layers[index].keyframes;
-    *keys = std::mem::take(keys)
-        .into_iter()
-        .map(|(key, data)| (if key >= at { key + 1 } else { key }, data))
-        .collect();
+    keys.reindex(|key| Some(if key >= at { key + 1 } else { key }));
     keys.insert(at, inserted);
     if let Some(data) = resume {
         keys.insert(at + 1, data);
@@ -231,10 +223,9 @@ pub fn apply_frame_edit(
             let tags=&mut project.layers[layer_index].annotations;
             *tags=std::mem::take(tags).into_iter().map(|(k,v)|(if k>frame{k+1}else{k},v)).collect();
             let keys = &mut project.layers[layer_index].keyframes;
-            *keys = std::mem::take(keys)
-                .into_iter()
-                .map(|(key, data)| (if key > frame { key + 1 } else { key }, data))
-                .collect();
+            if keys.keys().next_back().is_some_and(|&key| key > frame) {
+                keys.reindex(|key| Some(if key > frame { key + 1 } else { key }));
+            }
             let new_end=end.max(frame)+1;
             project.layers[layer_index].exposure_end=new_end;
             project.total_frames=project.total_frames.max(new_end);
@@ -269,7 +260,7 @@ pub fn apply_frame_edit(
             if keys.remove(&frame).is_none() {
                 return Err("There is no keyframe to delete here.");
             }
-            keys.entry(1).or_default();
+            if !keys.contains_key(&1) { keys.insert(1, FrameData::default()); }
             project.layers[layer_index].exposure_end=end;
             project.layers[layer_index].annotations.remove(&frame);
         }
@@ -285,6 +276,28 @@ pub fn apply_frame_edit(
 mod tests {
     use super::*;
     use crate::project::{KritaBrushPreset, Stroke, StrokePoint};
+
+    #[test]
+    fn deleting_on_the_longest_layer_clamps_playback_before_the_next_repaint() {
+        let mut app = crate::StickApp::new(&egui::Context::default());
+        app.config.sound_effects_enabled = false;
+        app.project.layers.push(app.project.layers[0].clone());
+        app.project.layers[1].exposure_end = 10;
+        app.project.layers[0].exposure_end = 24;
+        app.timeline_length = 24;
+        app.project.total_frames = 24;
+        app.loop_start_frame = 23;
+        app.loop_end_frame = 24;
+        let untouched = app.project.layers[1].clone();
+        for f in (22..=24).rev() {
+            assert!(app.edit_timeline_frame(0, f, FrameAction::DeleteLayerFrame));
+            assert_eq!(app.loop_end_frame, f - 1);
+            assert!(app.loop_start_frame <= app.loop_end_frame);
+            assert_eq!(app.project.layers[1], untouched);
+        }
+        app.undo();
+        assert_eq!((app.loop_start_frame, app.loop_end_frame), (22, 22));
+    }
 
     #[test]
     fn last_mark_cannot_be_shifted_out_of_the_project() {

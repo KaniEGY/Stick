@@ -155,6 +155,39 @@ fn pen_mesh(
         ..Default::default()
     })
 }
+// Dense pen outlines are resampled at roughly one document pixel. Avoid
+// tessellating thousands of redundant vertices on straight runs. Each candidate
+// chord checks ALL original points, including their order (a turn back must
+// survive). Bound work to blocks of 16. Saved points and export stay intact.
+fn preview_contour(path: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    const ERROR: f32 = 1.0 / 512.0;
+    let mut points = Vec::with_capacity(path.len());
+    let mut start = 0;
+    while start < path.len() {
+        points.push(path[start]);
+        let origin = Pos2::from(path[start]);
+        let mut span = (path.len() - start - 1).min(16);
+        while span > 1 {
+            let d = Pos2::from(path[start + span]) - origin;
+            let length_sq = d.length_sq();
+            let mut last = 0.0;
+            let flat = length_sq > 0.0 && length_sq.is_finite()
+                && path[start+1..start+span].iter().all(|&p| {
+                    let v = Pos2::from(p) - origin;
+                    let along = d.dot(v);
+                    let cross = d.x * v.y - d.y * v.x;
+                    let ordered = along >= last && along <= length_sq;
+                    last = along;
+                    ordered && cross * cross <= ERROR * ERROR * length_sq
+                });
+            if flat { break; }
+            span /= 2;
+        }
+        start += span.max(1);
+    }
+    points
+}
+
 // Tessellate pressure outlines once in document coordinates. The non-zero
 // winding rule matches the CPU exporter, also at hairpins and intersections.
 pub(crate) struct Surface(VertexBuffers<Pos2, u32>);
@@ -181,6 +214,7 @@ impl Surface {
         }
         std::panic::catch_unwind(|| {
             use lyon_tessellation::{FillOptions, FillTessellator, FillVertex};
+            let path = preview_contour(path);
             let mut builder = Path::builder();
             builder.begin(point(path[0].0, path[0].1));
             for &(x, y) in &path[1..] {
@@ -366,6 +400,18 @@ mod tests {
             assert_eq!(stroke, original);
         }
     }
+    #[test]
+    fn compact_preview_keeps_corners_reversals_and_pressure_bumps() {
+        let mut path: Vec<_> = (0..=500).map(|x| (x as f32, 0.)).collect();
+        path[140].1 = 0.02;
+        path.extend([(474., 0.), (900., 0.), (900., 500.)]);
+        let tiny = preview_contour(&path);
+        assert!(tiny.len() < 60);
+        for p in [(0., 0.), (140., 0.02), (500., 0.), (474., 0.), (900., 0.), (900., 500.)] {
+            assert!(tiny.contains(&p));
+        }
+    }
+
     #[test]
     fn long_pressure_surface_is_reusable_at_different_scales() {
         let mut points = vec![];

@@ -30,6 +30,8 @@ pub(crate) struct Rules {
     pub delegate: Option<u64>,
     #[serde(default)]
     pub enhanced: bool,
+    #[serde(default)]
+    pub compact_holds: bool,
 }
 
 impl Rules {

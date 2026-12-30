@@ -65,7 +65,7 @@ impl Change {
             if frame != other {
                 return None;
             }
-            if before == after {
+            if std::ptr::eq(before, after) || before == after {
                 continue;
             }
             let FrameData {

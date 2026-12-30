@@ -209,7 +209,7 @@ fn convert_legacy_v1(leg: LegacyProjectV1, label: &str) -> Result<(AniProject, M
             opacity: 1.0,
 
             effect: LayerEffectPreset::None,
-            keyframes: kf_map,
+            keyframes: kf_map.into(),
         });
     }
 
@@ -270,7 +270,7 @@ fn migrate_step_by_step(mut proj: AniProject, from_schema: u32) -> Result<AniPro
                         opacity: 1.0,
 
                         effect: LayerEffectPreset::None,
-                        keyframes: kf,
+                        keyframes: kf.into(),
                     });
                 }
                 current = 2;

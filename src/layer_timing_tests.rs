@@ -213,3 +213,58 @@ fn v8_holds_and_new_texture_brushes_round_trip() {
     assert_eq!(p, round_trip);
     assert!(!report.was_migrated);
 }
+
+#[test]
+fn mixed_timeline_edits_preserve_neighbor_layers_playback_and_history() {
+    let mut app = studio();
+    app.extend_layer_tail(23);
+    app.copy_frame(0, 1);
+    let mut seed = 0x724c8d1777a1_u64;
+    let mut pick = |n: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 17) as usize) % n
+    };
+    for step in 0..500 {
+        let index = pick(2);
+        let frame = pick(app.project.layers[index].end_frame()) + 1;
+        app.seek_timeline(index, frame);
+        app.loop_enabled = true;
+        app.loop_start_frame = 1;
+        app.loop_end_frame = app.timeline_length;
+        let before = app.project.clone();
+        match pick(7) {
+            0 => { app.cut_frame(index, frame); }
+            1 => { app.paste_frame(index, frame); }
+            action => {
+                let kind = [A::InsertEmpty, A::DeleteLayerFrame, A::Duplicate, A::ExtendHold, A::Keyframe][action - 2];
+                app.edit_timeline_frame(index, frame, kind);
+            }
+        }
+        assert_eq!(app.project.layers[1-index], before.layers[1-index], "step {step}");
+        assert_eq!(app.timeline_length, app.project.content_end());
+        assert!((1..=app.timeline_length).contains(&app.loop_end_frame));
+        assert!((1..=app.loop_end_frame).contains(&app.loop_start_frame));
+        assert!(app.project.layers[index].keyframes.keys().all(|i| (1..=app.timeline_length).contains(i)));
+        if before != app.project {
+            let after = app.project.clone();
+            app.undo();
+            assert_eq!(app.project, before, "undo at step {step}");
+            app.redo();
+            assert_eq!(app.project, after, "redo at step {step}");
+        }
+    }
+}
+
+#[test]
+fn hiding_a_layer_while_the_pen_is_down_keeps_the_drawing_and_history_intact() {
+    let mut app = studio();
+    let s = crate::build_geometric_stroke(crate::GeometricShapeKind::StraightLine,
+        egui::pos2(10., 12.), egui::pos2(20., 12.), [0, 0, 0, 255], 4.);
+    app.current_stroke = Some(s);
+    app.project.layers[0].visible = false;
+    let before = app.project.clone();
+    app.finish_freehand_stroke(None, 0.0);
+    assert!(app.current_stroke.is_none());
+    assert!(app.undo_stack.is_empty());
+    assert_eq!(app.project, before);
+}

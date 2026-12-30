@@ -343,15 +343,25 @@ fn render_layer_contents(
 
 }
 
+#[cfg(test)]
 pub(crate) fn render_layer_rgba(
     project: &AniProject,
     layer: &crate::project::Layer,
     fd: &crate::project::FrameData,
     frame_idx: usize,
 ) -> Option<RgbaImage> {
+    render_layer_pixmap(project, layer, fd, frame_idx).map(|map| pixmap_to_rgba_image(&map))
+}
+
+pub(crate) fn render_layer_pixmap(
+    project: &AniProject,
+    layer: &crate::project::Layer,
+    fd: &crate::project::FrameData,
+    frame_idx: usize,
+) -> Option<Pixmap> {
     let mut pixmap = Pixmap::new(project.width.max(1), project.height.max(1))?;
-    render_layer_contents(project, layer, fd, frame_idx, &mut pixmap,None);
-    Some(pixmap_to_rgba_image(&pixmap))
+    render_layer_contents(project, layer, fd, frame_idx, &mut pixmap, None);
+    Some(pixmap)
 }
 
 /// Load one local system font that can draw both Arabic presentation forms
@@ -611,7 +621,7 @@ fn motion_clip(p:&AniProject,frame:usize,seconds:u32)->Result<AniProject,String>
         cel.tween_mode=crate::project::TweenMode::None;
         let mut copy=layer.clone();
         copy.annotations.clear();
-        copy.keyframes=std::collections::BTreeMap::from([(1,cel)]);
+        copy.keyframes=[(1,cel)].into();
         copy.exposure_end=total;
         clip.layers.push(copy);
     }

@@ -72,12 +72,19 @@ pub fn promote(p: &mut AniProject, successor: u64) {
     assign(p, 0);
 }
 
-fn clean(mut l: Layer) -> Layer {
-    for f in l.keyframes.values_mut() {
-        for m in &mut f.media_items {
-            m.path.clear();
+pub(crate) fn clear_media_paths(l: &mut Layer) {
+    let paths: Vec<_> = l.keyframes.iter()
+        .filter(|(_, f)| f.media_items.iter().any(|m| !m.path.is_empty()))
+        .map(|(&key, _)| key).collect();
+    for key in paths {
+        if let Some(f) = l.keyframes.get_mut(&key) {
+            for m in &mut f.media_items { m.path.clear(); }
         }
     }
+}
+
+fn clean(mut l: Layer) -> Layer {
+    clear_media_paths(&mut l);
     l.xp_first_paint_rewarded = false;
     l
 }
@@ -112,6 +119,53 @@ pub struct Delta {
     edits: Vec<(u64, Vec<ProjectEdit>)>,
     globals: Vec<ProjectEdit>,
     duration: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hold: Option<Hold>,
+}
+
+// A single exposure can move hundreds of authored cels. Keep the editor
+// operation instead of serializing the points in every shifted drawing.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+struct Hold {
+    key: u64,
+    after: usize,
+    previous_end: usize,
+}
+
+impl Hold {
+    fn detect(old: &AniProject, new: &AniProject, user: u64) -> Option<Self> {
+        if old.layers.len() != new.layers.len() { return None; }
+        let (index, (a, b)) = old.layers.iter().zip(&new.layers).enumerate()
+            .find(|(_, (a, b))| a.exposure_end != b.exposure_end)?;
+        let end = a.end_frame();
+        if end.checked_add(1)? != b.exposure_end || owner(a.room_key) != user
+            || a.keyframes.len() != b.keyframes.len() || a.annotations.len() != b.annotations.len() {
+            return None;
+        }
+        let first_moved = a.keyframes.keys().zip(b.keyframes.keys())
+            .chain(a.annotations.keys().zip(b.annotations.keys()))
+            .filter_map(|(&from, &to)| (from != to).then_some(from)).min();
+        let after = match first_moved {
+            Some(i) => i.checked_sub(1)?,
+            None => end,
+        };
+        let edit = Self { key: a.room_key, after, previous_end: end };
+        // Multiple edits in the same UI pass must never be silently dropped.
+        let mut replay = old.clone();
+        edit.apply_at(&mut replay, index, user).ok()?;
+        (&replay == new).then_some(edit)
+    }
+
+    fn apply_at(&self, p: &mut AniProject, index: usize, user: u64) -> Result<(), String> {
+        let layer = p.layers.get(index).ok_or("Missing room layer")?;
+        if self.key >> 32 == 0 || owner(self.key) != user || layer.room_key != self.key
+            || self.previous_end != layer.end_frame() || !(1..=self.previous_end).contains(&self.after) {
+            return Err("Stale or invalid exposure".into());
+        }
+        crate::timeline_ops::apply_frame_edit(p, index, self.after, crate::timeline_ops::FrameAction::ExtendHold)?;
+        p.total_frames = p.content_end();
+        Ok(())
+    }
 }
 
 fn check_order(base: &[u64], next: &[u64], user: u64, reorder: bool) -> Result<(), String> {
@@ -144,6 +198,22 @@ fn check_order(base: &[u64], next: &[u64], user: u64, reorder: bool) -> Result<(
 }
 impl Delta {
     pub fn between(
+        old: &AniProject,
+        new: &AniProject,
+        user: u64,
+        reorder: bool,
+    ) -> Result<Option<Self>, String> {
+        if let Some(hold) = Hold::detect(old, new, user) {
+            return Ok(Some(Self { hold: Some(hold), ..Self::default() }));
+        }
+        Self::between_legacy(old, new, user, reorder)
+    }
+
+    pub(crate) fn compact_hold(&self) -> bool {
+        self.hold.is_some()
+    }
+
+    pub(crate) fn between_legacy(
         old: &AniProject,
         new: &AniProject,
         user: u64,
@@ -218,7 +288,7 @@ impl Delta {
     }
 
     pub(crate) fn single_ink(&self) -> Option<(u64, &crate::online_ink::Change)> {
-        if self.layout.is_some() || !self.created.is_empty() || !self.globals.is_empty() {
+        if self.layout.is_some() || !self.created.is_empty() || !self.globals.is_empty() || self.hold.is_some() {
             return None;
         }
         let [(key, ops)] = self.edits.as_slice() else {
@@ -234,6 +304,15 @@ impl Delta {
     pub fn apply(&self, p: &mut AniProject, user: u64, reorder: bool) -> Result<(), String> {
         if self.duration > 20000 || self.edits.len() > 256 || self.created.len() > 256 {
             return Err("Invalid room edit".into());
+        }
+        if let Some(hold) = &self.hold {
+            if self.duration != 0 || self.layout.is_some() || !self.created.is_empty()
+                || !self.edits.is_empty() || !self.globals.is_empty() {
+                return Err("Mixed exposure edit".into());
+            }
+            let index = p.layers.iter().position(|l| l.room_key == hold.key)
+                .ok_or("Missing room layer")?;
+            return hold.apply_at(p, index, user);
         }
         if let Some((key, change)) = self.single_ink() {
             if owner(key) != user {
@@ -524,6 +603,53 @@ mod tests {
         p.layers.insert(0, AniProject::default().layers.remove(0));
         assign(p, user);
     }
+    #[test]
+    fn room_hold_moves_only_owned_keys_and_marks_and_rejects_stale_or_mixed_edits() {
+        let mut base = AniProject::default();
+        start(&mut base);
+        new_layer(&mut base, 7);
+        base.layers[0].annotations.insert(3, crate::frame_tags::Palette::default().motion_mark(true));
+        for n in (5..=499).step_by(2) {
+            base.layers[0].keyframes.entry(n).or_default().label = format!("Pose {n}");
+        }
+        base.layers[0].exposure_end = 500;
+        base.layers[1].exposure_end = 600;
+        base.total_frames = 600;
+        let mut next = base.clone();
+        crate::timeline_ops::apply_frame_edit(&mut next, 0, 1,
+            crate::timeline_ops::FrameAction::ExtendHold).unwrap();
+        let edit = Delta::between(&base, &next, 7, false).unwrap().unwrap();
+        assert!(edit.compact_hold());
+        let bytes = serde_json::to_vec(&edit).unwrap();
+        assert!(bytes.len() < 200);
+        let mut copy: Delta = serde_json::from_slice(&bytes).unwrap();
+        let mut peer = base.clone();
+        assert!(copy.apply(&mut peer, 5, true).is_err());
+        copy.duration = 42;
+        assert!(copy.apply(&mut peer, 7, false).is_err());
+        assert_eq!(peer, base);
+        peer.layers[0].locked = true;
+        assert!(edit.apply(&mut peer, 7, false).is_err());
+        peer.layers[0].locked = false;
+        assert_eq!(peer, base);
+        edit.apply(&mut peer, 7, false).unwrap();
+        assert_eq!(peer, next);
+        assert!(edit.apply(&mut peer, 7, false).is_err());
+        assert_eq!(peer, next);
+        assert!(peer.layers[0].annotations.contains_key(&4));
+        assert_eq!(peer.layers[1], base.layers[1]);
+        let legacy = Delta::between_legacy(&base, &next, 7, false).unwrap().unwrap();
+        assert!(serde_json::to_value(&legacy).unwrap().get("hold").is_none());
+        let mut peer = base.clone();
+        legacy.apply(&mut peer, 7, false).unwrap();
+        assert_eq!(peer, next);
+        next.layers[0].name.push('!');
+        let combined = Delta::between(&base, &next, 7, false).unwrap().unwrap();
+        assert!(!combined.compact_hold());
+        combined.apply(&mut base, 7, false).unwrap();
+        assert_eq!(base, next);
+    }
+
     #[test]
     fn layer_identity_waits_for_a_valid_room_member() {
         let mut doc = AniProject::default();

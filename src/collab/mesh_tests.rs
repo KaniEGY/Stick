@@ -543,3 +543,48 @@ fn sixteen_person_room_keeps_all_seats_and_rejects_overflow() -> Result<(),Strin
     host.end_session()?;
     Ok(())
 }
+
+#[test]
+fn exposure_updates_follow_the_connected_receivers_wire_format() -> Result<(), String> {
+    let _lock = TRANSPORT.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = Reset;
+    crate::internet::use_loopback(true);
+    let mut doc = AniProject::default();
+    owned_layers::start(&mut doc);
+    doc.total_frames = 5;
+    doc.layers[0].exposure_end = 5;
+    doc.layers[0].keyframes.entry(5).or_default().label = "Last".into();
+    let host = OnlineSession::host_internet(
+        "Studio".into(), "9876".into(), 3, OnlineMode::Drawing, doc.clone(), "Host".into(), 1,
+    )?;
+    host.set_baseline(&doc);
+    let guest = join(&wait_address(&host), "Artist", &doc)?;
+    let mut received = doc.clone();
+    for supported in [true, false, true] {
+        // Simulate an old receiver by changing only the negotiated capability.
+        let h = host.host.as_ref().unwrap();
+        h.peers.lock().unwrap().get_mut(&guest.member_id()).unwrap().2.compact_holds = supported;
+        crate::timeline_ops::apply_frame_edit(
+            &mut doc, 0, 1, crate::timeline_ops::FrameAction::ExtendHold,
+        )?;
+        host.sync_local_changes(&doc)?;
+        let OnlineEvent::Layers { user, delta } = wait(&guest,
+            |e| matches!(e, OnlineEvent::Layers { .. }))? else { unreachable!() };
+        assert_eq!(delta.compact_hold(), supported);
+        if supported {
+            // The baseline can accept this edit but the local view is stale.
+            // Neither copy may advance if the incoming operation is rejected.
+            let mut stale = received.clone();
+            stale.layers[0].exposure_end += 2;
+            let before = stale.clone();
+            assert!(guest.ingest_layers(&mut stale, user, &delta).is_err());
+            assert_eq!(stale, before);
+            assert_eq!(guest.restore_known().as_ref(), Some(&received));
+        }
+        guest.ingest_layers(&mut received, user, &delta)?;
+        assert_eq!(doc, received);
+        assert_eq!(*h.project.lock().unwrap(), doc);
+    }
+    host.end_session()?;
+    Ok(())
+}

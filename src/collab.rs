@@ -105,7 +105,7 @@ pub fn avatar_bytes(data:&str)->Option<Vec<u8>>{
     (bytes.len()==AVATAR_SIZE*AVATAR_SIZE*4).then_some(bytes)
 }
 
-struct Route { assist:bool, target:String, visitor:bool, alias:String, probe:Option<quality::Probe> }
+struct Route { compact_holds:bool, assist:bool, target:String, visitor:bool, alias:String, probe:Option<quality::Probe> }
 #[derive(Clone,Serialize,Deserialize,Debug,Default)]
 pub struct Transfer {
     #[serde(default,skip_serializing_if="Option::is_none")] join_key:Option<managed::JoinKey>,
@@ -176,7 +176,7 @@ enum Packet {
     // A local queue item only. The wire format is still HostHandoff.
     #[serde(skip)]
     PreparedHandoff(u32, Vec<u8>),
-    Hello { name: String, level: u32, protocol: u16, mode: OnlineMode, #[serde(default)] quality:bool, #[serde(default)] assist:bool },
+    Hello { name: String, level: u32, protocol: u16, mode: OnlineMode, #[serde(default)] quality:bool, #[serde(default)] assist:bool, #[serde(default)] compact_holds:bool },
     Neighbors(Vec<mesh::Node>,Option<Box<mesh::Backup>>),
     Permit(u64,Vec<[u8;32]>),
     Bundle(mesh::Bundle),
@@ -359,9 +359,7 @@ pub fn apply_strokes(project: &mut AniProject, layer: usize, frame: usize, strok
 pub(crate) fn public_project(mut project: AniProject) -> AniProject {
     for track in &mut project.audio_tracks { track.file_path.clear(); }
     for layer in &mut project.layers {
-        for frame in layer.keyframes.values_mut() {
-            for item in &mut frame.media_items { item.path.clear(); }
-        }
+        owned_layers::clear_media_paths(layer);
     }
     project
 }
@@ -498,6 +496,15 @@ impl HostShared {
             let deleted=self.deleted.lock().unwrap();
             if after.iter().any(|key|deleted.contains(key)){return Err("Layer removed by host".into());}
         }
+        // Membership and commits share edit_order. A legacy receiver must get
+        // a complete old-format edit even when the sender is already updated.
+        let delta = if delta.compact_hold() && self.peers.lock().map_err(|_| "Room unavailable")?
+            .iter().any(|(&id, (_, _, route))| id != user && !route.compact_holds) {
+            let current = self.project.lock().map_err(|_| "Room unavailable")?.clone();
+            let mut after = current.clone();
+            delta.apply(&mut after, user, reorder)?;
+            Delta::between_legacy(&current, &after, user, reorder)?.ok_or("Missing exposure edit")?
+        } else { delta };
         let layout=delta.layout.is_some();
         let message=Packet::Layers{user,delta};
         let (word,bytes)=packet_body(&message).map_err(|_|"Room edit exceeds packet limit")?;
@@ -627,8 +634,8 @@ fn host_peer(mut stream: TcpStream, host: Arc<HostShared>, remote:Option<String>
     // Public rooms can receive incomplete joins. Only small identity and
     // authentication messages are permitted before the guest is accepted.
     let deadline=Some(Instant::now()+Duration::from_secs(15));
-    let (name, level, protocol, mode, quality, assist) = match read_packet(&mut stream, &host.running,4096,deadline)? {
-        Packet::Hello { name, level, protocol, mode, quality, assist } => (name, level, protocol, mode, quality, assist),
+    let (name, level, protocol, mode, quality, assist, compact_holds) = match read_packet(&mut stream, &host.running,4096,deadline)? {
+        Packet::Hello { name, level, protocol, mode, quality, assist, compact_holds } => (name, level, protocol, mode, quality, assist, compact_holds),
         _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Handshake required")),
     };
     if protocol != PROTOCOL || name.trim().is_empty() || name.chars().count() > 40 || !crate::room_chat::valid(&name) {
@@ -739,7 +746,7 @@ fn host_peer(mut stream: TcpStream, host: Arc<HostShared>, remote:Option<String>
             .find(|color| *color != local_color && peers.values().all(|(_, member, _)| member.color != *color))
             .unwrap_or_else(|| member_color(id));
         let member=previous.unwrap_or(Participant{id,name,level:level.min(1000),color,can_draw,can_reorder:true,avatar:String::new()});
-        peers.insert(id,(out_tx,member,Route{assist,target,visitor,alias,probe:quality.then(quality::Probe::default)}));
+        peers.insert(id,(out_tx,member,Route{compact_holds,assist,target,visitor,alias,probe:quality.then(quality::Probe::default)}));
     }
     let _seat=PeerSeat(&host,id);
     host.announce_members();
@@ -993,6 +1000,7 @@ impl OnlineSession {
         let cursor_wake = CursorWake::default();
         let devices=Arc::new(voice::Devices::default());
         transfer.rules.enhanced=true;
+        transfer.rules.compact_holds=true;
         transfer.rules.in_room_admin=transfer.rules.managed && internet;
         if !internet && transfer.rules.managed {return Err("Managed rooms need an encrypted connection".into());}
         let initial_rules=transfer.rules.clone();
@@ -1163,7 +1171,7 @@ impl OnlineSession {
                 stream.set_nodelay(true).map_err(|e| e.to_string())?;
                 stream.set_read_timeout(Some(Duration::from_millis(300))).map_err(|e| e.to_string())?;
                 stream.set_write_timeout(Some(Duration::from_secs(3))).map_err(|e| e.to_string())?;
-                packet_write(&mut stream, &Packet::Hello { name: nickname, level: level.min(1000), protocol: PROTOCOL, mode, quality:true,assist:share.cap!=0 }).map_err(|e| e.to_string())?;
+                packet_write(&mut stream, &Packet::Hello { name: nickname, level: level.min(1000), protocol: PROTOCOL, mode, quality:true,assist:share.cap!=0,compact_holds:true }).map_err(|e| e.to_string())?;
                 let (nonce,alias,code) = match read_packet(&mut stream,&running_worker,4096,Some(Instant::now()+Duration::from_secs(20))).map_err(|e| e.to_string())? {
                     Packet::Challenge { nonce,code } if code.len()==8 && code.bytes().all(|c|c.is_ascii_digit()) => (nonce,control::room_alias(&code),code),
                     Packet::Rejected { reason } => return Err(reason),
@@ -1352,9 +1360,20 @@ impl OnlineSession {
         }
     }
     pub fn ingest_layers(&self,doc:&mut AniProject,user:u64,delta:&Delta)->Result<(),String>{
-        let mut baseline=self.baseline.lock().unwrap();
-        if let Some(known)=baseline.as_mut(){delta.apply(known,user,true)?;}
-        delta.apply(doc,user,true)
+        let mut baseline=self.baseline.lock().map_err(|_| "Project sync lock poisoned")?;
+        let Some(known) = baseline.as_mut() else { return delta.apply(doc, user, true); };
+        // Never advance the sync baseline if the visible copy rejects an edit.
+        // Equal copies can share the result, including the newly painted cel.
+        if *known == *doc {
+            delta.apply(doc, user, true)?;
+            *known = doc.clone();
+        } else {
+            let mut staged = known.clone();
+            delta.apply(&mut staged, user, true)?;
+            delta.apply(doc, user, true)?;
+            *known = staged;
+        }
+        Ok(())
     }
     pub fn align(&self,doc:&mut AniProject,keys:&[u64]){
         owned_layers::align(doc,keys);
@@ -1434,8 +1453,12 @@ impl OnlineSession {
         if known == project { return Ok(()); }
         if owned_layers::protected(known){
             let user=self.member_id();
-            if let Some(delta)=Delta::between(known,project,user,self.can_reorder())?{
-                let simple=delta.single_ink().map(|_|delta.clone());
+            let difference = if self.is_host || self.rules.compact_holds {
+                Delta::between(known,project,user,self.can_reorder())?
+            } else {
+                Delta::between_legacy(known,project,user,self.can_reorder())?
+            };
+            if let Some(delta)=difference{
                 if let Some(host)=&self.host{
                     let _gate=host.edit_order.lock().map_err(|_|"Room unavailable")?;
                     host.commit_layers(0,delta,true)?;
@@ -1443,16 +1466,6 @@ impl OnlineSession {
                     let (word,bytes)=packet_body(&Packet::Layers{user,delta}).map_err(|_|"Room edit exceeds packet limit")?;
                     tx.send(Packet::Encoded(word,Arc::from(bytes))).map_err(|_|"Room disconnected")?;
                 } else {return Err("Room disconnected".into());}
-                if let (Some(change),Some(previous))=(simple,baseline.as_mut()) {
-                    if change.apply(previous,user,true).is_ok() {
-                        previous.xp_credited_frames.clone_from(&project.xp_credited_frames);
-                        for (a,b) in previous.layers.iter_mut().zip(&project.layers) {
-                            a.xp_first_paint_rewarded=b.xp_first_paint_rewarded;
-                            a.visible=b.visible;
-                        }
-                        if previous==project {return Ok(());}
-                    }
-                }
             }
             *baseline=Some(project.clone());
             return Ok(());

@@ -91,6 +91,21 @@ impl StickApp {
     }
 }
 
+fn record_crash(dir: &std::path::Path, message: &str) {
+    // Best effort only. Never wait on a lock or panic from a panic hook.
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_write) = WRITING.try_lock() else { return };
+    let path = |n| if n == 0 {
+        dir.join("last-crash.txt")
+    } else {
+        dir.join(format!("last-crash-{n}.txt"))
+    };
+    for n in (1..=4).rev() {
+        let _ = std::fs::rename(path(n - 1), path(n));
+    }
+    let _ = std::fs::write(path(0), message);
+}
+
 pub(crate) fn install_diagnostics() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -101,9 +116,9 @@ pub(crate) fn install_diagnostics() {
                 let file = std::path::Path::new(loc.file())
                     .file_name()
                     .unwrap_or_default();
-                let _ = std::fs::write(
-                    dir.join("last-crash.txt"),
-                    format!(
+                record_crash(
+                    &dir,
+                    &format!(
                         "Stick {}\n{}:{}:{}\n{:?}\n",
                         crate::updater::embedded_build_version(),
                         file.to_string_lossy(),
@@ -116,4 +131,19 @@ pub(crate) fn install_diagnostics() {
         }
         previous(info);
     }));
+}
+
+#[test]
+fn crash_diagnostics_keep_the_most_recent_five_records() {
+    let root = std::env::temp_dir().join(format!("stick-crash-test-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    for n in 1..=8 {
+        record_crash(&root, &format!("Test {n}"));
+    }
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 5);
+    assert_eq!(std::fs::read_to_string(root.join("last-crash.txt")).unwrap(), "Test 8");
+    for n in 1..=4 {
+        assert_eq!(std::fs::read_to_string(root.join(format!("last-crash-{n}.txt"))).unwrap(), format!("Test {}", 8-n));
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }

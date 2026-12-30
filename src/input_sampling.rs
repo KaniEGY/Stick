@@ -21,20 +21,35 @@ fn push_distinct(out: &mut Vec<egui::Pos2>, p: egui::Pos2) {
     }
 }
 
-fn bounded_evenly(mut points: Vec<egui::Pos2>, limit: usize) -> Vec<egui::Pos2> {
-    let limit=limit.max(2);
-    if points.len()<=limit {
+// Pick one sample from each time bin. Preserve fast changes of direction
+// instead of cutting across the corner when an input frame is overloaded.
+fn bounded_samples(points: Vec<egui::Pos2>, limit: usize) -> Vec<egui::Pos2> {
+    let limit = limit.max(2);
+    if points.len() <= limit {
         return points;
     }
-    let last=points.len()-1;
-    let mut out=Vec::with_capacity(limit);
-    for i in 0..limit {
-        let index=i*last/(limit-1);
-        push_distinct(&mut out,points[index]);
+    let last = points.len() - 1;
+    let mut out = Vec::with_capacity(limit);
+    out.push(points[0]);
+    let bins = limit - 2;
+    for bin in 0..bins {
+        let start = 1 + bin * (last - 1) / bins;
+        let end = 1 + (bin + 1) * (last - 1) / bins;
+        let mut best = (start + end - 1) / 2;
+        let mut score = 0.0;
+        for i in start..end {
+            let a = points[i] - points[i - 1];
+            let b = points[i + 1] - points[i];
+            let turn = (a.length_sq() * b.length_sq()).sqrt() - a.dot(b);
+            if turn > score {
+                score = turn;
+                best = i;
+            }
+        }
+        push_distinct(&mut out, points[best]);
     }
-    if out.last().copied()!=points.last().copied() {
-        if out.len()==limit {out.pop();}
-        out.push(points.pop().unwrap());
+    if out.last() != Some(&points[last]) {
+        out.push(points[last]);
     }
     out
 }
@@ -48,7 +63,7 @@ pub struct PointerContact {
 
 impl PointerContact {
     fn finish(mut self, finished: bool, out: &mut Vec<Self>) {
-        self.samples = bounded_evenly(self.samples, MAX_POINTER_SAMPLES_PER_FRAME);
+        self.samples = bounded_samples(self.samples, MAX_POINTER_SAMPLES_PER_FRAME);
         self.finished = finished;
         out.push(self);
     }
@@ -95,7 +110,7 @@ pub fn primary_contacts(
                     active.finish(true, &mut out);
                 }
             }
-            egui::Event::PointerGone => {
+            egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
                 if let Some(active) = contact.take() {
                     active.finish(true, &mut out);
                 }
@@ -163,6 +178,31 @@ mod tests {
         assert!(samples.len()<=MAX_POINTER_SAMPLES_PER_FRAME);
         assert_eq!(samples.first().copied(),Some(p(0.,0.)));
         assert_eq!(samples.last().copied(),Some(p(500.,0.)));
+    }
+
+    #[test]
+    fn corners_survive_a_frame_with_too_many_tablet_events() {
+        for n in [101, 221, 501, 1001] {
+            let mid = n / 2;
+            let points = (0..n).map(|i| p(i.min(mid) as f32, (i - mid).max(0) as f32)).collect();
+            let sampled = bounded_samples(points, MAX_POINTER_SAMPLES_PER_FRAME);
+            assert_eq!(sampled.len(), MAX_POINTER_SAMPLES_PER_FRAME);
+            assert!(sampled.contains(&p(mid as f32, 0.)));
+            assert!(sampled.windows(2).all(|w| w[0].x <= w[1].x && w[0].y <= w[1].y));
+        }
+    }
+
+    #[test]
+    fn contact_loss_separates_a_new_press_from_a_late_release() {
+        for lost in [egui::Event::PointerGone, egui::Event::WindowFocused(false)] {
+            let contacts = primary_contacts(&[egui::Event::PointerMoved(p(1., 2.)), lost,
+                button(p(90., 90.), false), button(p(3., 4.), true)], true, true, None);
+            assert_eq!(contacts.len(), 2);
+            assert!(contacts[0].finished);
+            assert_eq!(contacts[0].samples, [p(1., 2.)]);
+            assert!(!contacts[1].finished);
+            assert_eq!(contacts[1].samples, [p(3., 4.)]);
+        }
     }
 
     #[test]

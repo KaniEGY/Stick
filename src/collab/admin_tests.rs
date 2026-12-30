@@ -362,6 +362,7 @@ fn failed_promotion_does_not_disconnect_other_artists() -> Result<(), String> {
             tx,
             member,
             Route {
+                compact_holds: false,
                 assist: false,
                 target,
                 visitor: false,

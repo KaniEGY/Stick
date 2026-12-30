@@ -530,7 +530,7 @@ pub struct Layer {
     #[serde(default)]
     pub effect: LayerEffectPreset,
     #[serde(default)]
-    pub keyframes: std::collections::BTreeMap<usize, FrameData>,
+    pub keyframes: crate::keyframes::Keyframes,
     /// Optional flat color behind this layer's artwork; None is transparent.
     #[serde(default)]
     pub background: Option<[u8; 4]>,
@@ -735,7 +735,7 @@ impl Default for AniProject {
                 xp_first_paint_rewarded: false,
                 opacity: 1.0,
                 effect: LayerEffectPreset::None,
-                keyframes,
+                keyframes: keyframes.into(),
             }],
             audio_tracks: Vec::new(),
             library_symbols: HashMap::new(),
@@ -1089,7 +1089,7 @@ pub fn import_adobe_animate_project(path: &Path) -> Result<AniProject, String> {
                 xp_first_paint_rewarded: false,
                 opacity: 1.0,
                 effect: LayerEffectPreset::None,
-                keyframes: kf_map,
+                keyframes: kf_map.into(),
             });
         }
     }

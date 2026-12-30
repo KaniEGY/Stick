@@ -133,13 +133,14 @@ mod tests {
             level: 1,
             protocol: 12,
             mode: OnlineMode::Drawing,
-            quality: true, assist:false,
+            quality: true, assist:false, compact_holds:true,
         };
         let mut json = serde_json::to_value(hello).unwrap();
         json["Hello"].as_object_mut().unwrap().remove("quality");
+        json["Hello"].as_object_mut().unwrap().remove("compact_holds");
         assert!(matches!(
             serde_json::from_value::<Packet>(json),
-            Ok(Packet::Hello { quality: false, .. })
+            Ok(Packet::Hello { quality: false, compact_holds: false, .. })
         ));
     }
 }
