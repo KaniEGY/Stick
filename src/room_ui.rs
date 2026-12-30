@@ -83,6 +83,7 @@ pub fn avatar(ui:&mut Ui,member:&Participant,textures:&std::collections::HashMap
     let [r,g,b]=member.color;
     let c=C::from_rgb(r,g,b);
     if let Some(tex)=textures.get(&member.id){
+        crate::menu_motion::pin(ui.ctx(),tex);
         ui.add(egui::Image::new((tex.id(),vec2(30.,30.))).rounding(15.));
     }else{
         let (r,_)=ui.allocate_exact_size(vec2(30.,30.),egui::Sense::hover());
@@ -102,10 +103,19 @@ impl RoomView {
             }
         }
         if let Some(tex)=self.covers.get(cover){
+            crate::menu_motion::pin(ui.ctx(),tex);
             ui.add(egui::Image::new((tex.id(),vec2(34.,34.))).rounding(7.));
         } else {
             let (r,_)=ui.allocate_exact_size(vec2(34.,34.),egui::Sense::hover());
             studio_ui::icon(ui.painter(),r.center(),23.,Icon::Online,SKY);
+        }
+    }
+    fn refresh_listings(&mut self) {
+        self.public = self.cache.rooms();
+        if !self.covers.is_empty() {
+            let active: std::collections::HashSet<_> =
+                self.public.iter().map(|r| r.cover.as_str()).collect();
+            self.covers.retain(|cover, _| active.contains(cover.as_str()));
         }
     }
     fn accept_search(&mut self,search:Option<crate::room_directory::Search>){
@@ -113,12 +123,12 @@ impl RoomView {
         if let Some(result)=search{
             self.partial=result.responding<result.total;
             self.cache.accept(result,std::time::Instant::now());
-            self.public=self.cache.rooms();
+            self.refresh_listings();
         }
         self.search=None;
     }
     fn expire_cache(&mut self,now:std::time::Instant){
-        if self.cache.expire(now){self.public=self.cache.rooms();}
+        if self.cache.expire(now){self.refresh_listings();}
     }
     fn take_invite(&mut self)->Option<String>{
         online_invite::parse_invite(&self.query).ok()?;
@@ -129,7 +139,6 @@ impl RoomView {
     fn scan(&mut self) {
         if self.search.is_some(){return;}
         let (tx,rx)=std::sync::mpsc::channel();
-        self.covers.clear();
         self.last_scan=Some(std::time::Instant::now());
         self.search=Some(rx);
         std::thread::spawn(move||{let _=tx.send(crate::room_directory::discover());});
@@ -669,7 +678,9 @@ mod tests{
         view.accept_search(None);
         view.expire_cache(now);
         assert!(view.directory_failed && view.public.len()==1);
-        view.expire_cache(now+std::time::Duration::from_secs(31));
+        view.expire_cache(now+std::time::Duration::from_secs(41));
+        assert_eq!(view.public.len(),1, "allow a renewal and its relay acknowledgement");
+        view.expire_cache(now+std::time::Duration::from_secs(65));
         assert!(view.public.is_empty());
         view.accept_search(Some(scan()));
         view.accept_search(Some(crate::room_directory::test_search(vec![],2,now)));

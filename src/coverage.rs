@@ -33,14 +33,15 @@ pub fn needed(s: &Stroke) -> bool {
 struct Tile {
     pixels: Vec<u8>,
     texture: Option<TextureHandle>,
-    dirty: bool,
+    // Union of changed pixels since the last *visible* paint. Bounds are exclusive.
+    dirty: Option<[usize; 4]>,
 }
 impl Default for Tile {
     fn default() -> Self {
         Self {
             pixels: vec![0; N * N],
             texture: None,
-            dirty: true,
+            dirty: Some([0, 0, N, N]),
         }
     }
 }
@@ -140,6 +141,7 @@ impl Coat {
                         .or_insert_with(|| t.pixels.clone());
                 }
                 let (left, top) = (i * SIDE, j * SIDE);
+                let mut changed = false;
                 for y in y0.max(top)..y1.min(top + SIDE) {
                     let start = ((y - top) * SIDE) as usize;
                     let row = &mut t.pixels[start..start + N];
@@ -151,9 +153,17 @@ impl Coat {
                         let a = coverage(pos2(x as f32 + 0.5, y as f32 + 0.5));
                         if a > *v {
                             *v = a;
-                            t.dirty = true;
+                            changed = true;
                         }
                     }
+                }
+                if changed {
+                    let x0 = (x0.max(left) - left) as usize;
+                    let y0 = (y0.max(top) - top) as usize;
+                    let x1 = (x1.min(left + SIDE) - left) as usize;
+                    let y1 = (y1.min(top + SIDE) - top) as usize;
+                    let [l, t0, r, b] = t.dirty.unwrap_or([N, N, 0, 0]);
+                    t.dirty = Some([l.min(x0), t0.min(y0), r.max(x1), b.max(y1)]);
                 }
             }
         }
@@ -220,7 +230,7 @@ impl Coat {
             for (key, saved) in std::mem::take(&mut self.scratch) {
                 if let Some(t) = self.tiles.get_mut(&key) {
                     t.pixels = saved;
-                    t.dirty = true;
+                    t.dirty = Some([0, 0, N, N]);
                 }
             }
             const BLOCK: usize = 96;
@@ -327,25 +337,21 @@ impl Coat {
             if !Rect::from_points(&coords).intersects(p.clip_rect()) {
                 continue;
             }
-            if tile.dirty {
-                let image = egui::ColorImage {
-                    size: [N, N],
-                    pixels: tile
-                        .pixels
-                        .iter()
-                        .map(|&a| Color32::from_white_alpha(a))
-                        .collect(),
-                };
+            if let Some([x0, y0, x1, y1]) = tile.dirty.take() {
+                let size = [x1 - x0, y1 - y0];
+                let mut pixels = Vec::with_capacity(size[0] * size[1]);
+                for row in tile.pixels[y0 * N..y1 * N].as_chunks::<N>().0 {
+                    pixels.extend(row[x0..x1].iter().map(|&a| Color32::from_white_alpha(a)));
+                }
+                let image = egui::ColorImage { size, pixels };
                 if let Some(t) = tile.texture.as_mut() {
-                    t.set(image, TextureOptions::LINEAR);
+                    t.set_partial([x0, y0], image, TextureOptions::LINEAR);
                 } else {
+                    debug_assert_eq!(size, [N, N]);
                     tile.texture = Some(p.ctx().load_texture(
-                        "Ink coverage",
-                        image,
-                        TextureOptions::LINEAR,
+                        "Ink coverage", image, TextureOptions::LINEAR,
                     ));
                 }
-                tile.dirty = false;
             }
             let mut mesh = egui::Mesh::with_texture(tile.texture.as_ref().unwrap().id());
             for (pos, uv) in
@@ -450,9 +456,11 @@ pub fn preview(
         .rposition(|e| e.zoom == zoom && crate::brushes::same_geometry(&e.source, s));
     let mut entry = if let Some(i) = hit {
         cache.take(i)
-    } else if let Some(i) = entries.iter().take(6).position(|e| {
-        live && e.live && e.painted != frame && e.zoom == zoom && appendable(&e.source, s)
-    }) {
+    // Committed strokes paint first. On a populated page the active coat
+    // is behind those entries by the time we reach the nib this pass.
+    } else if let Some(i) = live.then(|| entries.iter().position(|e| {
+        e.live && e.painted != frame && e.zoom == zoom && appendable(&e.source, s)
+    })).flatten() {
         let mut e = cache.take(i);
         let len = e.source.points.len();
         e.coat.work = 0;
@@ -577,6 +585,33 @@ mod tests {
         assert!(crowded.textures_delta.free.iter().all(|id| !ids.contains(id)));
         let after = ctx.run(Default::default(), |_| {});
         assert!(after.textures_delta.free.iter().any(|id| ids.contains(id)));
+    }
+
+    #[test]
+    fn dense_page_reuses_live_ink_even_behind_many_finished_strokes() {
+        let ctx=egui::Context::default();
+        crate::menu_motion::install(&ctx);
+        let mut live=pen();
+        live.points=(0..4000).map(|i| {
+            let angle=i as f32 * 0.014;
+            StrokePoint{x:460.+420.*angle.cos(),y:460.+420.*angle.sin(),pressure:0.8}
+        }).collect();
+        let paint = |s:&Stroke| ctx.run(Default::default(), |ctx|{
+            let p=ctx.layer_painter(egui::LayerId::background());
+            for i in 0..24 {
+                let mut old=pen();
+                old.points[0].x+=i as f32;
+                preview(&p,&old,1.,&|at|at,[20,30,50,88],false);
+            }
+            assert!(preview(&p,s,1.,&|at|at,[20,30,50,88],true));
+        });
+        let _=paint(&live);
+        let last=live.points.last().unwrap();
+        live.points.push(StrokePoint{x:last.x+2.,y:last.y+3.,pressure:1.0});
+        let out=paint(&live);
+        let pixels:usize=out.textures_delta.set.iter().map(|(_,v)|v.image.width()*v.image.height()).sum();
+        println!("One extra nib update uploaded {pixels} pixels");
+        assert!(pixels<1024,"reuploaded {pixels} pixels for a small nib movement");
     }
 
     #[test]

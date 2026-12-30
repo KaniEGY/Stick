@@ -106,6 +106,23 @@ fn push_with_budget(stack: &mut Vec<HistorySnapshot>, mut entry: HistorySnapshot
 mod tests {
     use super::*;
     #[test]
+    fn one_hundred_edits_roundtrip_with_the_other_track_intact() {
+        let mut app = crate::StickApp::new(&egui::Context::default());
+        app.config.sound_effects_enabled = false;
+        app.project.layers.push(app.project.layers[0].clone());
+        let initial = app.project.clone();
+        for i in 1..=100 {
+            app.save_undo_state();
+            app.project.layers[0].keyframes.entry(1).or_default().label=format!("test-{i}");
+        }
+        let edited=app.project.clone();
+        for _ in 0..100 { app.undo(); }
+        assert_eq!(app.project,initial);
+        for _ in 0..100 { app.redo(); }
+        assert_eq!(app.project,edited);
+        assert_eq!(app.project.layers[1],initial.layers[1]);
+    }
+    #[test]
     fn shared_frames_do_not_consume_the_artwork_budget_twice() {
         let mut app = crate::StickApp::new(&egui::Context::default());
         app.project.layers[0].keyframes.entry(2).or_default().label = "A".repeat(50_000);

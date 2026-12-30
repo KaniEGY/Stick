@@ -738,10 +738,10 @@ impl StickApp {
                         .button(format!("{}  {}", t("Export", "تصدير"), ext.to_uppercase()))
                         .clicked()
                     {
-                        if let Some(mut path) = rfd::FileDialog::new()
+                        if let Some(mut path) = crate::responsiveness::dialog(|| rfd::FileDialog::new()
                             .add_filter("Time-lapse", &[ext])
                             .set_file_name(format!("Stick-process.{ext}"))
-                            .save_file()
+                            .save_file())
                         {
                             if path.extension().is_none() {
                                 path.set_extension(ext);

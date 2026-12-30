@@ -44,7 +44,7 @@ impl StickApp {
                             let reserve=ui.painter().layout_no_wrap(open.clone(),egui::FontId::proportional(12.5),SKY).size().x+41.;
                             ui.add_space((ui.available_width()-reserve-ui.spacing().item_spacing.x).max(0.));
                             if control(ui,Icon::Open,&open,SKY,true,true).clicked() {
-                                if let Some(path)=rfd::FileDialog::new().add_filter("Stick",&["stick","ah2d"]).pick_file(){
+                                if let Some(path)=crate::responsiveness::dialog(|| rfd::FileDialog::new().add_filter("Stick",&["stick","ah2d"]).pick_file()){
                                     self.open_project_at_path(path);
                                 }
                             }

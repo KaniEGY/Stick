@@ -199,9 +199,9 @@ impl StickApp {
         if self.dialogue.busy() || self.view_only() {
             return;
         }
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = crate::responsiveness::dialog(|| rfd::FileDialog::new()
             .add_filter("Audio", &["mp3", "wav", "wave", "ogg", "flac"])
-            .pick_file()
+            .pick_file())
         else {
             return;
         };

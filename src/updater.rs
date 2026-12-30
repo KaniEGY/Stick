@@ -704,13 +704,28 @@ mod tests {
     fn packaged_release_stages_the_exact_built_executable() {
         let dist = Path::new("dist");
         let manifest = std::fs::read(dist.join("update-manifest.json")).unwrap();
-        let info = parse_latest_release(&serde_json::from_slice(&manifest).unwrap(), "0.0").unwrap().unwrap();
+        let data = serde_json::from_slice(&manifest).unwrap();
+        let info = parse_latest_release(&data, "6.4.0.645").unwrap().unwrap();
+        assert_eq!(parse_latest_release(&data, "4.1.1.432").unwrap().unwrap().sha256, info.sha256);
+        assert!(parse_latest_release(&data, &info.version).unwrap().is_none());
         assert_eq!(info.version, std::fs::read_to_string(dist.join("version.txt")).unwrap());
         assert_eq!(info.version, embedded_build_version());
         let dir = std::env::temp_dir().join(format!("Stick package test {}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let package = dir.join("package.download");
         let staged = dir.join("Stick_new.exe");
+        let original = dir.join("Stick.exe");
+        std::fs::write(&original, b"previous version").unwrap();
+        // A partial transfer or a corrupt ZIP must never replace a working app.
+        let mut bytes = std::fs::read(dist.join(RELEASE_ZIP_NAME)).unwrap();
+        std::fs::write(&package, &bytes[..bytes.len()/2]).unwrap();
+        assert!(verify_downloaded_package(&info, &package).is_err());
+        bytes[0] ^= 1;
+        std::fs::write(&package, &bytes).unwrap();
+        assert!(verify_downloaded_package(&info, &package).is_err());
+        assert!(!staged.exists());
+        assert_eq!(std::fs::read(&original).unwrap(), b"previous version");
+        drop(bytes);
         std::fs::copy(dist.join(RELEASE_ZIP_NAME), &package).unwrap();
         verify_downloaded_package(&info, &package).unwrap();
         stage_verified_package(&info, &package, &dir.join("extract.tmp"), &staged).unwrap();

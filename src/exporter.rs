@@ -308,12 +308,13 @@ fn render_layer_contents(
 
     // Text must be present in every export, not only in the editor preview.
     for item in &fd.text_items {
+        if progress.is_some_and(ExportProgress::cancelled){return;}
         if layer.effect == crate::project::LayerEffectPreset::None {
-            draw_export_text(layer_pixmap, item);
+            draw_export_text(layer_pixmap, item, progress);
         } else {
             let mut effected = item.clone();
             effected.color = layer.effect.apply_rgba(effected.color);
-            draw_export_text(layer_pixmap, &effected);
+            draw_export_text(layer_pixmap, &effected, progress);
         }
     }
 
@@ -384,7 +385,7 @@ fn export_text_font() -> Option<&'static fontdue::Font> {
     }).as_ref()
 }
 
-fn draw_export_text_unrotated(pixmap: &mut Pixmap, item: &crate::project::TextItem) {
+fn draw_export_text_unrotated(pixmap: &mut Pixmap, item: &crate::project::TextItem, progress: Option<&ExportProgress>) {
     let Some(font) = export_text_font() else { return; };
     if item.content.trim().is_empty() || !item.font_size.is_finite() { return; }
     use fontdue::layout::{CoordinateSystem, Layout, LayoutSettings, TextStyle};
@@ -398,6 +399,7 @@ fn draw_export_text_unrotated(pixmap: &mut Pixmap, item: &crate::project::TextIt
     let (width, height) = (pixmap.width() as i32, pixmap.height() as i32);
     let bytes = pixmap.data_mut();
     for glyph in layout.glyphs() {
+        if progress.is_some_and(ExportProgress::cancelled){return;}
         let (metrics, bitmap) = font.rasterize_config(glyph.key);
         for y in 0..metrics.height {
             let py = glyph.y.floor() as i32 + y as i32;
@@ -421,14 +423,15 @@ fn draw_export_text_unrotated(pixmap: &mut Pixmap, item: &crate::project::TextIt
     }
 }
 
-fn draw_export_text(pixmap: &mut Pixmap, item: &crate::project::TextItem) {
+fn draw_export_text(pixmap: &mut Pixmap, item: &crate::project::TextItem, progress: Option<&ExportProgress>) {
     let angle = if item.rotation_deg.is_finite() { item.rotation_deg } else { 0.0 };
     if angle.abs() < 0.001 {
-        draw_export_text_unrotated(pixmap, item);
+        draw_export_text_unrotated(pixmap, item, progress);
         return;
     }
     let Some(mut temp) = Pixmap::new(pixmap.width(), pixmap.height()) else { return };
-    draw_export_text_unrotated(&mut temp, item);
+    draw_export_text_unrotated(&mut temp, item, progress);
+    if progress.is_some_and(ExportProgress::cancelled){return;}
     let transform = Transform::from_translate(-item.x, -item.y)
         .post_rotate(angle)
         .post_translate(item.x, item.y);
@@ -571,7 +574,7 @@ pub(crate) fn draw_skia_stroke(pixmap: &mut Pixmap, s: &crate::project::Stroke, 
 
 // tiny-skia accepts premultiplied pixels; decoded PNG/media pixels are straight RGBA.
 fn copy_straight_rgba_to_pixmap(image: &RgbaImage, pixmap: &mut Pixmap) {
-    for (src, dst) in image.as_raw().chunks_exact(4).zip(pixmap.data_mut().chunks_exact_mut(4)) {
+    for (src, dst) in image.as_raw().as_chunks::<4>().0.iter().zip(pixmap.data_mut().as_chunks_mut::<4>().0) {
         let alpha = u16::from(src[3]);
         for c in 0..3 {
             dst[c] = ((u16::from(src[c]) * alpha + 127) / 255) as u8;
@@ -580,6 +583,26 @@ fn copy_straight_rgba_to_pixmap(image: &RgbaImage, pixmap: &mut Pixmap) {
     }
 }
 
+// Consume the renderer's allocation instead of keeping a second full 4K
+// buffer alive for each transparent image in the encoder queue. Convert
+// only after taking the bytes (Pixmap itself must remain premultiplied).
+fn into_straight(pixmap: Pixmap, progress: &ExportProgress) -> Result<RgbaImage,String> {
+    let (w,h)=(pixmap.width(),pixmap.height());
+    let mut bytes=pixmap.take();
+    for batch in bytes.chunks_mut(256*1024) {
+        progress.ensure_active()?;
+        for px in batch.as_chunks_mut::<4>().0 {
+            if px[3]==255 || px[3]==0 {continue;}
+            let alpha=f64::from(px[3])/255.;
+            for c in &mut px[..3] {
+                *c=(f64::from(*c)/alpha+0.5) as u8;
+            }
+        }
+    }
+    RgbaImage::from_raw(w,h,bytes).ok_or_else(||"Invalid frame buffer".into())
+}
+
+#[cfg(test)]
 fn pixmap_to_rgba_image(pixmap: &Pixmap) -> RgbaImage {
     let w = pixmap.width();
     let h = pixmap.height();
@@ -738,11 +761,11 @@ fn export_single_image_format(
     let pixmap=progress.render(project,frame_idx,format.is_transparent(),bg_rgba);
     progress.checkpoint(1)?;
     if matches!(format, ImageExportFormat::PngTransparent | ImageExportFormat::PngSolid) {
-        let straight=format.is_transparent().then(||pixmap_to_rgba_image(&pixmap));
-        let bytes=straight.as_ref().map(|img|img.as_raw().as_slice()).unwrap_or_else(||pixmap.data());
-        return write_png(out_path,pixmap.width(),pixmap.height(),bytes,progress);
+        let (w,h)=(pixmap.width(),pixmap.height());
+        let bytes=if format.is_transparent() {into_straight(pixmap,progress)?.into_raw()} else {pixmap.take()};
+        return write_png(out_path,w,h,&bytes,progress);
     }
-    let img_buf = pixmap_to_rgba_image(&pixmap);
+    let img_buf = into_straight(pixmap,progress)?;
     if format==ImageExportFormat::Webp{
         if let Some(bytes)=native_webp::encode(&img_buf,&progress.cancel){
             progress.checkpoint(1)?;
@@ -797,7 +820,7 @@ fn export_sprite_sheet(project: &AniProject, out_path: &Path, progress:&ExportPr
     for (start, count) in export_frame_runs(project) {
         progress.checkpoint(start-1)?;
         let pix=progress.render(project,start,project.background_transparent,project.background_color);
-        let frame = pixmap_to_rgba_image(&pix);
+        let frame = into_straight(pix,progress)?;
         for f in start..start+count {
             progress.checkpoint(f-1)?;
             image::imageops::replace(&mut sheet, &frame, (f as i64 - 1) * i64::from(fw), 0);
@@ -990,6 +1013,7 @@ fn encode_gif(project: &AniProject, out_path: &Path, bg_rgba: [u8; 4],
             let mut pix=source.frame(start)?;
             if progress.cancelled(){return Err("Export cancelled / تم إلغاء التصدير".into())}
             let mut frame=gif::Frame::from_rgba_speed(w,h,pix.data_mut(),10);
+            progress.ensure_active()?;
             frame.make_lzw_pre_encoded();
             Ok(frame)
         }).collect();
@@ -1125,11 +1149,10 @@ fn encode_video(project:&AniProject, output_path:&Path, format:VideoExportFormat
         let (tx,rx)=std::sync::mpsc::sync_channel::<(Pixmap,usize,usize)>(1);
         let writer=scope.spawn(move||->Result<(),String>{
             for (pixmap,start,repeats) in rx {
-                let straight=transparent.then(||pixmap_to_rgba_image(&pixmap));
-                let bytes=straight.as_ref().map(|img|img.as_raw().as_slice()).unwrap_or_else(||pixmap.data());
+                let bytes=if transparent {into_straight(pixmap,progress)?.into_raw()} else {pixmap.take()};
                 for index in start..start+repeats {
                     progress.checkpoint(index-1)?;
-                    stdin.write_all(bytes).map_err(|e|format!("FFmpeg frame write error: {e}"))?;
+                    stdin.write_all(&bytes).map_err(|e|format!("FFmpeg frame write error: {e}"))?;
                 }
             }
             Ok(())
@@ -1223,6 +1246,24 @@ pub fn extract_video_frames(video_path: &Path, fps: u32, max_frames: usize) -> R
 #[cfg(test)]
 mod layer_opacity_tests {
     use super::*;
+
+    #[test]
+    fn straight_export_reuses_storage_preserves_alpha_and_honors_cancel() {
+        let mut pixmap=Pixmap::new(256, 256).unwrap();
+        for (n,px) in pixmap.data_mut().chunks_exact_mut(4).enumerate() {
+            let a=(n/256) as u8;
+            let b=(n as u8).min(a);
+            px.copy_from_slice(&[b,a-b,a,a]);
+        }
+        let expected=pixmap_to_rgba_image(&pixmap);
+        let ptr=pixmap.data().as_ptr();
+        let progress=ExportProgress::default();
+        let frame=into_straight(pixmap,&progress).unwrap();
+        assert_eq!(frame.as_raw().as_ptr(),ptr);
+        assert_eq!(frame,expected);
+        progress.cancel.store(true,std::sync::atomic::Ordering::Release);
+        assert!(into_straight(Pixmap::new(1024,1024).unwrap(),&progress).is_err());
+    }
 
     #[test]
     fn gif_timing_preserves_a_second_at_fractional_tick_rates() {

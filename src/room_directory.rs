@@ -12,6 +12,10 @@ use tokio::time::{sleep, timeout};
 const KIND: Kind = Kind::ApplicationSpecificData;
 const TOPIC: &str = "stick-studio-rooms-v8";
 pub const TTL: u64 = 105;
+// Confirmed listings renew after 34s plus up to 7s relay confirmation.
+// A partial browser scan can miss that renewal. Hold until the next scan,
+// bounded by the signed expiry, and always apply withdrawals immediately.
+const PARTIAL_GRACE: Duration = Duration::from_secs(64);
 const RELAYS: [&str; 3] = [
     "wss://relay.damus.io",
     "wss://nos.lol",
@@ -124,7 +128,7 @@ impl Cache {
         self.0.retain(|_, r| {
             r.expires > now
                 && (r.room.is_none()
-                    || now.saturating_duration_since(r.seen) < Duration::from_secs(30))
+                    || now.saturating_duration_since(r.seen) < PARTIAL_GRACE)
         });
         self.0.len() != before
     }
@@ -474,9 +478,11 @@ mod tests {
         assert_eq!(cache.rooms().len(), 1);
         cache.accept(scan(vec![], 25), at(25));
         assert_eq!(cache.rooms().len(), 1);
-        cache.expire(at(32));
+        cache.accept(scan(vec![], 44), at(44));
+        assert_eq!(cache.rooms().len(), 1, "one missed renewal must not hide a listed room");
+        cache.expire(at(66));
         assert!(cache.rooms().is_empty());
-        cache.accept(scan(vec![second], 33), at(33));
+        cache.accept(scan(vec![second], 67), at(67));
         assert_eq!(cache.rooms().len(), 1);
         cache.accept(
             Search {
@@ -484,7 +490,7 @@ mod tests {
                 total: 3,
                 responding: 3,
             },
-            at(34),
+            at(68),
         );
         assert!(cache.rooms().is_empty());
     }

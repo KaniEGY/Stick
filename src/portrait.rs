@@ -154,6 +154,9 @@ impl StickApp {
             }
         };
         self.user_profile.avatar_path = selected.as_ref().map(|p| p.path.clone());
+        if let Some(old) = self.artist_avatar.take() {
+            crate::menu_motion::retire(ctx, old);
+        }
         self.artist_avatar = self.pictures.install(ctx, selected);
         self.user_profile.save();
         self.profile_sync_pending = true;

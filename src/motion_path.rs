@@ -341,6 +341,7 @@ impl Editor {
         };
         let shift = self.step(index) * scale;
         let uv = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
+        crate::menu_motion::pin(ui.ctx(), &self.preview);
         paint.image(self.preview.id(), stage.translate(shift), uv, Color::WHITE);
         if let Some((origin, _)) = self.path.samples.first() {
             let start = screen(*origin);
@@ -447,6 +448,7 @@ impl StickApp {
         if self.workspace_mode != WorkspaceMode::AnimationStudio
             || ctx.input(|i| i.key_pressed(egui::Key::Escape))
         {
+            crate::menu_motion::retire(ctx, edit.preview);
             return;
         }
         let mut open = true;
@@ -684,6 +686,38 @@ mod tests {
             frame(vec![click(b, false)]);
             assert!(app.path_editor.as_ref().unwrap().path.samples.len() >= 2);
             assert_eq!(app.project.layers[0].end_frame(), 1);
+        }
+    }
+
+    #[test]
+    fn repeated_generation_and_escape_never_commit_partial_frames() {
+        let ctx=egui::Context::default();
+        let (mut app,_)=example(&ctx);
+        let original=app.project.clone();
+        for i in 0..100 {
+            let mut editor=Editor::new(&app,&ctx).unwrap();
+            editor.frames=if i%4<2 {24} else {120};
+            editor.path.push(pos2(2.,2.));
+            editor.path.push(pos2(75.,23.));
+            assert!(!editor.apply(&mut app).unwrap());
+            let n=editor.frames;
+            if i%2==0 {
+                app.path_editor=Some(editor);
+                let input=egui::RawInput{events:vec![egui::Event::Key{
+                    key:egui::Key::Escape,physical_key:None,pressed:true,
+                    repeat:false,modifiers:Default::default(),
+                }],..Default::default()};
+                let _=ctx.run(input,|ctx| app.show_motion_path(ctx,AppLang::Arabic));
+                assert!(app.path_editor.is_none());
+                let _=ctx.run(Default::default(), |_| {});
+            } else {
+                while !editor.apply(&mut app).unwrap() {}
+                assert_eq!(app.project.layers[0].end_frame(),n);
+                assert_eq!(app.project.layers[1],original.layers[1]);
+                app.undo();
+            }
+            assert_eq!(app.project,original);
+            assert!(app.undo_stack.is_empty());
         }
     }
 

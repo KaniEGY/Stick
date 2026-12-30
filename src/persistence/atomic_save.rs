@@ -2,7 +2,7 @@ use crate::persistence::sniff::sniff_project_bytes;
 use crate::project::{AniProject, PROJECT_SCHEMA_VERSION};
 use serde::Serialize;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -76,6 +76,28 @@ pub fn serialize_and_compress_project(project: &AniProject) -> Result<Vec<u8>, S
 /// 4. ينشئ نسخة احتياطية .bak من الملف القديم إن وجد
 /// 5. يستبدل الملف الأصلي بأمان دون تدميره عند حدوث خطأ
 pub fn save_project_atomic(project: &AniProject, target_path: &Path) -> Result<(), String> {
+    commit_project(project, target_path, |stage, name| fs::rename(stage, name))
+}
+
+// Read back in chunks. In a large project a second complete compressed buffer
+// could push an otherwise valid save over the machine's memory limit.
+fn verify_stage(path: &Path, expected: &[u8]) -> std::io::Result<()> {
+    let mut file = File::open(path)?;
+    let mut scratch = vec![0; 64 * 1024];
+    for block in expected.chunks(scratch.len()) {
+        file.read_exact(&mut scratch[..block.len()])?;
+        if &scratch[..block.len()] != block {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"Incomplete project"));
+        }
+    }
+    if file.read(&mut scratch[..1])? != 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"Unexpected trailing data"));
+    }
+    Ok(())
+}
+
+fn commit_project(project: &AniProject, target_path: &Path,
+                  replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> Result<(), String> {
     let compressed = serialize_and_compress_project(project)?;
 
     let parent = target_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
@@ -111,14 +133,11 @@ pub fn save_project_atomic(project: &AniProject, target_path: &Path) -> Result<(
     }
 
     // قراءة الملف المؤقت من القرص للتحقق من عدم تلفه أثناء الكتابة
-    let written_bytes = fs::read(&tmp_path).map_err(|e| {
+    verify_stage(&tmp_path,&compressed).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
-        format!("فشل التحقق من الملف المؤقت بعد كتابته: {}", e)
+        format!("فشل التحقق من الملف المؤقت بعد كتابته: {e}")
     })?;
-    if written_bytes != compressed {
-        let _ = fs::remove_file(&tmp_path);
-        return Err("تم إلغاء الاستبدال: الملف المؤقت المكتوب على القرص غير مكتمل.".to_string());
-    }
+    drop(compressed);
 
     // إذا كان الملف الأصلي موجوداً، أنشئ نسخة احتياطية .bak قبل الاستبدال
     let mut bak_name = target_path.as_os_str().to_owned();
@@ -144,30 +163,11 @@ pub fn save_project_atomic(project: &AniProject, target_path: &Path) -> Result<(
         }
     }
 
-    // الاستبدال الآمن المتوافق مع Windows
-    if let Err(rename_err) = fs::rename(&tmp_path, target_path) {
-        if target_path.exists() {
-            let swap_old = parent.join(format!(".{}.{}.{}.old", file_stem, std::process::id(), nonce));
-            if fs::rename(target_path, &swap_old).is_ok() {
-                match fs::rename(&tmp_path, target_path) {
-                    Ok(_) => {
-                        let _ = fs::remove_file(&swap_old);
-                        return Ok(());
-                    }
-                    Err(e2) => {
-                        // استرجاع الملف الأصلي فوراً في حال فشل التبديل
-                        let restored = fs::rename(&swap_old, target_path);
-                        let _ = fs::remove_file(&tmp_path);
-                        return match restored {
-                            Ok(()) => Err(format!("فشل استبدال الملف الأصلي (تمت استعادة النسخة الأصلية): {e2}")),
-                            Err(restore_err) => Err(format!("فشل الاستبدال والاستعادة: {e2}; {restore_err}. النسخة الأصلية محفوظة في {} والاحتياطية في {}.", swap_old.display(), bak_path.display())),
-                        };
-                    }
-                }
-            }
-        }
+    // Never move the artist's original out of the way on a sharing violation.
+    // A second rename could fail or the process could exit between the two.
+    if let Err(err) = replace(&tmp_path, target_path) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!("تعذر حفظ الملف (ربما الملف مفتوح في برنامج آخر): {}", rename_err));
+        return Err(format!("تعذر حفظ الملف. النسخة السابقة لم تتغير. جرّب الحفظ باسم آخر. {err}"));
     }
 
     Ok(())
@@ -277,6 +277,47 @@ mod tests {
         let dir=std::env::temp_dir().join(format!("stick-{}-{}-{}",name,std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn interrupted_replace_never_removes_the_last_good_project() {
+        let dir = temp("interrupted");
+        let target = dir.join("رسم.stick");
+        let mut doc = AniProject::default();
+        save_project_atomic(&doc, &target).unwrap();
+        for n in 0..20 {
+            let before = fs::read(&target).unwrap();
+            doc.layers[0].name = format!("layer-{n}");
+            let err = commit_project(&doc,&target,|tmp,dest| {
+                assert!(tmp.is_file());
+                assert_eq!(fs::read(dest)?,before);
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            });
+            assert!(err.is_err());
+            assert_eq!(fs::read(&target).unwrap(),before);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(),2);
+            save_project_atomic(&doc,&target).unwrap();
+            assert_eq!(crate::persistence::open_project_safe(&target).unwrap().project,doc);
+            assert_eq!(fs::read(dir.join("رسم.stick.bak")).unwrap(),before);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stage_verification_detects_truncation_corruption_and_extra_bytes() {
+        let dir=temp("stage");
+        let path=dir.join("pending");
+        let data=vec![4; 131_073];
+        fs::write(&path,&data).unwrap();
+        verify_stage(&path,&data).unwrap();
+        assert!(verify_stage(&path,&data[..131072]).is_err());
+        fs::write(&path,&data[..131072]).unwrap();
+        assert!(verify_stage(&path,&data).is_err());
+        let mut other=data.clone();
+        other[65536]=7;
+        fs::write(&path,&other).unwrap();
+        assert!(verify_stage(&path,&data).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

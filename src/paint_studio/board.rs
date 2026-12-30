@@ -239,6 +239,7 @@ impl Board {
             } else {
                 Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.))
             };
+            crate::menu_motion::pin(ui.ctx(), &card.texture);
             paint.image(card.texture.id(), draw, uv, Color32::WHITE);
             if i + 1 == self.cards.len() {
                 paint.rect_stroke(draw.expand(2.), 2., egui::Stroke::new(1_f32, MINT));

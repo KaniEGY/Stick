@@ -39,6 +39,7 @@ impl StickApp {
         if !std::mem::take(&mut self.departure.requested) {
             return;
         }
+        crate::responsiveness::stage("leave");
         self.stop_playback();
         if self.current_stroke.is_some() {
             self.finish_freehand_stroke(None, ctx.input(|i| i.time));
@@ -109,7 +110,7 @@ fn record_crash(dir: &std::path::Path, message: &str) {
 pub(crate) fn install_diagnostics() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        // Keep only a source location. No project data, chat, paths or mic samples.
+        // Fixed UI labels and a source location only.
         if let (Some(root), Some(loc)) = (std::env::var_os("LOCALAPPDATA"), info.location()) {
             let dir = std::path::PathBuf::from(root).join("Stick");
             if std::fs::create_dir_all(&dir).is_ok() {
@@ -119,11 +120,12 @@ pub(crate) fn install_diagnostics() {
                 record_crash(
                     &dir,
                     &format!(
-                        "Stick {}\n{}:{}:{}\n{:?}\n",
+                        "Stick {}\n{}:{}:{}\n{}\n{:?}\n",
                         crate::updater::embedded_build_version(),
                         file.to_string_lossy(),
                         loc.line(),
                         loc.column(),
+                        crate::responsiveness::snapshot(),
                         std::time::SystemTime::now()
                     ),
                 );

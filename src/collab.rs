@@ -3,6 +3,7 @@
 pub(crate) mod control;
 mod voice;
 mod audit;
+mod mailbox;
 mod quality;
 mod admin_message;
 pub(crate) use admin_message::AdminMessage;
@@ -394,7 +395,7 @@ fn local_address() -> String {
         .unwrap_or_else(|| format!("127.0.0.1:{}", TCP_PORT))
 }
 
-type Members = HashMap<u64, (mpsc::Sender<Packet>, Participant, Route)>;
+type Members = HashMap<u64, (mailbox::Sender<Packet>, Participant, Route)>;
 struct HostShared {
     join_key: Option<managed::JoinKey>,
     reserve_until: Option<Instant>,
@@ -425,7 +426,7 @@ struct HostShared {
     deleted:Mutex<std::collections::HashSet<u64>>,
     rules:Mutex<control::Rules>,
     limit: usize,
-    events: mpsc::Sender<OnlineEvent>,
+    events: mailbox::Sender<OnlineEvent>,
     cursor_wake: CursorWake,
     peer_ids: AtomicU64,
     connections: std::sync::atomic::AtomicUsize,
@@ -591,45 +592,14 @@ impl HostShared {
     }
 }
 
-// Sample only the latest replaceable positions in each run, before encoding.
-// A clear, permission change, reliable edit, audio packet or handoff is a barrier.
-// Never wait to build a batch. A live connection with no backlog sends at once.
-fn live_key(packet:&Packet)->Option<(u64,bool)> {
-    match packet {
-        Packet::Pointer{position:Some(_)} =>Some((0,false)),
-        Packet::ParticipantPointer{id,position:Some(_)} =>Some((*id,false)),
-        Packet::Sketch(Some(_))=>Some((0,true)),
-        Packet::ArtistSketch{id,preview:Some(_)}=>Some((*id,true)),
-        _=>None,
-    }
-}
-fn compact_live_packets(batch:&mut Vec<Packet>){
-    if batch.len()<2 {return;}
-    let mut seen=std::collections::HashSet::new();
-    batch.reverse();
-    batch.retain(|pkt| match live_key(pkt) {
-        Some(key)=>seen.insert(key),
-        None=>{seen.clear();true}
-    });
-    batch.reverse();
-}
-fn writer_loop(mut stream: TcpStream, rx: mpsc::Receiver<Packet>, running: Arc<AtomicBool>) {
-    let mut batch=Vec::new();
+fn writer_loop(mut stream: TcpStream, rx: mailbox::Receiver<Packet>, running: Arc<AtomicBool>) {
     loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(packet) => {
-                let replaceable=live_key(&packet).is_some();
-                batch.push(packet);
-                if replaceable {
-                    batch.extend(rx.try_iter().take(63));
-                    compact_live_packets(&mut batch);
-                }
-                for packet in batch.drain(..) {
-                    if matches!(&packet,Packet::Voice{queued,..} if queued.elapsed()>Duration::from_millis(180)){continue;}
-                    let finish = matches!(packet,
-                        Packet::Goodbye | Packet::Kicked { .. } | Packet::HostHandoff { .. } | Packet::PreparedHandoff(..));
-                    if packet_write(&mut stream, &packet).is_err() || finish { return; }
-                }
+                if matches!(&packet,Packet::Voice{queued,..} if queued.elapsed()>Duration::from_millis(180)){continue;}
+                let finish = matches!(packet,
+                    Packet::Goodbye | Packet::Kicked { .. } | Packet::HostHandoff { .. } | Packet::PreparedHandoff(..));
+                if packet_write(&mut stream, &packet).is_err() || finish { return; }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if !running.load(Ordering::Relaxed) { break; }
@@ -733,7 +703,7 @@ fn host_peer(mut stream: TcpStream, host: Arc<HostShared>, remote:Option<String>
     }
     // Serialize admission and snapshot under the peer lock to enforce capacity.
     let id;
-    let (out_tx, out_rx) = mpsc::channel();
+    let (out_tx, out_rx) = mailbox::channel();
     {
         // Admission must share the edit ordering gate: Welcome cannot
         // contain an edit which is then redundantly replayed to the new peer.
@@ -796,7 +766,7 @@ fn host_peer(mut stream: TcpStream, host: Arc<HostShared>, remote:Option<String>
     let _seat=PeerSeat(&host,id);
     host.announce_members();
     if staff || visitor {host.publish_rules();}
-    let hello=out_rx.recv().map_err(|_|io::Error::other("No initial snapshot"))?;
+    let hello=out_rx.recv_timeout(Duration::ZERO).map_err(|_|io::Error::other("No initial snapshot"))?;
     if assist {
         mesh::send_welcome(&host,&mut stream,&hello)?;
     } else {
@@ -991,8 +961,8 @@ pub struct OnlineSession {
     pub room_code: String,
     /// Kept only in memory for a planned handoff/reconnection.
     pub password: String,
-    event_rx: mpsc::Receiver<OnlineEvent>,
-    outgoing: Option<mpsc::Sender<Packet>>,
+    event_rx: mailbox::Receiver<OnlineEvent>,
+    outgoing: Option<mailbox::Sender<Packet>>,
     host: Option<Arc<HostShared>>,
     /// Local optimistic baseline; new edits are relative to this document.
     baseline: Mutex<Option<AniProject>>,
@@ -1039,7 +1009,7 @@ impl OnlineSession {
             return Err("Use an empty password or 4–128 characters".into());
         }
         if !(2..=MAX_MEMBERS).contains(&limit) { return Err("Room capacity must be 2–16".into()); }
-        let (event_tx, event_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mailbox::channel();
         let running = Arc::new(AtomicBool::new(true));
         let room_code = retained_code.filter(|code|
             code.len() == 8 && code.bytes().all(|c| c.is_ascii_digit()))
@@ -1145,8 +1115,8 @@ impl OnlineSession {
         } else if address.contains(':') { address } else { format!("{}:{}", address, TCP_PORT) };
         // Resolve DNS inside the connection worker, never block egui's event loop.
         let guest_password = password.clone();
-        let (event_tx, event_rx) = mpsc::channel();
-        let (out_tx, out_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mailbox::channel();
+        let (out_tx, out_rx) = mailbox::channel();
         let running = Arc::new(AtomicBool::new(true));
         let running_worker = running.clone();
         let cursor_wake = CursorWake::default();
@@ -1453,9 +1423,7 @@ impl OnlineSession {
 
     pub fn events(&self) -> Vec<OnlineEvent> {
         if let Some(host)=&self.host {host.release_expired_seats(Instant::now());}
-        let mut batch:Vec<_>=self.event_rx.try_iter().collect();
-        compact_live_events(&mut batch);
-        batch
+        self.event_rx.drain()
     }
 
     pub fn wake_on_cursor(&self, setup: impl FnOnce() -> Box<dyn Fn() + Send + Sync>) {
@@ -2675,34 +2643,27 @@ mod succession {
     #[test]
     fn relay_smoke_on_ci(){
         if std::env::var_os("GITHUB_ACTIONS").is_none() && std::env::var_os("STICK_TEST_RELAY").is_none() {return;}
-        // Relay reachability is environment-dependent. Report it separately
-        // from the required loopback test above. Only synthetic data is sent.
+        // Don't turn an unreachable external service into a green release.
+        // Retry once with fresh endpoints, using synthetic data only.
         let _lock=TRANSPORT.lock().unwrap_or_else(|e|e.into_inner());
-        let outcome=exercise(false);
-        let _=writeln!(std::io::stdout(),"Stick external relay exercise: {outcome:?}");
+        if let Err(first)=exercise(false) {
+            eprintln!("First external relay check failed: {first}");
+            thread::sleep(Duration::from_secs(3));
+            exercise(false).expect("External relay unavailable on both attempts");
+        }
+        let _=writeln!(std::io::stdout(),"Stick external relay exercise: Ok(())");
     }
 }
 
-// Collapse obsolete cursor/sketch samples only within contiguous runs.
-// Preserve every reliable edit and all roster, permission and clear boundaries.
-fn compact_live_events(events:&mut Vec<OnlineEvent>){
-    if events.len()<2{return;}
-    let mut latest=std::collections::HashSet::new();
-    events.reverse();
-    events.retain(|event|match event{
-        OnlineEvent::Sketch{id,preview:Some(_)}=>latest.insert((*id,true)),
-        OnlineEvent::Cursor{id,position:Some(_),..}=>latest.insert((*id,false)),
-        _=>{latest.clear();true}
-    });
-    events.reverse();
-}
 #[test]
 fn outbound_backlog_replaces_positions_without_crossing_a_reliable_message() {
     let cursor=|id,x|Packet::ParticipantPointer{id,position:Some(CursorPosition{x,y:1.,frame:2})};
     let mut packets=(0..500).map(|k|cursor(1,k as f32)).collect::<Vec<_>>();
     packets.extend([cursor(2,5.),cursor(1,500.),Packet::ParticipantPointer{id:1,position:None},
         cursor(1,6.),Packet::Order(vec![3]),cursor(1,7.),cursor(1,8.),Packet::Goodbye]);
-    compact_live_packets(&mut packets);
+    let (tx,rx)=mailbox::channel();
+    for msg in packets {tx.send(msg).unwrap();}
+    let packets=rx.drain();
     assert!(matches!(packets.as_slice(),[
         Packet::ParticipantPointer{id:2,..},Packet::ParticipantPointer{id:1,position:Some(CursorPosition{x:500.,..})},
         Packet::ParticipantPointer{position:None,..}, Packet::ParticipantPointer{position:Some(CursorPosition{x:6.,..}),..},
@@ -2713,8 +2674,10 @@ fn preview_backlog_respects_control_and_clear_boundaries(){
     let s=crate::build_geometric_stroke(crate::GeometricShapeKind::StraightLine,egui::pos2(0.,0.),egui::pos2(9.,8.),[4,5,6,255],4.);
     let preview=crate::live_ink::Sender::default().next(0,0,1,Some(&s),Instant::now()).unwrap();
     let ink=|id|OnlineEvent::Sketch{id,preview:preview.clone()};
-    let mut v=vec![ink(1),ink(1),ink(2),ink(1),OnlineEvent::Members(2),ink(1),ink(1),OnlineEvent::Sketch{id:1,preview:None},ink(1)];
-    compact_live_events(&mut v);
+    let v=vec![ink(1),ink(1),ink(2),ink(1),OnlineEvent::Members(2),ink(1),ink(1),OnlineEvent::Sketch{id:1,preview:None},ink(1)];
+    let (tx,rx)=mailbox::channel();
+    for msg in v {tx.send(msg).unwrap();}
+    let v=rx.drain();
     assert!(matches!(v.as_slice(),[OnlineEvent::Sketch{id:2,..},OnlineEvent::Sketch{id:1,..},OnlineEvent::Members(2),
         OnlineEvent::Sketch{id:1,..},OnlineEvent::Sketch{id:1,preview:None},OnlineEvent::Sketch{id:1,..}]));
 }

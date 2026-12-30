@@ -18,6 +18,7 @@ impl StickApp {
             .artist_avatar
             .clone()
             .unwrap_or_else(|| launcher_app_icon_texture(ui.ctx()));
+        crate::menu_motion::pin(ui.ctx(), &photo);
         ui.horizontal_wrapped(|ui| {
             ui.add(egui::Image::new((photo.id(), vec2(68., 68.))).rounding(16.));
             ui.vertical(|ui| {

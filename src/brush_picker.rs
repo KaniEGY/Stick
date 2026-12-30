@@ -890,10 +890,10 @@ impl StickApp {
         }
 
         if add_brush_requested {
-            if let Some(paths) = rfd::FileDialog::new()
+            if let Some(paths) = crate::responsiveness::dialog(|| rfd::FileDialog::new()
                 .add_filter("Brush files", custom_brush::accepted_extensions())
                 .add_filter("All files", &["*"])
-                .pick_files()
+                .pick_files())
             {
                 let mut imported = Vec::new();
                 let mut failures = Vec::new();
@@ -942,7 +942,7 @@ impl StickApp {
                         tr(lang, "Brush import failed", "فشل استيراد الفرشة").to_owned()
                     });
                     if let Some(required) = custom_brush::required_krita_resource(path) {
-                        let selected = rfd::FileDialog::new()
+                        let selected = crate::responsiveness::dialog(|| rfd::FileDialog::new()
                             .set_title(tr(
                                 lang,
                                 "Choose the required Krita brush tip",
@@ -957,7 +957,7 @@ impl StickApp {
                                 ],
                             )
                             .add_filter("All files", &["*"])
-                            .pick_file();
+                            .pick_file());
                         if let Some(resource) = selected {
                             match custom_brush::import_file_with_resource(path, &resource) {
                                 Ok(drafts) if !drafts.is_empty() => {

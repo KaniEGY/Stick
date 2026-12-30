@@ -406,7 +406,7 @@ fn send_control(conn: &Connection, msg: Wire) {
 }
 #[derive(Clone)]
 pub(crate) struct Channels {
-    pub(super) events: mpsc::Sender<OnlineEvent>,
+    pub(super) events: mailbox::Sender<OnlineEvent>,
     pub(super) speaker: voice::Speaker,
     pub(super) wake: CursorWake,
 }
@@ -581,7 +581,7 @@ impl Mesh {
         running: &AtomicBool,
         title: String,
         room_code: String,
-        events: &mpsc::Sender<OnlineEvent>,
+        events: &mailbox::Sender<OnlineEvent>,
     ) -> Option<OnlineEvent> {
         let (backup, id, address, n) = {
             let m = self.state.lock().ok()?;

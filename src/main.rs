@@ -9,6 +9,7 @@ mod layer_timing_tests;
 mod frame_tags;
 mod editing;
 mod menu_motion;
+mod responsiveness;
 
 mod brushes;
 mod brush_engine;
@@ -3032,7 +3033,7 @@ impl StickApp {
                             changed|=ui.add(egui::Slider::new(&mut option.volume,0.0..=1.0).show_value(false)).changed();
                             if ui.small_button(tr(lang,"Preview","تجربة")).clicked() {queue_sfx(event,option.clone());}
                             if ui.small_button(tr(lang,"Choose audio","اختار صوت")).clicked() {
-                                if let Some(path)=rfd::FileDialog::new().add_filter("Audio",&["wav","mp3","ogg","flac"]).pick_file() {
+                                if let Some(path)=crate::responsiveness::dialog(|| rfd::FileDialog::new().add_filter("Audio",&["wav","mp3","ogg","flac"]).pick_file()) {
                                     option.file=Some(path.to_string_lossy().into_owned()); changed=true;
                                 }
                             }
@@ -5045,6 +5046,7 @@ impl StickApp {
     }
 
     fn trigger_save(&mut self) -> bool {
+        responsiveness::stage("save");
         if let Some(existing_path) = self.current_project_path.clone() {
             self.project.total_frames = self.timeline_length;
             match persistence::save_project_safe(&self.project, &existing_path) {
@@ -5069,14 +5071,15 @@ impl StickApp {
 
     fn trigger_save_as(&mut self) -> bool {
         self.project.total_frames = self.timeline_length;
-        if let Some(mut path) = rfd::FileDialog::new()
+        if let Some(mut path) = crate::responsiveness::dialog(|| rfd::FileDialog::new()
             .add_filter("Stick Project", &["stick", "ah2d"])
             .set_file_name("project.stick")
-            .save_file()
+            .save_file())
         {
             if path.extension().is_none() {
                 path.set_extension("stick");
             }
+            responsiveness::stage("save");
             match persistence::save_project_safe(&self.project, &path) {
                 Ok(_) => {
                     self.remember_recent_project(&path);
@@ -5117,8 +5120,8 @@ impl StickApp {
     }
 
     fn trigger_open_project(&mut self) {
-        if let Some(p) = rfd::FileDialog::new()
-            .add_filter("Stick", &["stick", "ah2d"]).pick_file() {
+        if let Some(p) = crate::responsiveness::dialog(|| rfd::FileDialog::new()
+            .add_filter("Stick", &["stick", "ah2d"]).pick_file()) {
             self.open_project_at_path(p);
         }
     }
@@ -5231,7 +5234,7 @@ impl StickApp {
     }
 
     fn import_image_dialog(&mut self,ctx:&egui::Context) {
-        if let Some(path) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"]).pick_file() {
+        if let Some(path) = crate::responsiveness::dialog(|| rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"]).pick_file()) {
             if !self.allow_new_layer(){return;}
             let img_name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
             let mut kf = std::collections::BTreeMap::new();
@@ -5262,7 +5265,7 @@ impl StickApp {
             self.status_message=tr(self.config.lang,"Select an unlocked drawing layer first.","اختار طبقة رسم مفتوحة الأول.");
             return;
         }
-        if let Some(path) = rfd::FileDialog::new().add_filter("SVG", &["svg"]).pick_file() {
+        if let Some(path) = crate::responsiveness::dialog(|| rfd::FileDialog::new().add_filter("SVG", &["svg"]).pick_file()) {
             if let Ok(strokes) = project::parse_svg_to_strokes(&path) {
                 self.save_undo_state();
                 self.ensure_editable_keyframe();
@@ -5276,7 +5279,7 @@ impl StickApp {
     }
 
     fn import_animate_dialog(&mut self) {
-        if let Some(path) = rfd::FileDialog::new().add_filter("Adobe Animate", &["xfl", "fla"]).pick_file() {
+        if let Some(path) = crate::responsiveness::dialog(|| rfd::FileDialog::new().add_filter("Adobe Animate", &["xfl", "fla"]).pick_file()) {
             if let Ok(proj) = project::import_adobe_animate_project(&path).and_then(|p| {
                 persistence::validate_project_bounds(&p)?;
                 Ok(p)
@@ -5291,7 +5294,7 @@ impl StickApp {
     }
 
     fn import_video_dialog(&mut self) {
-        if let Some(path) = rfd::FileDialog::new().add_filter("Videos", &["mp4", "mov", "avi", "mkv", "webm"]).pick_file() {
+        if let Some(path) = crate::responsiveness::dialog(|| rfd::FileDialog::new().add_filter("Videos", &["mp4", "mov", "avi", "mkv", "webm"]).pick_file()) {
             if !self.allow_new_layer(){return;}
             let available = timeline_ops::MAX_TIMELINE_FRAMES.saturating_sub(self.current_frame).saturating_add(1);
             let frames = match exporter::extract_video_frames(&path, self.project.fps, available) {
@@ -6445,10 +6448,12 @@ impl eframe::App for StickApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let _pass = responsiveness::begin(self.online_session.is_some(),self.current_stroke.is_some());
         let lang = self.config.lang;
         raster_patch::retain_recent(ctx);
         texture_brush::gpu::begin(_frame.wgpu_render_state(),self.config.gpu_brushes);
         if self.workspace_mode!=WorkspaceMode::InstallerSetup { self.startup_check(ctx); }
+        responsiveness::stage("room");
         self.poll_online_events(ctx);
         self.poll_dialogue(ctx,lang);
         self.poll_departure(ctx);
@@ -6457,6 +6462,7 @@ impl eframe::App for StickApp {
         }
         self.poll_cloud_job(ctx);
         self.discord_link.poll(ctx,&mut self.user_profile);
+        responsiveness::stage("profile");
         self.poll_pictures(ctx);
         let now_time = ctx.input(|i| i.time);
         self.maybe_sync_artist_profile(now_time);
@@ -6471,7 +6477,9 @@ impl eframe::App for StickApp {
             self.show_shortcuts_dialog = !self.show_shortcuts_dialog;
         }
 
+        responsiveness::stage("recovery");
         self.periodic_recovery(ctx,now_time);
+        responsiveness::stage("window");
         self.export_indicator(ctx,lang);
         if self.workspace_mode!=WorkspaceMode::InstallerSetup {
             self.handle_close(ctx,lang);
@@ -6491,7 +6499,7 @@ impl eframe::App for StickApp {
                         ui.add_space((ui.available_width() - 460.0).max(10.0) * 0.5);
                         ui.add(egui::TextEdit::singleline(&mut self.install_target_dir).desired_width(350.0));
                         if ui.button(fix_ar("استعراض...")).clicked() {
-                            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                            if let Some(folder) = crate::responsiveness::dialog(|| rfd::FileDialog::new().pick_folder()) {
                                 self.install_target_dir = folder.join("StickStudio").to_string_lossy().to_string();
                             }
                         }
@@ -6599,8 +6607,10 @@ impl eframe::App for StickApp {
 
         if std::mem::take(&mut self.room_tools.activate) {self.extras.vip_open=true;}
         if self.extras.vip_open {self.vip_dialog(ctx,lang);}
+        responsiveness::stage("references");
         let window_bounds = menu_motion::window_bounds(ctx);
         self.paint.show(ctx,lang,&mut self.brush_color,&mut self.config.paint);
+        responsiveness::stage("studio");
         static CORES:std::sync::OnceLock<usize>=std::sync::OnceLock::new();
         let cores=*CORES.get_or_init(||std::thread::available_parallelism().map_or(4,usize::from));
         self.paint.compact=self.config.paint.preview.light((self.project.width,self.project.height),cores);
@@ -6987,7 +6997,7 @@ impl eframe::App for StickApp {
                             for format in [VideoExportFormat::GifInstant,VideoExportFormat::Mp4] {
                                 let ext=format.ext();
                                 if ui.button(ext.to_uppercase()).clicked(){
-                                    if let Some(mut p)=rfd::FileDialog::new().add_filter("Motion",&[ext]).set_file_name(format!("Stick-motion.{ext}")).save_file(){
+                                    if let Some(mut p)=crate::responsiveness::dialog(|| rfd::FileDialog::new().add_filter("Motion",&[ext]).set_file_name(format!("Stick-motion.{ext}")).save_file()){
                                         if p.extension().is_none() { p.set_extension(ext); }
                                         self.start_export(p,ctx.clone(),exporter::Job::Motion(format,self.current_frame,self.motion_seconds));
                                     }
@@ -7016,7 +7026,7 @@ impl eframe::App for StickApp {
                             ui.horizontal(|ui| {
                                 if ui.button(tr(lang, "🚀 Export Now...", "🚀 تصدير الآن...")).clicked() {
                                     let ext = self.selected_export_format.ext();
-                                    if let Some(mut p) = rfd::FileDialog::new().add_filter("Anim", &[ext]).set_file_name(format!("Stick.{}", ext)).save_file() {
+                                    if let Some(mut p) = crate::responsiveness::dialog(|| rfd::FileDialog::new().add_filter("Anim", &[ext]).set_file_name(format!("Stick.{}", ext)).save_file()) {
                                         if p.extension().is_none() { p.set_extension(ext); }
                                         self.start_export(p,ctx.clone(),exporter::Job::Video(self.selected_export_format));
                                     }
@@ -7030,7 +7040,7 @@ impl eframe::App for StickApp {
                             ui.horizontal(|ui| {
                                 if ui.button(tr(lang, "💾 Save Image...", "💾 حفظ كصورة...")).clicked() {
                                     let ext = self.selected_image_format.ext();
-                                    if let Some(mut p) = rfd::FileDialog::new().add_filter("Img", &[ext]).set_file_name(format!("Stick.{}", ext)).save_file() {
+                                    if let Some(mut p) = crate::responsiveness::dialog(|| rfd::FileDialog::new().add_filter("Img", &[ext]).set_file_name(format!("Stick.{}", ext)).save_file()) {
                                         if p.extension().is_none() { p.set_extension(ext); }
                                     self.start_export(p,ctx.clone(),exporter::Job::Image(self.selected_image_format,self.current_frame));
                                     }
@@ -7039,7 +7049,7 @@ impl eframe::App for StickApp {
                             });
                         } else if self.export_studio_tab == 2 {
                             if ui.button(tr(lang, "🎮 Export Sprite Sheet...", "🎮 تصدير Sprite Sheet...")).clicked() {
-                                if let Some(mut p) = rfd::FileDialog::new().add_filter("PNG", &["png"]).set_file_name("SpriteSheet.png").save_file() {
+                                if let Some(mut p) = crate::responsiveness::dialog(|| rfd::FileDialog::new().add_filter("PNG", &["png"]).set_file_name("SpriteSheet.png").save_file()) {
                                     if p.extension().is_none() { p.set_extension("png"); }
                                     self.start_export(p,ctx.clone(),exporter::Job::Sheet);
                                 }
@@ -7049,7 +7059,7 @@ impl eframe::App for StickApp {
                             ui.small(tr(lang, "Basic first-frame vector export only; animation, media and full brush appearance are not supported.",
                                 "تصدير فيكتور مبسط للفريم الأول فقط؛ الحركة والوسائط ومظهر الفرش الكامل غير مدعومين."));
                             if ui.button(tr(lang, "🌐 Export Lottie JSON...", "🌐 تصدير Lottie JSON...")).clicked() {
-                                if let Some(mut p) = rfd::FileDialog::new().add_filter("JSON", &["json"]).set_file_name("Lottie.json").save_file() {
+                                if let Some(mut p) = crate::responsiveness::dialog(|| rfd::FileDialog::new().add_filter("JSON", &["json"]).set_file_name("Lottie.json").save_file()) {
                                     if p.extension().is_none() { p.set_extension("json"); }
                                     self.start_export(p,ctx.clone(),exporter::Job::Lottie);
                                 }
@@ -7652,9 +7662,9 @@ impl eframe::App for StickApp {
                         ui.separator();
                         ui.horizontal_wrapped(|ui| {
                             if ui.button(tr(lang, "Export settings...", "تصدير الإعدادات...")).clicked() {
-                                if let Some(mut path) = rfd::FileDialog::new()
+                                if let Some(mut path) = crate::responsiveness::dialog(|| rfd::FileDialog::new()
                                     .add_filter("Stick Settings", &["sticksettings", "json"])
-                                    .set_file_name("Stick_Settings.sticksettings").save_file() {
+                                    .set_file_name("Stick_Settings.sticksettings").save_file()) {
                                     if path.extension().is_none() { path.set_extension("sticksettings"); }
                                     self.settings_profile_message = match self.config.portable_json()
                                         .and_then(|json| std::fs::write(&path, json)
@@ -7665,8 +7675,8 @@ impl eframe::App for StickApp {
                                 }
                             }
                             if ui.button(tr(lang, "Import settings...", "استيراد الإعدادات...")).clicked() {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("Stick Settings", &["sticksettings", "json"]).pick_file() {
+                                if let Some(path) = crate::responsiveness::dialog(|| rfd::FileDialog::new()
+                                    .add_filter("Stick Settings", &["sticksettings", "json"]).pick_file()) {
                                     self.settings_profile_message = match std::fs::read_to_string(&path)
                                         .map_err(|e| e.to_string())
                                         .and_then(|data| AppConfig::import_portable_json(&data, &self.config)) {
@@ -10467,7 +10477,9 @@ impl eframe::App for StickApp {
             self.open_mark_editor();
         }
         self.show_mark_editor(ctx, lang);
+        responsiveness::stage("motion");
         self.show_motion_path(ctx, lang);
+        responsiveness::stage("canvas");
         self.paint.show_feedback(ctx);
         self.preload_frame_textures(ctx);
 
@@ -12349,9 +12361,9 @@ impl eframe::App for StickApp {
                 });
 
             if choose_icon {
-                if let Some(path)=rfd::FileDialog::new()
+                if let Some(path)=crate::responsiveness::dialog(|| rfd::FileDialog::new()
                     .add_filter("Image",&["png","jpg","jpeg","webp","bmp"])
-                    .pick_file()
+                    .pick_file())
                 {
                     self.pending_brush_icon_path=Some(path);
                 }
@@ -12462,6 +12474,7 @@ impl eframe::App for StickApp {
 
 fn main() -> eframe::Result<()> {
     room_lifecycle::install_diagnostics();
+    responsiveness::install();
     // Stick already renders egui through WGPU. Prefer the high-performance
     // adapter (normally the discrete GPU) unless the user explicitly set a
     // WGPU_POWER_PREF override before launching.

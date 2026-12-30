@@ -351,7 +351,7 @@ fn failed_promotion_does_not_disconnect_other_artists() -> Result<(), String> {
     let guest = join(&target, "Artist", &doc)?;
     let h = host.host.as_ref().unwrap();
     // Model the connection closing just after the election and before send.
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mailbox::channel();
     drop(rx);
     let mut member = h.local.clone();
     member.id = 7;
