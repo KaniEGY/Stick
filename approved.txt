@@ -4,3 +4,4 @@ Stick moderation devices v1
 # Staff entries use # team-v2 rows. Never paste activation codes, passwords or tokens.
 # لإضافة أو سحب صلاحية استخدم قائمة فريق الإدارة عند المالك. ما تكتبش أكواد التفعيل هنا.
 c921ca8bf77502b21df7ad352294fd78fca5ab8cfc1282f6aef42f3e31d5dc74
+# team-v2 {"badge":{"rank":"Admin","name":"النيزك","serial":"5a531e35fb472a52","until":0},"device":"8a3b233d40acfefceb6350c5d72ee155833ea362f827d29cc44cdbf6ec391f7f","unlock":"41faa752fa49df89687f9f3e78efe1df9d7b6fcab3d0e23acf3740c19a47446e"}
