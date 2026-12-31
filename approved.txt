@@ -1,7 +1,6 @@
 Stick moderation devices v1
-# One approved PUBLIC device ID per line. Only the Stick owner should approve devices.
-# Keep the first line unchanged. Remove an ID to revoke future entry.
-# Never paste a PIN, password, token, or private key here.
-# ضيف معرّف الجهاز العام في سطر جديد تحت التعليقات. سيب أول سطر زي ما هو.
-# احذف المعرّف لو عايز تلغي الاعتماد. متكتبش الكود ولا أي بيانات دخول هنا.
+# Stick team. Use the owner's Team panel to generate the entire list.
+# Only the pinned owner goes on a plain line. Keep the header and owner line.
+# Staff entries use # team-v2 rows. Never paste activation codes, passwords or tokens.
+# لإضافة أو سحب صلاحية استخدم قائمة فريق الإدارة عند المالك. ما تكتبش أكواد التفعيل هنا.
 c921ca8bf77502b21df7ad352294fd78fca5ab8cfc1282f6aef42f3e31d5dc74
