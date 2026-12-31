@@ -4,3 +4,4 @@ Stick moderation devices v1
 # Never paste a PIN, password, token, or private key here.
 # ضيف معرّف الجهاز العام في سطر جديد تحت التعليقات. سيب أول سطر زي ما هو.
 # احذف المعرّف لو عايز تلغي الاعتماد. متكتبش الكود ولا أي بيانات دخول هنا.
+c921ca8bf77502b21df7ad352294fd78fca5ab8cfc1282f6aef42f3e31d5dc74
