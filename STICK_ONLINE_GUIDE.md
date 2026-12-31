@@ -1,6 +1,6 @@
 # Stick Online — friends over the Internet and LAN
 
-Stick is **hosted on the creator's own computer**. In LAN mode it listens on TCP 47554 for collaborators and uses UDP 47553 to discover rooms. Protocol v12 carries document edits and live canvas pointers through the host.
+Stick is **hosted on the creator's own computer**. In LAN mode it listens on TCP 47554 for collaborators and uses UDP 47553 to discover rooms. Protocol v13 carries document edits and live canvas pointers through the host.
 
 While viewing the same frame, you see each artist's name and roster color beside their pointer. Each viewer can zoom, pan, rotate or flip the canvas independently. The pointer hides when the artist leaves the stage, switches frames or disconnects. Stick also hides a pointer after six seconds without a fresh position. Pointers exist only during the session.
 
@@ -26,9 +26,9 @@ While viewing the same frame, you see each artist's name and roster color beside
 
 ٩. لنقل الروم دلوقتي اضغط على التاج «نقل الاستضافة» جنب «الغرفة». اختار عضو، راجع اسمه وأكّد. لو حابب ترجعها لصاحبها اختار «رجّع الاستضافة». افتح «دعوة» لنسخ الرابط الجديد وإدارة ظهور الروم.
 
-١٠. لو الروم اتفتحت من غير إدارة، حدّث كل الأجهزة. من «الغرفة» المضيف يقدر يفعّل «السماح بالأدمن داخل الروم». ده بيسمح لعضو دخل بالفعل وفعّل الكود إنه يستلم الروم من لوحة «الأدمن». شروط دخول الروم مش بتتغيّر. لو فيه تفويض استلام لعضو لازم المضيف يسحبه الأول من «الأعضاء». لو المضيف نفسه فعّل الكود، يختار «تفعيل الأدمن للروم» من لوحة الأدمن.
+١٠. إشراف Stick ثابت في كل غرف الإنترنت الجديدة. الأدمن المعتمد يقدر يدخل الروم حتى وهي مقفولة أو كاملة، ويشوف المشروع المشترك من غير طلب موافقة. كل الأعضاء بيشوفوا تنبيه. الغرف غير المدرجة محتاجة رابط. الخواص دي مش مفعّلة على الشبكة المحلية أو الأوفلاين.
 
-١١. لو الروم مخصّصة للإشراف، فعّل «السماح بإدارة Stick» وقت الإنشاء فقط. أي حامل للكود المشترك يقدر يدخلها ويستلمها حتى لو عليها باسورد. سيب الاختيار مقفول للمشاريع الخاصة. فعّل الكود من النجمة بعد فتح البرنامج، اختار «دخول كأدمن» أو ادخل بالباسورد العادي، وبعدها من «الأدمن» اختار «استلام الروم» من غير طلب موافقة. كل الأعضاء بيشوفوا تنبيه. المضيف القديم بيرجع عضو عادي. تقدر ترجّع له الاستضافة أو تسلّمها لعضو تاني وتفضل أدمن. الضيف المؤقت بيفضل ضيف. المقعد المحجوز للي ما قدرش يرجع بيتحرّر بعد دقيقة.
+١١. للأدمن، فعّل الكود من النجمة على جهاز معتمد واختار «دخول كأدمن» ثم «الأدمن» و«استلام الروم». اختار العضو للكتم أو منع الشات أو الرسم أو الطرد أو الحظر. الحظر يخص الروم لحد نهاية الجلسة أو انتهاء المدة. الكود لوحده ما بيديش صلاحيات، وممنوع مشاركة أي بيانات دخول.
 
 ١٢. تغيير الصورة الشخصية أو إزالتها بيحدّث الصورة الصغيرة في الغرفة. لو اخترت إخفاء الصورة قبل الدخول، صورتك مش هتتشارك. لو البرنامج قفل فجأة، شوف لو فيه ملف باسم %LOCALAPPDATA%\Stick\last-crash.txt. ده سجل محلي فيه رقم الإصدار ومكان الخطأ ووقته، وبيفضل على جهازك.
 
@@ -52,9 +52,9 @@ Rooms fit 16 participants including the host. Automatic succession favors the ea
 
 **Transfer host** is the crown next to **Room**. Choose a member and confirm their name. To hand the room back, pick **Return hosting**. Open **Invite** for the new invitation and visibility settings.
 
-**Admin controls during a session** require everyone to update. The host can enable **Room → Allow admin in this room** after ordinary admission. A member with a verified code can then open **Admin → Take control**. A host with the code can choose **Activate admin for this room**. This does not enable admin entry or change the password. Revoke an existing delegation in **People** before enabling this option.
+**Platform moderation** applies to all new Internet rooms, including locked and invite-only rooms. Verified platform admins can enter without requesting permission and see the shared project. Everyone gets a notice. An unlisted room requires its invitation. The shared activation code alone cannot authorize access.
 
-**Managed Internet rooms** are optional. Leave **Allow Stick admin access** unchecked for private rooms. Anyone with the shared code can join an enabled room without the ordinary room password and take over. This is a shared role and does not identify an individual. Activate it from the star after starting Stick. Choose **Join as admin** or enter with the regular password. Select **Admin → Take control** without a separate approval step. Temporary visitor access cannot be used to activate admin privileges. Everyone sees the admin join. The previous host rejoins as a regular participant. Use **Return hosting** or **Make host** to transfer control. The admin role stays with the admin when they pass hosting to another member. Only one admin seat can be active at a time. A seat reserved during a transfer expires after 60 seconds if its holder cannot return. Use the same version on every device.
+**Admin controls** on a registered device are available through **Join as admin → Admin → Take control**. The host cannot turn this policy off. One moderation seat is reserved even when all regular seats are in use. Credentials are checked against the public device approval list over HTTPS. A failed check refuses admin entry. Regular users still need the password for a locked room. Update everyone and reopen the room before using these controls.
 
 The host can grant or revoke a moderator role in this session. Moderators may mute ordinary hosts, unmute themselves and manage ordinary guests’ voice and drawing access. They may remove guests or block rejoining for a duration or the rest of the room. Blocks include a reason and apply only to this room. A random installation value in Stick/room_alias.bin generates a pseudonym specific to the room code. This is a best-effort rejoin restriction, not a verified account identity. Reinstalling or using another device may change it. Blocks and moderator permissions transfer with a normal handoff.
 
@@ -105,7 +105,7 @@ Stick is provider-neutral here. If an external service gives the host a reachabl
 - TCP **47554** carries all edits and the joining snapshot.
 - UDP **47553** advertises rooms using LAN broadcast or unicast to visible Tailscale peers.
 - Two instances on the same PC can test `127.0.0.1:47554`.
-- Everyone in the room needs a protocol v12 build. Update together and reopen the room. Earlier clients cannot decode Bristle and Linen in live strokes or project snapshots.
+- All participants must use protocol v13. Older versions lack device verification. Save the project, update everyone, and open a new session.
 
 ## Troubleshooting
 
@@ -149,4 +149,4 @@ GitHub Actions compilation/unit tests do **not** replace this acceptance test.
 
 Use the Chat button above the stage. The host assigns the displayed name, color and member number from the connected participant. Press Enter or Send to share a message of up to 400 characters. Each client keeps up to 100 messages in memory and clears them on exit. New joiners receive no earlier messages. Chat uses the room transport, so direct LAN chat is unencrypted. Avoid sharing private information.
 
-The gold theme is local to a build. It is not proof of identity. On the room list, Ask to visit can **request** one visitor seat for a full or locked room. The host must actively approve that particular connection within 30 seconds. Declining or ignoring the request shares no project. Names are self-reported. Approve only someone you recognize. An approved visitor can see the shared project and chat. Drawing remains disabled until the host grants it. Visitors cannot inherit hosting. In managed rooms an explicit transfer keeps an admitted visitor in their temporary seat with the same permissions. They leave on a normal host departure. One extra visitor is allowed, independent of normal capacity and passwords.
+A gold theme or name is not proof of authority. Look for the Stick notification and the admin indicator in People. Direct LAN rooms use local host and moderator controls. A temporary visitor on LAN must have host approval, cannot take over and does not occupy the platform admin seat.
