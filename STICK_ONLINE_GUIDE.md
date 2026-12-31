@@ -1,6 +1,6 @@
 # Stick Online — friends over the Internet and LAN
 
-Stick is **hosted on the creator's own computer**. In LAN mode it listens on TCP 47554 for collaborators and uses UDP 47553 to discover rooms. Protocol v13 carries document edits and live canvas pointers through the host.
+Stick is **hosted on the creator's own computer**. In LAN mode it listens on TCP 47554 for collaborators and uses UDP 47553 to discover rooms. Protocol v14 carries document edits and live canvas pointers through the host.
 
 While viewing the same frame, you see each artist's name and roster color beside their pointer. Each viewer can zoom, pan, rotate or flip the canvas independently. The pointer hides when the artist leaves the stage, switches frames or disconnects. Stick also hides a pointer after six seconds without a fresh position. Pointers exist only during the session.
 
@@ -12,9 +12,9 @@ While viewing the same frame, you see each artist's name and roster color beside
 
 ٣. اختار «إنشاء وإظهار الغرفة للجميع» أو «إنشاء غرفة بالدعوة فقط». لو الغرفة ظاهرة، الاسم والصورة ورابط الدعوة وحالة الغرفة بيتنشروا على خوادم عامة ممكن تحتفظ بيهم. لو مفيش كلمة سر أي حد يقدر يدخل. فوق اللوحة هتلاقي حالة النشر وزر نسخ رقم الغرفة. تقدر توقف الإعلان أو تظهر الغرفة تاني. إخفاء الغرفة مش بيلغي الروابط اللي اتبعتت قبل كده. بعد نقل الاستضافة المضيف الجديد يقدر يظهر الغرفة من نفس المكان.
 
-للدخول افتح «الغرف الموجودة». ابحث بالاسم أو برقم الغرفة المكوّن من ٨ أرقام. لو الإعلان مش ظاهر خلّي صاحبك يبعتلك الدعوة من فوق اللوحة والصق الرابط كله في البحث أو «انضمام لغرفة». اتأكد إنكم محدّثين البرنامج، وإن صاحبك اختار إنترنت لو أنتم على شبكات مختلفة. لو نسخة واحد منكم أقدم من ٤٫٧٫٣ احفظوا المشروع وحدّثوا وافتحوا غرفة جديدة.
+للدخول افتح «الغرف الموجودة». ابحث بالاسم أو برقم الغرفة المكوّن من ٨ أرقام. لو الإعلان مش ظاهر خلّي صاحبك يبعتلك الدعوة من فوق اللوحة والصق الرابط كله في البحث أو «انضمام لغرفة». اتأكد إنكم محدّثين البرنامج، وإن صاحبك اختار إنترنت لو أنتم على شبكات مختلفة. لو حد فيكم لسه بيستخدم إصدار قبل ٦٫٦ احفظوا المشروع وحدّثوا وافتحوا غرفة جديدة.
 
-٤. كل رسام يقدر يعدّل ليراته وفريماته ويحرّك ليراته فوق أو تحت باقي الليرات. زر العين وجلد البصل بيغيّروا العرض عندك بس. لو احتجت نسخة جديدة اضغط «تحديث من المضيف» بعد حفظ شغلك. من قائمة المضيف تقدر تغيّر اسم الضيف في الغرفة وتوقف أو تسمح بالرسم. لما تخرج من زر «مغادرة الغرفة» أقدم ضيف لسه متصل بيستلم الاستضافة. الضيوف الجدد هيحتاجوا دعوة جديدة.
+٤. كل رسام يقدر يعدّل ليراته وفريماته ويحرّك ليراته فوق أو تحت باقي الليرات. زر العين وجلد البصل بيغيّروا العرض عندك بس. لو احتجت نسخة جديدة افتح «المزيد» ثم «تحديث من المضيف» بعد حفظ شغلك. من قائمة المضيف تقدر تغيّر اسم الضيف في الغرفة وتوقف أو تسمح بالرسم. لما تخرج من زر «مغادرة الغرفة» أقدم ضيف لسه متصل بيستلم الاستضافة. الضيوف الجدد هيحتاجوا دعوة جديدة.
 
 ٥. دعوات الإنترنت بتستخدم خوادم ربط خارجية، وممكن المشاركين يشوفوا عنوان جهازك. الاتصال المحلي المباشر غير مشفّر. لو الجهاز فصل فجأة مفيش ضمان لنقل الاستضافة، فاحفظ نسخة من شغلك.
 
@@ -26,9 +26,15 @@ While viewing the same frame, you see each artist's name and roster color beside
 
 ٩. لنقل الروم دلوقتي اضغط على التاج «نقل الاستضافة» جنب «الغرفة». اختار عضو، راجع اسمه وأكّد. لو حابب ترجعها لصاحبها اختار «رجّع الاستضافة». افتح «دعوة» لنسخ الرابط الجديد وإدارة ظهور الروم.
 
-١٠. إشراف Stick ثابت في كل غرف الإنترنت الجديدة. الأدمن المعتمد يقدر يدخل الروم حتى وهي مقفولة أو كاملة، ويشوف المشروع المشترك من غير طلب موافقة. كل الأعضاء بيشوفوا تنبيه. الغرف غير المدرجة محتاجة رابط. الخواص دي مش مفعّلة على الشبكة المحلية أو الأوفلاين.
+١٠. إشراف Stick ثابت في كل غرف الإنترنت الجديدة. فريق Stick المعتمد يقدر يدخل الروم حتى وهي مقفولة أو كاملة، ويشوف المشروع المشترك من غير طلب موافقة. كل الأعضاء بيشوفوا تنبيه. الغرف غير المدرجة محتاجة رابط. الخواص دي مش مفعّلة على الشبكة المحلية أو الأوفلاين.
 
-١١. للأدمن، فعّل الكود من النجمة على جهاز معتمد واختار «دخول كأدمن» ثم «الأدمن» و«استلام الروم». اختار العضو للكتم أو منع الشات أو الرسم أو الطرد أو الحظر. الحظر يخص الروم لحد نهاية الجلسة أو انتهاء المدة. الكود لوحده ما بيديش صلاحيات، وممنوع مشاركة أي بيانات دخول.
+١١. وقت دخول الإدارة، اسم الشهرة والرتبة بيظهروا في نص الشاشة ٣ ثواني وفي الشات والأعضاء. التاج للمالك، الدرع للأدمن، والشارة الخضرا للمشرف. مشرف الغرفة اللي اختاره المضيف دوره محلي في نفس الروم.
+
+١٢. لو انت من فريق Stick افتح النجمة واختار «عرض معرّف الجهاز» وابعته للمالك على الخاص. فعّل بكودك على نفس جهاز ويندوز، وبعدها اختار «دخول الإدارة». المالك والأدمن يقدروا يستلموا الروم من «الأدمن» ويرجّعوها من التاج. الأولوية للمالك. المشرف يقدر يكتم أو يمنع الشات والرسم أو يطرد أو يحظر مؤقتًا. الحظر بيخص الروم وبيخلص مع المدة أو انتهاء الجلسة.
+
+١٣. للإبلاغ اختار «المزيد» ثم «إبلاغ عن عضو». البلاغات بتمرّ بالمضيف وممكن تنتقل للمضيف الجديد. سجل الجلسة بيحتفظ بآخر ٩٦ إجراء. بلاغات فريق Stick بتظهر للمالك وحده في لوحة المراجعة. لو عايز تبلغ المالك مباشرة استخدم «نسخ وفتح إنستجرام» والصق البلاغ في رسالة خاصة. البرنامج ما بيبعتش أي رسائل خارجية تلقائيًا.
+
+١٤. المالك بيدير الأجهزة من النجمة. اسم الشهرة والرتبة وتاريخ انتهاء الصلاحية بيانات علنية. استخدم اسم شهرة بموافقة صاحبه. كود التفعيل سري ومختلف لكل جهاز. التعديلات بتشتغل بعد نشر القائمة وممكن تستغرق دقايق. لو اتغيّر الجهاز اسحب الاعتماد القديم واعتمد الجهاز الجديد.
 
 ١٢. تغيير الصورة الشخصية أو إزالتها بيحدّث الصورة الصغيرة في الغرفة. لو اخترت إخفاء الصورة قبل الدخول، صورتك مش هتتشارك. لو البرنامج قفل فجأة، شوف لو فيه ملف باسم %LOCALAPPDATA%\Stick\last-crash.txt. ده سجل محلي فيه رقم الإصدار ومكان الخطأ ووقته، وبيفضل على جهازك.
 
@@ -52,11 +58,16 @@ Rooms fit 16 participants including the host. Automatic succession favors the ea
 
 **Transfer host** is the crown next to **Room**. Choose a member and confirm their name. To hand the room back, pick **Return hosting**. Open **Invite** for the new invitation and visibility settings.
 
-**Platform moderation** applies to all new Internet rooms, including locked and invite-only rooms. Verified platform admins can enter without requesting permission and see the shared project. Everyone gets a notice. An unlisted room requires its invitation. The shared activation code alone cannot authorize access.
+**Platform moderation** applies in Internet rooms, including locked rooms. Verified Stick staff can enter and see the shared project without asking the host. Unlisted rooms still require an invitation link. Each arrival shows a three-second notice with a verified rank and public alias. Check People for the same badge. Two staff seats and one owner seat are available beyond the ordinary artist limit.
 
-**Admin controls** on a registered device are available through **Join as admin → Admin → Take control**. The host cannot turn this policy off. One moderation seat is reserved even when all regular seats are in use. Credentials are checked against the public device approval list over HTTPS. A failed check refuses admin entry. Regular users still need the password for a locked room. Update everyone and reopen the room before using these controls.
+**Staff activation** uses the star and a separate device-bound code. Send your public device ID to the owner privately. Use Staff entry once approved. Never share credentials. If the device changes, revoke the old enrollment and issue a new one. The public list contains staff aliases, roles, references, expiration times and verification data. Choose a public nickname with permission. Updates can take several minutes.
 
-The host can grant or revoke a moderator role in this session. Moderators may mute ordinary hosts, unmute themselves and manage ordinary guests’ voice and drawing access. They may remove guests or block rejoining for a duration or the rest of the room. Blocks include a reason and apply only to this room. A random installation value in Stick/room_alias.bin generates a pseudonym specific to the room code. This is a best-effort rejoin restriction, not a verified account identity. Reinstalling or using another device may change it. Blocks and moderator permissions transfer with a normal handoff.
+- The owner manages staff enrollment and revocation and can change a room level. Saving that level to the artist profile is the artist's choice.
+- The owner and admins can send system messages and review room activity. The highest active rank can take control, return hosting, transfer the room or end the session. The owner has priority.
+- Platform moderators may mute, restrict chat or drawing, kick and issue timed room blocks. They cannot take over a room. Hosts can appoint a separate moderator for their current room.
+- Choose **More → Report a member** for a report. The host processes it and a normal successor receives the session log. The panel limits reports about staff to the owner. The log keeps up to 96 entries and may disappear on disconnection. For a private report, copy it and message the owner separately. Stick never sends external messages automatically.
+
+Blocks include a reason and apply only to this room until the specified time or the end of the session. A random installation value in Stick/room_alias.bin generates a pseudonym specific to the room code. This is a best-effort rejoin restriction, not a verified account identity. Reinstalling or using another device may change it. Blocks and moderator permissions transfer with a normal handoff.
 
 ## Internet invitation (Stick 4.8.0)
 
@@ -105,7 +116,7 @@ Stick is provider-neutral here. If an external service gives the host a reachabl
 - TCP **47554** carries all edits and the joining snapshot.
 - UDP **47553** advertises rooms using LAN broadcast or unicast to visible Tailscale peers.
 - Two instances on the same PC can test `127.0.0.1:47554`.
-- All participants must use protocol v13. Older versions lack device verification. Save the project, update everyone, and open a new session.
+- All participants must use protocol v14. Older versions cannot verify the new role assignments. Save the project, update everyone, and open a new session.
 
 ## Troubleshooting
 
