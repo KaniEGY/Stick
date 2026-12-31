@@ -18,15 +18,19 @@ While viewing the same frame, you see each artist's name and roster color beside
 
 ٥. دعوات الإنترنت بتستخدم خوادم ربط خارجية، وممكن المشاركين يشوفوا عنوان جهازك. الاتصال المحلي المباشر غير مشفّر. لو الجهاز فصل فجأة مفيش ضمان لنقل الاستضافة، فاحفظ نسخة من شغلك.
 
-٦. من «إدارة الغرفة» بدّل المود للجميع أو اختار «كمّل أوفلاين» عشان تنهي الجلسة من غير نقل استضافة. المضيف يقدر يحذف لير شخص تاني بعد تأكيد الحذف. استعمل «الأعضاء والصوت» لتعيين مشرف للغرفة أو للتحكم في الصوت والرسم والحظر. المشرف ممكن يكتم المضيف ويفك الكتم عن نفسه. محدش يقدر يشغّل مايك شخص تاني.
+٦. من «الغرفة» بدّل المود للجميع أو اختار «كمّل أوفلاين» عشان تنهي الجلسة من غير نقل استضافة. المضيف يقدر يحذف لير شخص تاني بعد تأكيد الحذف. استعمل «الأعضاء» لتعيين مشرف للغرفة أو للتحكم في الصوت والرسم والحظر. المشرف ممكن يكتم المضيف ويفك الكتم عن نفسه. محدش يقدر يشغّل مايك شخص تاني.
 
 ٧. المايك والسماعة بيبدأوا مقفولين في كل جلسة. الصوت بيتنقل للمشاركين عن طريق المضيف ومش بيتسجل في المشروع. استخدم سماعات عشان تقلل الصدى. عشان الحظر، البرنامج بيخزّن قيمة عشوائية محلية وبيبعت معرّف مختلف لكل رقم غرفة. الحظر بيفضل للمدة المختارة أو لغاية ما الجلسة تنتهي. تغيير نسخة التثبيت ممكن يغيّر المعرّف.
 
 ٨. الغرفة بتسع ١٦ شخص بالمضيف. في غرف الإنترنت، أول عضو مؤهّل حسب ترتيب الدخول بيستلم تلقائيًا. عند انقطاع مفاجئ لازم كل الأجهزة تكون مشاركة ومتّصلة ببعض وتتفق على غياب المضيف. البرنامج بيستبعد بنج أعلى من ١٥٠ مللي ثانية. احفظ نسخة محلية.
 
-٩. لو الروم مخصّصة للإشراف، فعّل «السماح بإدارة Stick» وقت الإنشاء فقط. أي حامل للكود المشترك يقدر يدخلها ويستلمها حتى لو عليها باسورد. سيب الاختيار مقفول للمشاريع الخاصة. فعّل الكود من النجمة بعد فتح البرنامج، اختار «دخول كأدمن» أو ادخل بالباسورد العادي، وبعدها من الأعضاء اختار «أدمن • استلام الروم» من غير طلب موافقة. كل الأعضاء بيشوفوا تنبيه. المضيف القديم بيرجع عضو عادي. تقدر ترجّع له الاستضافة أو تسلّمها لعضو تاني وتفضل أدمن. الضيف المؤقت بيفضل ضيف. المقعد المحجوز للي ما قدرش يرجع بيتحرّر بعد دقيقة.
+٩. لنقل الروم دلوقتي اضغط على التاج «نقل الاستضافة» جنب «الغرفة». اختار عضو، راجع اسمه وأكّد. لو حابب ترجعها لصاحبها اختار «رجّع الاستضافة». افتح «دعوة» لنسخ الرابط الجديد وإدارة ظهور الروم.
 
-٩. تغيير الصورة الشخصية أو إزالتها بيحدّث الصورة الصغيرة في الغرفة. لو اخترت إخفاء الصورة قبل الدخول، صورتك مش هتتشارك. لو البرنامج قفل فجأة، شوف لو فيه ملف باسم %LOCALAPPDATA%\Stick\last-crash.txt. ده سجل محلي فيه رقم الإصدار ومكان الخطأ ووقته، وبيفضل على جهازك.
+١٠. لو الروم اتفتحت من غير إدارة، حدّث كل الأجهزة. من «الغرفة» المضيف يقدر يفعّل «السماح بالأدمن داخل الروم». ده بيسمح لعضو دخل بالفعل وفعّل الكود إنه يستلم الروم من لوحة «الأدمن». شروط دخول الروم مش بتتغيّر. لو فيه تفويض استلام لعضو لازم المضيف يسحبه الأول من «الأعضاء». لو المضيف نفسه فعّل الكود، يختار «تفعيل الأدمن للروم» من لوحة الأدمن.
+
+١١. لو الروم مخصّصة للإشراف، فعّل «السماح بإدارة Stick» وقت الإنشاء فقط. أي حامل للكود المشترك يقدر يدخلها ويستلمها حتى لو عليها باسورد. سيب الاختيار مقفول للمشاريع الخاصة. فعّل الكود من النجمة بعد فتح البرنامج، اختار «دخول كأدمن» أو ادخل بالباسورد العادي، وبعدها من «الأدمن» اختار «استلام الروم» من غير طلب موافقة. كل الأعضاء بيشوفوا تنبيه. المضيف القديم بيرجع عضو عادي. تقدر ترجّع له الاستضافة أو تسلّمها لعضو تاني وتفضل أدمن. الضيف المؤقت بيفضل ضيف. المقعد المحجوز للي ما قدرش يرجع بيتحرّر بعد دقيقة.
+
+١٢. تغيير الصورة الشخصية أو إزالتها بيحدّث الصورة الصغيرة في الغرفة. لو اخترت إخفاء الصورة قبل الدخول، صورتك مش هتتشارك. لو البرنامج قفل فجأة، شوف لو فيه ملف باسم %LOCALAPPDATA%\Stick\last-crash.txt. ده سجل محلي فيه رقم الإصدار ومكان الخطأ ووقته، وبيفضل على جهازك.
 
 ## Available rooms and layer ownership (4.8.0)
 
@@ -46,14 +50,18 @@ Voice uses 24 kHz mono Opus in 20 ms packets. A 60 ms playback buffer smooths sh
 
 Rooms fit 16 participants including the host. Automatic succession favors the earliest eligible member. Sudden Internet host loss requires a measured backup latency of 150 ms or less and agreement among all remaining connected, sharing peers. A visitor, a data-saver connection or a network partition can prevent recovery. Keep local saves.
 
-**Managed Internet rooms** are optional. Leave **Allow Stick admin access** unchecked for private rooms. Anyone with the shared code can join an enabled room without the ordinary room password and take over. This is a shared role and does not identify an individual. Activate it from the star after starting Stick. Choose **Join as admin** or enter with the regular password. Select **People → Admin • Take control** without a separate approval step. Temporary visitor access cannot be used to activate admin privileges. Everyone sees the admin join. The previous host rejoins as a regular participant. Use **Return hosting** or **Make host** to transfer control. The admin role stays with the admin when they pass hosting to another member. Only one admin seat can be active at a time. A seat reserved during a transfer expires after 60 seconds if its holder cannot return. Use the same version on every device.
+**Transfer host** is the crown next to **Room**. Choose a member and confirm their name. To hand the room back, pick **Return hosting**. Open **Invite** for the new invitation and visibility settings.
+
+**Admin controls during a session** require everyone to update. The host can enable **Room → Allow admin in this room** after ordinary admission. A member with a verified code can then open **Admin → Take control**. A host with the code can choose **Activate admin for this room**. This does not enable admin entry or change the password. Revoke an existing delegation in **People** before enabling this option.
+
+**Managed Internet rooms** are optional. Leave **Allow Stick admin access** unchecked for private rooms. Anyone with the shared code can join an enabled room without the ordinary room password and take over. This is a shared role and does not identify an individual. Activate it from the star after starting Stick. Choose **Join as admin** or enter with the regular password. Select **Admin → Take control** without a separate approval step. Temporary visitor access cannot be used to activate admin privileges. Everyone sees the admin join. The previous host rejoins as a regular participant. Use **Return hosting** or **Make host** to transfer control. The admin role stays with the admin when they pass hosting to another member. Only one admin seat can be active at a time. A seat reserved during a transfer expires after 60 seconds if its holder cannot return. Use the same version on every device.
 
 The host can grant or revoke a moderator role in this session. Moderators may mute ordinary hosts, unmute themselves and manage ordinary guests’ voice and drawing access. They may remove guests or block rejoining for a duration or the rest of the room. Blocks include a reason and apply only to this room. A random installation value in Stick/room_alias.bin generates a pseudonym specific to the room code. This is a best-effort rejoin restriction, not a verified account identity. Reinstalling or using another device may change it. Blocks and moderator permissions transfer with a normal handoff.
 
 ## Internet invitation (Stick 4.8.0)
 
 1. Both people save their work and update Stick. The host chooses **Online → Create room → Internet**. Set a name, capacity and an optional password (at least four characters when set). Choose **Create and list publicly** or **Create invite-only room**.
-2. Wait for **Copy internet invite** above the canvas. Send that text privately to trusted friends and send the password separately. Choose **Join Room**, paste the entire invite and enter the password if required. An unlisted Internet room needs an invitation.
+2. Open **Invite** and choose **Copy internet invite**. Send that text privately to trusted friends and send the password separately. Choose **Join Room**, paste the entire invite and enter the password if required. An unlisted Internet room needs an invitation.
 3. This option uses encrypted Iroh connections and n0 relays. Network providers and relays may see connection metadata and peers may see each other's IP addresses. Only invite people you trust with the shared project and editing access. Use a new invitation if the host restarts. On a normal exit, the oldest connected guest takes ownership using their own Iroh endpoint. Use the next host’s new invitation for future guests. A crash or network outage can still end the room.
 4. External media and brush files stay local. Use built-in brushes or install the same brushes on each PC. Snapshots are limited to 8 MiB on the wire and 64 MiB after decompression. If relays are unavailable, try again later or use the LAN / Tailscale option below.
 
@@ -62,7 +70,7 @@ The host can grant or revoke a moderator role in this session. Moderators may mu
 1. Each person installs [Tailscale for Windows](https://tailscale.com/download) and signs in. Tailscale is **optional third-party software**, not bundled with Stick.
 2. The host can **share only their computer** with a friend's Tailscale account, or invite that friend to the same tailnet. Do not share passwords or accounts. Review access policies before inviting people to a wider network. [Official sharing instructions](https://tailscale.com/docs/features/sharing).
 3. In Stick, choose **Online → Create room**. The creator's PC stays the host. Keep Stick and Tailscale running.
-4. The host can copy the **Friends 100.x.y.z:47554** button at the top of the editor and send the address to their invited friend. This is a private Tailscale IP, **not** the router's public IP.
+4. The host can copy the **Friends 100.x.y.z:47554** button under **Invite** and send the address to their invited friend. This is a private Tailscale IP, **not** the router's public IP.
 5. The friend chooses **Online → Available rooms** and selects the room if it is discovered. If no room appears, paste the host's **100.x.y.z:47554** into the Host IP field and press Join. Use the room password if required.
 6. Tailscale establishes a private encrypted path and can use its own DERP relay when direct NAT traversal fails. In this mode Stick still uses TCP and does **not** implement additional application-level encrypted transport. You do **not** need port forwarding for the Tailscale route.
 
@@ -70,7 +78,7 @@ The host can grant or revoke a moderator role in this session. Moderators may mu
 
 ## LAN / Tailscale invitation links
 
-1. Create a room as host, then open **🔗 Invite link** in the online status bar.
+1. Create a room as host, then open **Invite → Invite link** in the online status bar.
 2. Choose an address the guest can actually reach: LAN IPv4, a private-network IPv4 (Tailscale or ZeroTier), or your publicly reachable IPv4/DNS name with the needed TCP port. Leave the field blank for the default LAN address.
 3. Copy the `stick://join?address=...&code=...&mode=...` text and send it to your friend. **The room password is never included**; share it separately if the room uses one.
 4. The guest opens **Online → Join Room → Invitation**, pastes the text, provides the room password if required, and clicks **Join invitation**.
