@@ -1,0 +1,109 @@
+name: Publish verified Stick 6.6.0.650
+on:
+  push:
+    branches: [publish-stick-660]
+permissions:
+  contents: write
+concurrency: publish-stick-660
+jobs:
+  distribute:
+    if: github.repository == 'KaniEGY/Stick' && github.event.before == 'c6f756e7ad0426d629d9b96c5bb0eaa409eab06b'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: KaniEGY/Stick
+      EXPECTED_TARGET: c6f756e7ad0426d629d9b96c5bb0eaa409eab06b
+      TAG: v6.6.0.650
+    steps:
+      - name: Reassemble and verify the Windows release
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/KaniEGY/Stick/releases/latest --jq .id)" = '505097729'
+          test "$(gh api repos/KaniEGY/Stick/git/ref/heads/stick-releases --jq .object.sha)" = "$EXPECTED_TARGET"
+          mkdir dist
+          get_blob() {
+            gh api "repos/KaniEGY/Stick/git/blobs/$1" --jq .content | base64 --decode
+          }
+          get_blob 75d3e8058ad8e46bbcd24314a50f4e099edf5de6 > RELEASE_NOTES.md
+          test "$(git hash-object RELEASE_NOTES.md)" = 75d3e8058ad8e46bbcd24314a50f4e099edf5de6
+          cd dist
+          get_blob 562127027e5b935828ee44382716d7a2e5ce7a87 > version.txt
+          get_blob d03066f3754b55183071a4627a6c024cfa86f17e > SHA256SUMS.txt
+          get_blob 34628fba59ee241a87b8dcc9a46c65c3886428df > update-manifest.json
+          while read -r sha; do
+            get_blob "$sha" >> Stick-update.zip
+          done <<'PARTS'
+          ae015e47e36e1a1af1c0b53674ddb09e71559812
+          2a3b73f04f3dbc040c4173b994619054fa96a56c
+          7c2ad9e7d4ab03af26cb9c34035cb1f817ffe427
+          7376a864707156f81283ad4aea36e86082e6a322
+          1e41199c94ad82bbe42cacf2feed64dc5448d767
+          8062e287fb88824ade2933e78d7ebf70913a80b0
+          8033826ab841fe617d9175818c079271d0455fbf
+          2fd911c073654fc6a19a5cf7ee060468f0117a46
+          a44c47cdca380956d179bfb44f1d385ccb1a3c1c
+          ded5da2c8a621cc7ce8e44c3edc0855f47b000c4
+          69e4b4b13ac7756f3b6a67e4c27a543f3400e116
+          f3eb56995bc4c47c8c90e49cf101144b32edde12
+          33ef86135fb40266c9dabfbaf0daf726a9a7a871
+          916ef7acfe89ec21daab0f2c2bb152b77e30e6f3
+          017df555e4fdd087bdffa58996bb0220019ba88c
+          1e78830cf9556880255e8d723ff852829ec1a6d5
+          f874d2f399c1166a6b608738f64caabd7a6b2f57
+          08ec2432a55526803183f3f943b2cc5a186e38b9
+          eab8c76e74375b3af5414d1ed61a0a53695cb013
+          ee9c0b03b50bdfdcf2ae6a1152c73382c1a58f3c
+          310e243ae5a51b03f77043dff94cd5a9ced658f9
+          1ad54b5467ed1f26f50de484f05fc755076cb811
+          d906f95d19c25edade7d2704d7d4ad87bd8051e3
+          4b606dc387a6d644fce1572d15a63bed6aa20453
+          57f6ba14fb0dbe0ebf0e8b8eaac43b8f677facfe
+          67b2b9ace3398881b9ee2c39def6b664189968ac
+          37fd7cbcefc71a9c26babab5ef7b819ee995219f
+          89841fa7c6a46db9a7f591ee20ba86808621b71d
+          5588f2bb9d4d3c878393a218cc5ac18cf2de71e3
+          515aefad712c5ddca1fb94227c3df83b78874722
+          186bf8cfb81853e1647d52f875e7d498932a169d
+          003245130c12622901a2bf9c8d38ebfe6911561a
+          b60338f5adc55ded943db74614ea0c4d50fc7056
+          7e998bcc7b1f74a525759eb23a9553308a830adf
+          d12627c7a3ea4515f9ae982ce5e092fe90b7005f
+          8b603e8149abac0f5258ff02723deaf3a8a283b0
+          81fcd71d358d6a1c857b434ee4d96b15310c4a25
+          6ba39dc9615c8c3432cadfe2c03fa7fcaf95f361
+          ca7d628852ede728175f3e944e7425681f8c4f4a
+          5e51c04f31645143a72cae71d6e69fc353751e70
+          7a43ae68c8209eaeb5e096a34272f721b742edc0
+          f4055ab55030794cd2f43d2b25df6ea2943b03eb
+          PARTS
+          test "$(sha256sum Stick-update.zip | cut -d ' ' -f1)" = 4dfd1a34a7f544207e6901903da27c6f59682f70d6c687e280bd662d7a200c4a
+          unzip -q Stick-update.zip Stick.exe
+          sha256sum -c - <<'HASHES'
+          90af7b435a6b23fe5ceb0e848fae56484544e87008559b13fc9ae2e750125bf3  Stick.exe
+          4dfd1a34a7f544207e6901903da27c6f59682f70d6c687e280bd662d7a200c4a  Stick-update.zip
+          eec3b3cdb4b53d324d09b3514bdd062497ac2c934ddddccdfc40034f05533613  SHA256SUMS.txt
+          db425bf6f8042a83579deff8c708ecbb0c2e44501a844847c9914b04cb7e05a8  version.txt
+          7dd147e71da6c88ec0a3a76a4f6c957b7f892860b2366208d0b65c8f9dd1f6ad  update-manifest.json
+          HASHES
+          sha256sum -c SHA256SUMS.txt
+          test "$(cat version.txt)" = "6.6.0.650"
+      - name: Stage the five files then verify each upload before publication
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" --repo "$GH_REPO" --draft --target "$EXPECTED_TARGET" \
+            --title 'Stick v6.6.0 (Build 650)' --notes-file RELEASE_NOTES.md \
+            dist/Stick.exe dist/Stick-update.zip dist/version.txt dist/update-manifest.json dist/SHA256SUMS.txt
+          gh api repos/KaniEGY/Stick/releases?per_page=5 --jq '.[] | select(.tag_name == "v6.6.0.650")' > draft.json
+          jq -e --arg target "$EXPECTED_TARGET" '.draft and (.prerelease==false) and (.target_commitish==$target) and (.assets|length==5)' draft.json
+          for item in dist/*; do
+            digest="sha256:$(sha256sum "$item" | cut -d ' ' -f1)"
+            jq -e --arg name "$(basename "$item")" --arg digest "$digest" --argjson size "$(stat --format=%s "$item")" \
+              'any(.assets[]; .state=="uploaded" and .name==$name and .size==$size and .digest==$digest)' draft.json
+          done
+          test "$(gh api repos/KaniEGY/Stick/releases/latest --jq .id)" = '505097729'
+          release_id=$(jq -r .id draft.json)
+          gh api -X PATCH "repos/KaniEGY/Stick/releases/$release_id" -F draft=false -f make_latest=true --jq .html_url
+          test "$(gh api repos/KaniEGY/Stick/releases/latest --jq .tag_name)" = "$TAG"
