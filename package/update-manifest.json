@@ -1,0 +1,11 @@
+{
+  "assets": [
+    {
+      "size": 21870890,
+      "name": "Stick-update.zip",
+      "digest": "sha256:c5ac10412ab2e4032c22e471df985c7d75846f9edb7da35ec4bcb6362d8e8a6d",
+      "browser_download_url": "https://github.com/KaniEGY/Stick/releases/download/v6.6.1.651/Stick-update.zip"
+    }
+  ],
+  "tag_name": "v6.6.1.651"
+}

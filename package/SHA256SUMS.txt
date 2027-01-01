@@ -1,0 +1,2 @@
+f366dcae72a9fb89bf971747f1f9ae1dd5c59dfc08eb7faae7375168e7719516  Stick.exe
+c5ac10412ab2e4032c22e471df985c7d75846f9edb7da35ec4bcb6362d8e8a6d  Stick-update.zip
