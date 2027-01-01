@@ -1,0 +1,63 @@
+name: Publish verified Stick 6.7.0.652
+on:
+  push:
+    branches: [publish-stick-670]
+permissions:
+  contents: write
+concurrency: publish-stick-670
+jobs:
+  distribute:
+    if: github.repository == 'KaniEGY/Stick'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: KaniEGY/Stick
+      EXPECTED_TARGET: 89818545bf68693a8bed9e3dc755c12f6c4ad63f
+      PREVIOUS: '506480139'
+      TAG: v6.7.0.652
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the Windows release package
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/$GH_REPO/releases/latest --jq .id)" = "$PREVIOUS"
+          test "$(gh api repos/$GH_REPO/git/ref/heads/stick-releases --jq .object.sha)" = "$EXPECTED_TARGET"
+          mkdir dist && cp package/* dist/ && cd dist
+          test "$(unzip -Z1 Stick-update.zip)" = Stick.exe
+          unzip -q Stick-update.zip Stick.exe
+          sha256sum -c - <<'HASHES'
+          c16bd0d3313d1fc2a0698bcc1545e4e3b147a6c24db34d6bb5d33c2a54ab5fbe  Stick.exe
+          5420865fe8dfe6338f351d4a73422d1f34463439b09b5450e950969c9b164a4e  Stick-update.zip
+          6f2f8c875ed549c07f855efff9a90cdf4695d6ef3b8f9abd4e2950e6df0b558b  SHA256SUMS.txt
+          cee035fc79250f2d29f6a41ebace0d4a573bfa4a8600fa7f589c6eab252d1018  version.txt
+          6eaad42f84e2d9d1055b1abbd2b9fb41a3ef9fe7115a74f499377b95a44f7c16  update-manifest.json
+          HASHES
+          tr -d '\r' < SHA256SUMS.txt | sha256sum -c -
+          test "$(cat version.txt)" = 6.7.0.652
+          test "$(ls | wc -l)" = 5
+      - name: Stage the five files then verify each upload before publication
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" --repo "$GH_REPO" --draft --target "$EXPECTED_TARGET" \
+            --title 'Stick v6.7.0 (Build 652)' --notes-file RELEASE_NOTES.md \
+            dist/Stick.exe dist/Stick-update.zip dist/version.txt dist/update-manifest.json dist/SHA256SUMS.txt
+          gh api "repos/$GH_REPO/releases?per_page=5" --jq '.[] | select(.tag_name == "v6.7.0.652")' > draft.json
+          jq -e --arg target "$EXPECTED_TARGET" '.draft and (.prerelease==false) and (.target_commitish==$target) and (.assets|length==5)' draft.json
+          for item in dist/*; do
+            digest="sha256:$(sha256sum "$item" | cut -d ' ' -f1)"
+            jq -e --arg name "$(basename "$item")" --arg digest "$digest" --argjson size "$(stat --format=%s "$item")" \
+              'any(.assets[]; .state=="uploaded" and .name==$name and .size==$size and .digest==$digest)' draft.json
+          done
+          test "$(gh api repos/$GH_REPO/releases/latest --jq .id)" = "$PREVIOUS"
+          release_id=$(jq -r .id draft.json)
+          gh api -X PATCH "repos/$GH_REPO/releases/$release_id" -F draft=false -f make_latest=true --jq .html_url
+          for i in 1 2 3 4 5 6; do
+            test "$(gh api repos/$GH_REPO/releases/latest --jq .tag_name)" = "$TAG" && exit 0
+            sleep 5
+          done
+          exit 1
